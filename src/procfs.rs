@@ -370,7 +370,7 @@ fn socket_link(real: u32, n: &str) -> Option<String> {
 }
 
 fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
-    // One that is stopped answers nothing: what is left is what it had published.
+    // One that does not answer (paused): what is left is what it had published.
     if procpeer::asked(rest)
         && let Some(node) = procpeer::ask(o.real, rest)
     {
@@ -1215,7 +1215,12 @@ fn state_and_mask() -> (&'static str, u64) {
     }
     let leader = threads::tids().first().and_then(|&t| threads::handle(t));
     let mask = leader.map_or_else(crate::cpusets::visible, thread_mask);
-    ("S (sleeping)", mask)
+    let state = if threads::stopped() {
+        "T (stopped)"
+    } else {
+        "S (sleeping)"
+    };
+    (state, mask)
 }
 
 /// A CPU mask as the kernel writes it: `0-3,6`.

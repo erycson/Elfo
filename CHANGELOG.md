@@ -122,6 +122,11 @@ All notable changes to this project are written here. The format follows
   who named it with `PR_SET_PTRACER`, and all of them with `--cap-add SYS_PTRACE`. A process that
   changed user and did not run another program since, or that turned `PR_SET_DUMPABLE` off, shows its
   memory, environment and descriptors only to that capability.
+- A process stopped by a signal (`SIGSTOP`, `SIGTSTP`) still answers: `process_vm_readv` and
+  `process_vm_writev` reach memory it never used and code it ran, and `/proc/<pid>/maps`, `status` and
+  the rest are there. It was suspended as a whole, wherever its threads were, and could keep a lock
+  the others needed. `exec` works in a container whose first process is stopped; it hung until
+  `SIGCONT`.
 - `ptrace` said `EPERM` to everything; it says `ENOSYS`, as it is not there, to those that may trace.
 - In a container, `/proc/<pid>/maps`, `smaps`, `limits`, `io`, `auxv`, `ns/` and `fdinfo/` of another
   process were missing, after 2 s of waiting, and `process_vm_readv` waited as long: Windows did not

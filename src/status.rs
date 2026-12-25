@@ -365,10 +365,6 @@ pub fn signal_id(id: u32, signal: u32) {
         kill_by_force(id);
     } else if let Some(d) = get(id, "ctl_dir") {
         post_signal(&d, id, signal);
-        // A stopped pid 1 cannot read the file: SIGCONT resumes it from here.
-        if signal == crate::signals::SIGCONT && get(id, "paused").is_none() {
-            crate::tree::wake(first_process(id));
-        }
     }
 }
 
@@ -612,8 +608,6 @@ fn kill_by_force(id: u32) {
         && let Some(d) = get(id, "ctl_dir")
     {
         post_signal(&d, id, 9);
-        // A first process stopped by a signal would not read it.
-        crate::tree::wake(first_process(id));
         wait_end(id, run(), Duration::from_secs(3));
     }
     if alive(run()) {

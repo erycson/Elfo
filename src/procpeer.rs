@@ -96,13 +96,13 @@ pub fn serve() {
     });
 }
 
-/// The node `rest` of process `pid`; None if it does not answer (stopped, or gone).
+/// The node `rest` of process `pid`; None if it does not answer (paused, or gone).
 pub fn ask(pid: u32, rest: &[&str]) -> Option<Option<Entry>> {
     let request = rest.join("\0");
     let start = Instant::now();
     threads::run_blocking(|| {
         loop {
-            if tree::record(pid).is_none_or(|(_, stopped)| stopped) || start.elapsed() > ANSWER {
+            if !tree::exist(pid) || start.elapsed() > ANSWER {
                 return None;
             }
             if let Ok(reply) = peer::ask(&pipe(pid), request.as_bytes()) {

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, 
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
+    CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, INFINITE,
     ResumeThread, SetEvent, SuspendThread, TerminateThread, WaitOnAddress, WakeByAddressAll,
 };
 
@@ -82,6 +82,8 @@ pub struct Line {
     inside: AtomicBool,
     /// In a blocking wait, outside the gate.
     waiting: AtomicBool,
+    /// The Windows id of the thread [`halt`] suspended here.
+    held: AtomicU32,
 }
 
 impl Line {
@@ -99,6 +101,7 @@ impl Line {
             host: AtomicU64::new(0),
             inside: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            held: AtomicU32::new(0),
         }
     }
 }
@@ -109,6 +112,8 @@ static USED: AtomicUsize = AtomicUsize::new(0);
 /// Live guest threads.
 static ALIVE: AtomicUsize = AtomicUsize::new(1);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// 1 while a signal has the process stopped: no guest thread leaves or enters the loader.
+static STOPPED: AtomicU32 = AtomicU32::new(0);
 /// Loader (non-guest) threads holding the gate.
 static HOSTS: AtomicUsize = AtomicUsize::new(0);
 /// `execve` in progress: the id of the only thread that survives.
@@ -198,6 +203,7 @@ fn release_slot(l: &Line) {
         }
     }
     l.inside.store(false, SeqCst);
+    l.held.store(0, SeqCst);
     l.id.store(0, SeqCst);
 }
 
@@ -458,13 +464,104 @@ fn close(l: &Line) {
         while STOPPING.load(SeqCst) {
             pause(&mut turns);
         }
+        while stopped() {
+            // SAFETY: the address of a static, compared with a local of the same size.
+            unsafe {
+                WaitOnAddress(
+                    STOPPED.as_ptr() as *const c_void,
+                    (&raw const HALTED).cast(),
+                    size_of::<u32>(),
+                    INFINITE,
+                )
+            };
+        }
         l.inside.store(true, SeqCst);
-        if !STOPPING.load(SeqCst) {
+        if !STOPPING.load(SeqCst) && !stopped() {
             break;
         }
         l.inside.store(false, SeqCst);
     }
     l.waiting.store(false, SeqCst);
+}
+
+static HALTED: u32 = 1;
+
+/// Whether a signal has the process stopped.
+pub fn stopped() -> bool {
+    STOPPED.load(SeqCst) == HALTED
+}
+
+/// SIGSTOP and the like: no guest thread runs until [`go_on`]. None is held inside the loader,
+/// so none keeps a lock, and the loader's own threads go on answering the other processes. Only
+/// the thread that brings in the signals calls it, and holds nothing: a thread it waits for may
+/// be forking.
+pub fn halt() {
+    /// How many looks at a thread that is in the code of Windows: it may have a lock of it. The
+    /// gate stops it then.
+    const LOOKS: u32 = 1000;
+    STOPPED.store(HALTED, SeqCst);
+    for l in lines() {
+        let (mut turns, mut looks) = (0, 0);
+        while l.id.load(SeqCst) != 0 && looks < LOOKS {
+            if l.id.load(SeqCst) == BEING_BORN || l.inside.load(SeqCst) {
+                pause(&mut turns);
+            } else if hold(l) {
+                break;
+            } else {
+                looks += 1;
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Suspends the thread of `l` if it is in guest code or in a system call of Windows.
+fn hold(l: &Line) -> bool {
+    // A fork waits for this.
+    let _p = port_host();
+    let _turn = crate::others::turn();
+    let (id, h) = (l.id.load(SeqCst), l.handle.load(SeqCst) as HANDLE);
+    if l.held.load(SeqCst) == id {
+        // Asked again before it went on.
+        return true;
+    }
+    if matches!(id, 0 | BEING_BORN) || h.is_null() {
+        return false;
+    }
+    // SAFETY: handle of the thread itself, with full access; nothing is allocated while it is
+    // suspended. What follows its last system call can be read.
+    unsafe {
+        if SuspendThread(h) == u32::MAX {
+            return false;
+        }
+        let mut r: Records = std::mem::zeroed();
+        r.0.ContextFlags = CONTEXT_FULL;
+        let good = GetThreadContext(h, &mut r.0) != 0
+            && !l.inside.load(SeqCst)
+            && (!in_module(r.0.Rip)
+                || (r.0.Rip as *const [u8; 2]).sub(1).read_unaligned() == [0x0F, 0x05]);
+        if good {
+            l.held.store(id, SeqCst);
+        } else {
+            ResumeThread(h);
+        }
+        good
+    }
+}
+
+/// SIGCONT: undoes [`halt`].
+pub fn go_on() {
+    STOPPED.store(0, SeqCst);
+    // SAFETY: only wakes the threads waiting on this address.
+    unsafe { WakeByAddressAll(STOPPED.as_ptr() as *const c_void) };
+    let _p = port_host();
+    for l in lines() {
+        let held = l.held.swap(0, SeqCst);
+        if held != 0 && held == l.id.load(SeqCst) {
+            // SAFETY: the thread suspended above, which cannot have ended.
+            unsafe { ResumeThread(l.handle.load(SeqCst) as HANDLE) };
+        }
+    }
 }
 
 /// "Inside the loader" guard; can be nested.
@@ -590,6 +687,7 @@ pub fn in_child() {
     ALIVE.store(1, SeqCst);
     HOSTS.store(0, SeqCst);
     STOPPING.store(false, SeqCst);
+    STOPPED.store(0, SeqCst);
     DYING.store(0, SeqCst);
     CLEAR_TID.set(0);
 }

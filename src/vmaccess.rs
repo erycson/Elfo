@@ -4,10 +4,8 @@
 //! decided by the mappings of the process that owns the memory, which makes it ready; the bytes
 //! then move with `Nt*VirtualMemory`, which never lifts a protection (`WriteProcessMemory` does).
 //!
-//! Another process is asked on a pipe, which it starts to serve when first rung. A stopped one
-//! cannot answer: then the protections Windows has decide, which never let more be written than
-//! the program may write. What Windows has closed and the program has not (the memory above) is
-//! `EFAULT` there.
+//! Another process is asked on a pipe, which it starts to serve when first rung. One stopped by a
+//! signal answers too: only the threads of the program stop.
 
 use crate::{mm, peer, threads, tree};
 use std::ffi::c_void;
@@ -40,8 +38,9 @@ const CHUNK: usize = 64 << 10;
 /// Another thread of the owner may close a page again, by running it, between it being made ready
 /// and the copy: how many times a piece is tried.
 const TRIES: usize = 16;
-/// How long another process has to answer for its memory.
-const ANSWER: Duration = Duration::from_secs(2);
+/// How long another process has to answer for its memory. One that does not in all this time (its
+/// container is paused) has none.
+const ANSWER: Duration = Duration::from_secs(10);
 
 /// The process whose memory is the other side.
 struct Target {
@@ -88,7 +87,7 @@ pub fn serve() {
     });
 }
 
-/// [`mm::reach`] in process `pid`. Without an answer the whole length: Windows decides.
+/// [`mm::reach`] in process `pid`.
 fn ask(pid: u32, addr: u64, len: usize, write: bool) -> usize {
     let mut request = [0u8; 17];
     request[..8].copy_from_slice(&addr.to_le_bytes());
@@ -97,10 +96,8 @@ fn ask(pid: u32, addr: u64, len: usize, write: bool) -> usize {
     let start = Instant::now();
     threads::run_blocking(|| {
         loop {
-            // Looked at before asking: a suspended process takes the question and does not
-            // answer until it goes on.
-            if tree::record(pid).is_none_or(|(_, stopped)| stopped) || start.elapsed() > ANSWER {
-                return len;
+            if !tree::exist(pid) || start.elapsed() > ANSWER {
+                return 0;
             }
             if let Ok(reply) = peer::ask(&pipe(pid), &request)
                 && let Ok(reply) = <[u8; 8]>::try_from(reply)

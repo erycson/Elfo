@@ -59,12 +59,10 @@ pub const VAR_PIDSLOT: &str = "ELFO_PIDSLOT";
 pub const VAR_PIDNS: &str = "ELFO_PIDNS";
 /// `stop` bit: it resumed running and the parent has not been told yet.
 const CONTINUED: u32 = 0x100;
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtSuspendProcess(process: HANDLE) -> i32;
-    fn NtResumeProcess(process: HANDLE) -> i32;
-}
+/// `stop` bit: the parent was told of the stop.
+const SEEN: u32 = 0x200;
+/// `stop` bit: the process was asked to stop, and some of its threads still run.
+const ASKED: u32 = 0x400;
 
 struct Slot {
     pid: AtomicU32,
@@ -73,7 +71,7 @@ struct Slot {
     ppid: AtomicU32,
     pgid: AtomicU32,
     sid: AtomicU32,
-    /// Signal that stopped the process (0 = running), `| 0x200` already reported to the parent, or CONTINUED.
+    /// Signal that stopped the process (0 = running) with [`SEEN`] or [`ASKED`], or [`CONTINUED`].
     stop: AtomicU32,
     /// `oom_score_adj` plus [`ADJ`]; 0 is what the container started with.
     adj: AtomicU32,
@@ -549,18 +547,6 @@ pub fn container_signal(signal: u32) {
     send_signal(root(), Info::new(signal, SI_USER, 0));
 }
 
-/// Resumes the process `pid` stopped by a signal, from outside the container.
-pub fn wake(pid: u32) {
-    // SAFETY: handle opened and closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
-        if !h.is_null() {
-            NtResumeProcess(h);
-            CloseHandle(h);
-        }
-    }
-}
-
 /// The pid of this process, as the guest sees it.
 pub fn my() -> u32 {
     match MY_VIRTUAL.load(SeqCst) {
@@ -591,6 +577,7 @@ fn listen() {
                 if unsafe { WaitForSingleObject(e, INFINITE) } != WAIT_OBJECT_0 {
                     return;
                 }
+                halt_or_go_on();
                 let _p = threads::port_host();
                 receive();
                 // Orphans given to a subreaper ring the same bell. Not in `receive`, which
@@ -644,6 +631,11 @@ pub fn receive() {
 pub fn ring_for_memory(pid: u32) {
     let Some((t, v)) = find(pid) else { return };
     v.warning_memory.store(1, SeqCst);
+    ring(t, pid);
+}
+
+/// Wakes the thread that brings in the signals of process `pid`, of table `t`.
+fn ring(t: &Table, pid: u32) {
     // SAFETY: NUL-terminated name; handle opened and closed here.
     unsafe {
         let name = name_event(t.root.load(SeqCst), pid);
@@ -668,15 +660,7 @@ pub fn warn_mq(root: u32, pid: u32) {
         return;
     };
     v.warning_mq.store(1, SeqCst);
-    // SAFETY: opens the target's event, signals it and closes it.
-    unsafe {
-        let name = name_event(root, pid);
-        let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if !e.is_null() {
-            SetEvent(e);
-            CloseHandle(e);
-        }
-    }
+    ring(t, pid);
 }
 
 fn receive_signals(t: &Table) {
@@ -1243,7 +1227,7 @@ pub fn record(pid: u32) -> Option<(Vec<u8>, bool)> {
         .collect();
     data.truncate(len);
     let stop = v.stop.load(SeqCst);
-    Some((data, stop != 0 && stop & CONTINUED == 0))
+    Some((data, stop != 0 && stop & (CONTINUED | ASKED) == 0))
 }
 
 pub fn pids() -> Vec<u32> {
@@ -1386,50 +1370,81 @@ pub fn new_session() -> i64 {
     i64::from(my())
 }
 
-/// Stop (SIGSTOP and the like) of the process itself or another: the parent is notified and the process
-/// suspended.
+/// Stop (SIGSTOP and the like) of the process itself or another, which sees to it: see
+/// [`halt_or_go_on`]. One already stopped stays as it is.
 pub fn stop(pid: u32, signal: u32) {
-    let Some(v) = slot(pid) else { return };
-    v.stop.store(signal, SeqCst);
-    // Suspended, it could not answer for what it has not written.
-    crate::files::cache::take_from(pid);
-    send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 5, pid));
-    // SAFETY: handle opened and closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
-        if !h.is_null() {
-            // Suspended with the lock of the common memory, it would stop all the others.
-            let held = (pid != std::process::id()).then(crate::ram::common::lock);
-            NtSuspendProcess(h);
-            drop(held);
-            CloseHandle(h);
+    let Some((t, v)) = find(pid) else { return };
+    let asked = change_stop(v, |s| (s & !CONTINUED == 0).then_some(signal | ASKED));
+    if asked.is_none() {
+        return;
+    }
+    ring(t, pid);
+    if pid == self_pid() && threads::runs_guest() {
+        // Nothing more of this thread runs before the stop.
+        threads::run_blocking(|| {
+            while v.stop.load(SeqCst) & ASKED != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+    }
+}
+
+/// Changes the state of a stop to what `to` says of it, and returns what it was; `None` leaves it.
+fn change_stop(v: &Slot, to: impl Fn(u32) -> Option<u32>) -> Option<u32> {
+    let mut s = v.stop.load(SeqCst);
+    loop {
+        match v.stop.compare_exchange(s, to(s)?, SeqCst, SeqCst) {
+            Ok(s) => return Some(s),
+            Err(now) => s = now,
+        }
+    }
+}
+
+/// Does what [`stop`] or [`proceed`] asked of this process. The parent hears of a stop once
+/// nothing of the program runs.
+fn halt_or_go_on() {
+    let Some((_, v)) = find(self_pid()) else {
+        return;
+    };
+    loop {
+        let s = v.stop.load(SeqCst);
+        let stops = s & !CONTINUED != 0;
+        if s & ASKED != 0 {
+            threads::halt();
+            let done = s & !ASKED;
+            if (v.stop.compare_exchange(s, done, SeqCst, SeqCst)).is_ok() {
+                send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 5, self_pid()));
+            }
+        } else if !stops && threads::stopped() {
+            threads::go_on();
+            let _p = threads::port_host();
+            signals::went_on();
+        } else {
+            return;
         }
     }
 }
 
 fn proceed(pid: u32) {
-    let Some(v) = slot(pid) else { return };
-    if v.stop.load(SeqCst) & !CONTINUED == 0 {
-        return;
+    let Some((t, v)) = find(pid) else { return };
+    // One that had not stopped yet does not, and nobody hears of it.
+    let before = change_stop(v, |s| match s {
+        0 | CONTINUED => None,
+        _ if s & ASKED != 0 => Some(0),
+        _ => Some(CONTINUED),
+    });
+    let Some(before) = before else { return };
+    ring(t, pid);
+    if before & ASKED == 0 {
+        send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 6, pid));
     }
-    v.stop.store(CONTINUED, SeqCst);
-    // SAFETY: handle opened and closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
-        if !h.is_null() {
-            NtResumeProcess(h);
-            CloseHandle(h);
-        }
-    }
-    send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 6, pid));
 }
 
 /// State change that wait has not seen yet: the stop signal, or None if it continued.
 pub fn change(pid: u32, stops: bool, continued: bool, consume: bool) -> Option<Option<u32>> {
-    const SEEN: u32 = 0x200;
     let v = slot(pid)?;
     let e = v.stop.load(SeqCst);
-    if stops && e != 0 && e & (CONTINUED | SEEN) == 0 {
+    if stops && e != 0 && e & (CONTINUED | SEEN | ASKED) == 0 {
         if consume {
             v.stop.store(e | SEEN, SeqCst);
         }
@@ -1460,15 +1475,7 @@ fn send_to(pid: u32, info: Info) -> i64 {
     v.sender[i].store(info.pid, SeqCst);
     v.value[i].store(info.value, SeqCst);
     v.pending.fetch_or(1 << (info.signal - 1), SeqCst);
-    // SAFETY: opens the target's event, signals it and closes it.
-    unsafe {
-        let name = name_event(t.root.load(SeqCst), pid);
-        let e = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
-        if !e.is_null() {
-            SetEvent(e);
-            CloseHandle(e);
-        }
-    }
+    ring(t, pid);
     0
 }
 

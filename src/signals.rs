@@ -291,8 +291,16 @@ fn send_to(target: Option<usize>, info: Info) {
         None => threads::choose(bit(signal)),
     };
     match accepted {
+        // While the process is stopped only SIGKILL takes effect; the rest waits for SIGCONT.
+        _ if threads::stopped() && signal != SIGKILL => enqueue(target, info),
         // With no handler and no blocking the effect is immediate, even if the program is just computing.
-        Some(_) if a <= SIG_IGN => without_handler(info, a),
+        Some(_) if a <= SIG_IGN => {
+            without_handler(info, a);
+            // Who waits for a child to stop or go on has nothing else to wake it.
+            if signal == SIGCHLD {
+                threads::wake_all();
+            }
+        }
         _ => {
             enqueue(target, info);
             threads::wake_all();
@@ -300,6 +308,15 @@ fn send_to(target: Option<usize>, info: Info) {
                 threads::poke(i);
             }
         }
+    }
+}
+
+/// The process goes on after a stop: its threads see to what came meanwhile.
+pub fn went_on() {
+    let waiting: Vec<u32> = queue().iter().map(|p| p.info.signal).collect();
+    threads::wake_all();
+    for i in (waiting.into_iter()).filter_map(|s| threads::choose(bit(s))) {
+        threads::poke(i);
     }
 }
 
