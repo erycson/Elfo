@@ -13,13 +13,14 @@ use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemor
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
-    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS,
+    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, NTSTATUS,
     STATUS_NO_MORE_ENTRIES, SetHandleInformation,
 };
 use windows_sys::Win32::Security::{
-    ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
-    SetSecurityDescriptorDacl, TOKEN_QUERY, TokenDefaultDacl,
+    ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, LUID_AND_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SetKernelObjectSecurity, SetSecurityDescriptorDacl, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TokenDefaultDacl,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
@@ -279,7 +280,8 @@ fn image_of(file: &std::fs::File) -> Result<Section, i64> {
 /// A process of `image` with no thread. Windows ends one when the last handle to it closes, and
 /// that can be the handle of whoever looks at the processes of the machine (the OOM killer does),
 /// closed before the one asked for here is given. So nobody may open it until then. Who may open
-/// any process, as an antivirus, still can: `Ok(None)`, and another is to be made.
+/// any process ([`only_what_is_ours`]), as an antivirus, still can: `Ok(None)`, and another is to
+/// be made.
 fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
     let mut process: HANDLE = null_mut();
     // SAFETY: valid pointers and section; the process starts with no thread. An empty list lets
@@ -322,6 +324,39 @@ fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
         }
     }
     Ok(Some(process))
+}
+
+/// Gives up the privilege to open any process, and says whether it was there. A PowerShell run as
+/// administrator turns it on, and what it starts has it. With it the OOM killer of the container
+/// would open a process made by [`with_no_thread`] before its creator has it.
+pub fn only_what_is_ours() -> bool {
+    const SE_DEBUG_PRIVILEGE: i32 = 20;
+    let mut token: HANDLE = null_mut();
+    let off = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: LUID {
+                LowPart: SE_DEBUG_PRIVILEGE as u32,
+                HighPart: 0,
+            },
+            Attributes: 0,
+        }],
+    };
+    let mut before = off;
+    before.PrivilegeCount = 0;
+    let mut size = 0u32;
+    // SAFETY: valid pointers and sizes, and the token of this process, closed here.
+    unsafe {
+        let access = TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES;
+        if OpenProcessToken(CURRENT_PROCESS, access, &mut token) == 0 {
+            return false;
+        }
+        let room = size_of_val(&before) as u32;
+        AdjustTokenPrivileges(token, 0, &off, room, &mut before, &mut size);
+        NtClose(token);
+    }
+    // What it was is told only of what changed.
+    before.PrivilegeCount == 1
 }
 
 /// Lets in who Windows would have let into a process made by this one: the list of its token.
@@ -1264,6 +1299,10 @@ mod tests {
                 next: *mut HANDLE,
             ) -> NTSTATUS;
         }
+        // As the killer does.
+        let any = only_what_is_ours();
+        crate::trace::print(&format!("this process could open any other: {any}\n"));
+        assert!(!only_what_is_ours());
         const LAST_FIRST: u32 = 1;
         const QUERY: u32 = 0x1000;
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
