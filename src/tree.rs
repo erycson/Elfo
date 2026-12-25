@@ -39,8 +39,8 @@ mod across;
 mod unreaped;
 pub use across::{abandon, bequeath, hand_over, take_foreign, tell_end};
 pub use unreaped::{
-    Zombie, code_left, forget, has_child, pass, reaped, times_left, used_in_life, zombie, zombies,
-    zombies_of,
+    Zombie, code_left, expect_child, forget, has_child, no_child, pass, reaped, times_left,
+    used_in_life, zombie, zombies, zombies_of,
 };
 
 const SLOTS: usize = 1024;
@@ -1755,5 +1755,22 @@ mod tests {
         assert_eq!((virt(self_pid()), real(1)), (1, Some(self_pid())));
         t.slots[i].pid.store(0, SeqCst);
         assert_eq!((virt(99_999), real(old)), (0, None));
+        // A child is somebody's to wait for even if its parent was killed before it knew of it.
+        let i = reserve().expect("slot");
+        let v = t.slots[i].vpid.load(SeqCst);
+        let e = expect_child(i).expect("entry");
+        assert_eq!(zombies_of(99_998), []);
+        has_child(e, 99_998, 99_997);
+        assert_eq!(zombies_of(99_998), [], "it is being born");
+        was_born(i, 99_997, self_pid(), false);
+        assert_eq!(zombies_of(99_998), []);
+        t.slots[i].pid.store(0, SeqCst);
+        assert_eq!(zombies_of(99_998), [(99_997, v)]);
+        // The other of the two says so late.
+        has_child(e, 99_998, 99_997);
+        no_child(e);
+        assert!(pass(99_997, 99_998, self_pid()));
+        reaped(99_997);
+        assert_eq!(zombies_of(self_pid()), []);
     }
 }

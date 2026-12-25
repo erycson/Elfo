@@ -284,6 +284,7 @@ fn clone_process(
     inherit_handles();
     let parent = std::process::id();
     let slot = tree::reserve();
+    let entry = (slot.filter(|_| hidden.is_none())).and_then(tree::expect_child);
     drop(charge);
     let done = inheritable_event();
 
@@ -331,6 +332,9 @@ fn clone_process(
             base_fs
         });
         console.reattach(parent);
+        if let Some(e) = entry {
+            tree::has_child(e, parent, std::process::id());
+        }
         if let Some(v) = slot {
             tree::was_born(v, std::process::id(), parent, hidden.is_some());
         }
@@ -390,6 +394,9 @@ fn clone_process(
     if st >= 0 {
         crate::cpusets::inherit(info.process);
         // Already in the tree before releasing the temp FS: whatever is created from here on reaches it.
+        if let Some(e) = entry {
+            tree::has_child(e, parent, info.pid as u32);
+        }
         if let Some(v) = slot {
             tree::was_born(v, info.pid as u32, parent, hidden.is_some());
         }
@@ -422,6 +429,9 @@ fn clone_process(
         if let Some(v) = slot {
             tree::give_up(v);
         }
+        if let Some(e) = entry {
+            tree::no_child(e);
+        }
         // SAFETY: nobody else has the event.
         unsafe { CloseHandle(done) };
         return -ENOMEM;
@@ -442,7 +452,6 @@ fn clone_process(
         0 => info.pid as u32,
         v => v,
     };
-    tree::has_child(info.pid as u32, child_virtual, slot);
     watch(info.process, done, info.pid as u32, child_virtual);
     children().push(Child {
         pid: info.pid as u32,

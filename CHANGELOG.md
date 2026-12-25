@@ -74,6 +74,8 @@ All notable changes to this project are written here. The format follows
   started, which then had the disk for itself.
 - The OOM killer no longer takes for memory of the program a file of the container's root that is mapped
   while it looks.
+- A process killed right after a `fork` no longer leaves its child to nobody: when the child ended at once,
+  pid 1 got `ECHILD` instead of it.
 
 ## [0.2.3] - 2026-12-25
 

@@ -58,9 +58,15 @@ impl Entry {
         if self.from.load(SeqCst) != 0 {
             return self.used() && self.code.load(SeqCst) != 0;
         }
-        self.used()
-            && !find_slot(t, self.child())
-                .is_some_and(|v| v.vpid.load(SeqCst) == self.vpid.load(SeqCst))
+        let own = |v: &Slot| v.vpid.load(SeqCst) == self.vpid.load(SeqCst);
+        // Its slot does not have its pid before `was_born`.
+        let unborn = || {
+            (self.at.load(SeqCst) as usize)
+                .checked_sub(1)
+                .and_then(|i| t.slots.get(i))
+                .is_some_and(|v| v.pid.load(SeqCst) == u32::MAX && own(v))
+        };
+        self.used() && !unborn() && !find_slot(t, self.child()).is_some_and(own)
     }
 
     fn keep(&self, v: &Slot) {
@@ -118,21 +124,29 @@ pub(super) fn vacant(t: &Table) -> Option<&Entry> {
     Some(e)
 }
 
-/// This process has a child to reap, `virt` to the guest, in slot `at`.
-pub fn has_child(child: u32, virt: u32, at: Option<usize>) {
-    let Some(t) = table() else { return };
-    let Some(e) = vacant(t) else { return };
-    e.vpid.store(virt, SeqCst);
+/// An entry for the child that is about to be made in slot `at`. It is had before the child is:
+/// this process may be killed as soon as the child runs, and whoever takes what it leaves would
+/// not hear of a child that ended by then.
+pub fn expect_child(at: usize) -> Option<usize> {
+    let t = table()?;
+    let e = vacant(t)?;
+    e.vpid.store(t.slots[at].vpid.load(SeqCst), SeqCst);
     e.uid.store(crate::cred::ids()[0], SeqCst);
-    e.at.store(at.map_or(0, |i| i as u32 + 1), SeqCst);
-    e.key.store(key(self_pid(), child), SeqCst);
-    // It may have ended, and another taken its slot, before there was where to say so.
-    if at.is_some_and(|i| t.slots[i].vpid.load(SeqCst) != virt) {
-        e.at.store(0, SeqCst);
-        e.record[0].store(0, SeqCst);
-    }
-    if let Some(code) = super::reported(t, child, virt) {
-        e.code.store(CODE | u64::from(code), SeqCst);
+    e.at.store(at as u32 + 1, SeqCst);
+    t.unreaped.iter().position(|other| std::ptr::eq(other, e))
+}
+
+/// The child expected in entry `i` exists. Both it and its parent say so, before anyone can take it
+/// for an orphan (see `was_born`): the first of the two does it.
+pub fn has_child(i: usize, parent: u32, child: u32) {
+    let Some(t) = table() else { return };
+    let _ = (t.unreaped[i].key).compare_exchange(FILLING, key(parent, child), SeqCst, SeqCst);
+}
+
+/// The child expected in entry `i` was not made.
+pub fn no_child(i: usize) {
+    if let Some(t) = table() {
+        let _ = (t.unreaped[i].key).compare_exchange(FILLING, 0, SeqCst, SeqCst);
     }
 }
 
