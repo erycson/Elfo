@@ -8,13 +8,18 @@ use std::ptr::null_mut;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use windows_sys::Wdk::Foundation::NtClose;
+use windows_sys::Wdk::Foundation::{NtClose, OBJECT_ATTRIBUTES};
 use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemory};
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
     GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, NTSTATUS,
     STATUS_NO_MORE_ENTRIES, SetHandleInformation,
+};
+use windows_sys::Win32::Security::{
+    ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, GetTokenInformation, InitializeAcl,
+    InitializeSecurityDescriptor, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+    SetSecurityDescriptorDacl, TOKEN_QUERY, TokenDefaultDacl,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
@@ -29,8 +34,8 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_ALL_ACCESS,
-    PROCESS_DUP_HANDLE, THREAD_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_ALL_ACCESS, PROCESS_DUP_HANDLE, THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 #[link(name = "ntdll")]
@@ -273,15 +278,26 @@ fn image_of(file: &std::fs::File) -> Result<Section, i64> {
 
 /// A process of `image` with no thread. Windows ends one when the last handle to it closes, and
 /// that can be the handle of whoever looks at the processes of the machine (the OOM killer does),
-/// closed before the one asked for here is given: `Ok(None)`, and another is to be made.
+/// closed before the one asked for here is given. So nobody may open it until then. Who may open
+/// any process, as an antivirus, still can: `Ok(None)`, and another is to be made.
 fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
     let mut process: HANDLE = null_mut();
-    // SAFETY: valid pointers and section; the process starts with no thread.
+    // SAFETY: valid pointers and section; the process starts with no thread. An empty list lets
+    // nobody in, and the handle given here has all the access whatever the list says.
     unsafe {
+        let mut nobody: ACL = std::mem::zeroed();
+        InitializeAcl(&mut nobody, size_of::<ACL>() as u32, ACL_REVISION);
+        let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let d: *mut c_void = (&raw mut descriptor).cast();
+        InitializeSecurityDescriptor(d, 1); // SECURITY_DESCRIPTOR_REVISION
+        SetSecurityDescriptorDacl(d, 1, &nobody, 0);
+        let mut object: OBJECT_ATTRIBUTES = std::mem::zeroed();
+        object.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
+        object.SecurityDescriptor = &raw const descriptor;
         check(NtCreateProcessEx(
             &mut process,
             PROCESS_ALL_ACCESS,
-            std::ptr::null(),
+            (&raw const object).cast(),
             CURRENT_PROCESS,
             0,
             image.0,
@@ -291,7 +307,7 @@ fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
         ))?;
         // One that ended takes no handle.
         let mut held: HANDLE = null_mut();
-        if DuplicateHandle(
+        let there = DuplicateHandle(
             CURRENT_PROCESS,
             image.0,
             process,
@@ -299,13 +315,41 @@ fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
             0,
             0,
             DUPLICATE_SAME_ACCESS,
-        ) == 0
-        {
+        ) != 0;
+        if !there || !open_to_the_usual(process) {
             NtClose(process);
             return Ok(None);
         }
     }
     Ok(Some(process))
+}
+
+/// Lets in who Windows would have let into a process made by this one: the list of its token.
+fn open_to_the_usual(process: HANDLE) -> bool {
+    let mut token: HANDLE = null_mut();
+    // Aligned for the pointer it starts with, which points further into it.
+    let mut list = [0u64; 512];
+    let mut size = 0u32;
+    // SAFETY: valid pointers and sizes; the list outlives the calls.
+    unsafe {
+        if OpenProcessToken(CURRENT_PROCESS, TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let known = GetTokenInformation(
+            token,
+            TokenDefaultDacl,
+            list.as_mut_ptr().cast(),
+            size_of_val(&list) as u32,
+            &mut size,
+        );
+        NtClose(token);
+        let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+        let d: *mut c_void = (&raw mut descriptor).cast();
+        known != 0
+            && InitializeSecurityDescriptor(d, 1) != 0
+            && SetSecurityDescriptorDacl(d, 1, list[0] as *const ACL, 0) != 0
+            && SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, d) != 0
+    }
 }
 
 /// Whether the process has any thread, which one made by [`keeper`] does not. `h` can query it.
@@ -1239,26 +1283,33 @@ mod tests {
                     }
                 });
             }
-            let mut all = true;
-            for _ in 0..500 {
-                let Ok(made) = with_no_thread(&image) else {
-                    all = false;
-                    break;
+            let mut wrong = None;
+            for turn in 0..500 {
+                let made = match with_no_thread(&image) {
+                    Ok(made) => made,
+                    Err(e) => {
+                        wrong = Some((turn, "not made", e));
+                        break;
+                    }
                 };
                 if let Some(process) = made {
                     let mut h: HANDLE = null_mut();
                     // SAFETY: valid handles; closing the process drops what it holds.
-                    all &= unsafe {
+                    let took = unsafe {
                         let me = CURRENT_PROCESS;
                         let same = DUPLICATE_SAME_ACCESS;
                         DuplicateHandle(me, image.0, process, &mut h, 0, 0, same)
-                    } != 0;
+                    };
+                    if took == 0 {
+                        let e = std::io::Error::last_os_error().raw_os_error();
+                        wrong = Some((turn, "ended", i64::from(e.unwrap_or(0))));
+                    }
                     // SAFETY: made above.
                     unsafe { NtClose(process) };
                 }
             }
             done.store(true, SeqCst);
-            assert!(all);
+            assert_eq!(wrong, None);
         });
     }
 
