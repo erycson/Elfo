@@ -1737,7 +1737,7 @@ fn inotify_tells_a_close_by_the_last_descriptor() {
         "B=/bin/busybox\n\
          $B mkdir /t /t/d\n\
          $B inotifyd - /t/d:nw >/t/ev & W=$!\n\
-         until [ -s /t/ev ]; do $B touch /t/d/probe; $B sleep 0.1; done\n\
+         until [ -s /t/ev ]; do echo >/t/d/probe; $B sleep 0.1; done\n\
          exec 3>/t/d/f 4>&3\n\
          exec 3>&-\n\
          $B touch /t/d/one-left\n\
