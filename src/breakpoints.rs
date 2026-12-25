@@ -1,18 +1,19 @@
 //! Places the processor stops at before it runs what is there, by its own debug registers: the code
 //! keeps its bytes and runs at full speed until something gets to one of them. Each thread has its
 //! own registers, so every one of the process is set; a new thread sets its own ([`own`]).
+//!
+//! Something else may take them: a debugger, or a program that calls Windows by itself, which this
+//! does not contain (`docs`, "Security boundary"). No system call of Linux gets to them (`ptrace` is
+//! refused). It is noticed at the next exception of a thread, so one that has none before it gets to
+//! a place no longer watched is not stopped there.
 
-use std::ptr::null_mut;
+use crate::others;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Relaxed, SeqCst},
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, NTSTATUS, STATUS_THREAD_IS_TERMINATING};
+use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, STATUS_THREAD_IS_TERMINATING};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, GetThreadId, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT,
-    THREAD_SUSPEND_RESUME,
-};
 
 /// How many there are.
 pub const MOST: usize = 4;
@@ -20,23 +21,12 @@ pub const MOST: usize = 4;
 const CONTEXT_DEBUG_REGISTERS: u32 = 0x0010_0010;
 const DEBUG_REGISTERS: u32 = 0x10;
 
-const CURRENT_PROCESS: HANDLE = -1isize as HANDLE;
 const CURRENT_THREAD: HANDLE = -2isize as HANDLE;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
-    fn NtGetNextThread(
-        process: HANDLE,
-        after: HANDLE,
-        access: u32,
-        attributes: u32,
-        flags: u32,
-        next: *mut HANDLE,
-    ) -> NTSTATUS;
     fn NtGetContextThread(thread: HANDLE, context: *mut CONTEXT) -> NTSTATUS;
     fn NtSetContextThread(thread: HANDLE, context: *const CONTEXT) -> NTSTATUS;
-    fn NtSuspendThread(thread: HANDLE, before: *mut u32) -> NTSTATUS;
-    fn NtResumeThread(thread: HANDLE, before: *mut u32) -> NTSTATUS;
 }
 
 /// CONTEXT must be 16-byte aligned (XMM); the windows-sys type does not guarantee it.
@@ -71,39 +61,15 @@ pub fn set(places: &[u64]) -> bool {
         place.store(places.get(k).copied().unwrap_or(0), SeqCst);
     }
     let r = registers();
-    // SAFETY: no preconditions.
-    let this = unsafe { GetCurrentThreadId() };
-    let access = THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
-    let mut all = true;
-    let mut thread: HANDLE = null_mut();
-    loop {
-        let mut next: HANDLE = null_mut();
-        // SAFETY: valid pointers; each handle is closed once the next one is had. Nothing is
-        // allocated, nor any lock taken, while a thread is suspended.
-        unsafe {
-            let st = NtGetNextThread(CURRENT_PROCESS, thread, access, 0, 0, &mut next);
-            if !thread.is_null() {
-                CloseHandle(thread);
-            }
-            if st < 0 {
-                break;
-            }
-            thread = next;
-            let st = if GetThreadId(thread) == this {
-                NtSetContextThread(CURRENT_THREAD, &r.0)
-            } else {
-                let suspended = NtSuspendThread(thread, null_mut());
-                if suspended < 0 {
-                    suspended
-                } else {
-                    let st = NtSetContextThread(thread, &r.0);
-                    NtResumeThread(thread, null_mut());
-                    st
-                }
-            };
-            all &= st >= 0 || st == STATUS_THREAD_IS_TERMINATING;
-        }
-    }
+    // SAFETY: a valid context, with nothing but the debug registers.
+    let give = |thread: HANDLE| unsafe { NtSetContextThread(thread, &r.0) };
+    let mut all = give(CURRENT_THREAD) >= 0;
+    let _turn = others::turn();
+    others::each(others::CHANGE, |thread| {
+        let st = others::suspended(thread, || give(thread));
+        // One that cannot be suspended is on its way out.
+        all &= st.is_none_or(|st| st >= 0 || st == STATUS_THREAD_IS_TERMINATING);
+    });
     all && mine && held()
 }
 

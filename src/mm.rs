@@ -29,7 +29,7 @@ use crate::rewrite::{Points, arrive};
 use crate::section::{self, Section};
 use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
 use crate::{breakpoints, files, rewrite, trace, veh};
-use iced_x86::Code;
+use iced_x86::{Code, Decoder, DecoderOptions};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -378,8 +378,11 @@ thread_local! {
     /// Last repeated access with nothing to mount: address and the `UNMOUNTS` of that time.
     static REPEATED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static WITH_LOCK: Cell<bool> = const { Cell::new(false) };
-    /// Page released for one instruction in `fault`.
-    static STEP: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+    /// Pages released for one instruction in `fault`: which, the protection for it and the one
+    /// they have otherwise.
+    static STEP: Cell<[(u64, u32, u32); 2]> = const { Cell::new([(0, 0, 0); 2]) };
+    /// The other threads are suspended for it, and it is their turn after.
+    static LONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// `STATE` held by this thread. Marks who has it, so `missing` and `touch` can tell the thread
@@ -1060,8 +1063,8 @@ fn written(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         return Some(Fault::Retry);
     }
     // The instruction writes to its own page.
-    step_with(page);
-    protect_regions(page, PAGE, PAGE_EXECUTE_READWRITE).ok()?;
+    protect_regions(page, PAGE, PAGE_READWRITE).ok()?;
+    step_with(page, PAGE_EXECUTE_READWRITE, PAGE_READWRITE);
     Some(Fault::Step(rip, rsp))
 }
 
@@ -1127,14 +1130,19 @@ fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         st.gates.insert(page, gate);
         return Some(Fault::Go(copy));
     }
-    let next = prove(st, page, rip, rsp, &mut gate);
-    if gate.suspects.is_empty() {
-        section::protect(page, PAGE, gate.open).ok()?;
-        return Some(Fault::Retry);
-    }
+    let next = match prove(st, page, rip, &mut gate) {
+        Ok(found) => {
+            if gate.suspects.is_empty() || at_once(st, page, rip, &mut gate) {
+                section::protect(page, PAGE, gate.open).ok()?;
+                return Some(Fault::Retry);
+            }
+            elsewhere(st, page, (rip, rsp), &found, &mut gate)
+        }
+        Err(what) => what,
+    };
     section::protect(page, PAGE, gate.closed()).ok()?;
     let steps = matches!(next, Some(Fault::Step(..)));
-    // While one thread steps, the page is open to the others.
+    // While one thread steps, the others are stopped.
     let others = steps && !crate::threads::alone();
     if ((steps || matches!(next, Some(Fault::Site))) && gate.opened == 0 || others)
         && open_with_stops(st, page, &mut gate)
@@ -1142,11 +1150,34 @@ fn arrived(st: &mut State, page: u64, rip: u64, rsp: u64) -> Option<Fault> {
         return Some(Fault::Retry);
     }
     if steps {
-        step_with(page);
-        section::protect(page, PAGE, PAGE_EXECUTE_READ).ok()?;
+        // The instruction may write to its own page.
+        let open = match gate.written() {
+            true => PAGE_EXECUTE_READWRITE,
+            false => PAGE_EXECUTE_READ,
+        };
+        step_with(page, open, gate.closed());
     }
     st.gates.insert(page, gate);
     next
+}
+
+/// Lets `page`, of a file, run in its place from the first time something comes to it, if the
+/// processor can watch what is suspect in it besides what it watches already: most have an
+/// instruction that nothing in the file proves to be one.
+fn at_once(st: &mut State, page: u64, rip: u64, gate: &mut Gate) -> bool {
+    let places = stops_of(gate);
+    let watched: usize = st.stops.iter().map(|o| o.places.len()).sum();
+    gate.opened == 0
+        && !places.contains(&rip)
+        && watched + places.len() <= breakpoints::MOST
+        && open_with_stops(st, page, gate)
+}
+
+/// Is the code of `page` made by the program itself? It may read it, and write to what it made:
+/// nothing but the `syscall`s is changed there.
+fn generated(st: &State, page: u64) -> bool {
+    let vma = st.vmas.range(..=page).next_back().map(|(_, v)| v);
+    vma.is_some_and(|v| matches!(v.obj, Obj::Anon(None) | Obj::Closed) && v.name.starts_with('['))
 }
 
 /// Lets `page` run in its place, with the processor told to stop at what is suspect in it, and at
@@ -1157,7 +1188,7 @@ fn open_with_stops(st: &mut State, page: u64, gate: &mut Gate) -> bool {
     gate.opened += 1;
     let places = stops_of(gate);
     let most = breakpoints::MOST;
-    if st.no_stops || gate.written() || places.len() > most {
+    if st.no_stops || gate.written() || places.len() > most || places.iter().any(|&p| blind(p)) {
         return false;
     }
     if !st.stops.is_empty() && !breakpoints::held() {
@@ -1187,6 +1218,24 @@ fn open_with_stops(st: &mut State, page: u64, gate: &mut Gate) -> bool {
         set_stops(st);
     }
     set
+}
+
+/// May an instruction that ends at `place` keep the processor from stopping there?
+fn blind(place: u64) -> bool {
+    const LONGEST: u64 = 15;
+    let from = (place - LONGEST).max(place & !(PAGE - 1));
+    let from = if readable(from - 1) {
+        place - LONGEST
+    } else {
+        from
+    };
+    // SAFETY: the page of the gate, and the one before if it can be read.
+    let bytes = unsafe { crate::mem::slice(from, (place - from) as usize) };
+    (0..bytes.len()).any(|k| {
+        let at = from + k as u64;
+        let i = Decoder::with_ip(64, &bytes[k..], at, DecoderOptions::NONE).decode();
+        !i.is_invalid() && i.next_ip() == place && arrive::blinds(&i)
+    })
 }
 
 /// Where an instruction whose last two bytes are a suspect of `gate` may start.
@@ -1271,16 +1320,22 @@ pub fn thread_born() {
 
 /// In the child of a `fork`, whose thread is new to Windows.
 pub fn in_child() {
+    crate::others::in_child();
     thread_born();
 }
 
 /// Follows the code from `rip`, patches the `syscall`s it comes to and takes out of the gate what
-/// is settled. If something is left, says how to run the code without the page.
-fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Option<Fault> {
+/// is settled. Returns what it found, or what to do if there is no code there.
+fn prove(
+    st: &mut State,
+    page: u64,
+    rip: u64,
+    gate: &mut Gate,
+) -> Result<BTreeMap<u64, arrive::Step>, Option<Fault>> {
     const LONGEST: u64 = 15;
     let end = page + PAGE;
     if rip >= end || rip + LONGEST <= page {
-        return None;
+        return Err(None);
     }
     let from = rip.min(page);
     let to = end + if readable(end) { LONGEST } else { 0 };
@@ -1294,7 +1349,7 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
     let mut found = arrive::reached(&bytes, from, from..end, rip, &site);
     if found.is_empty() {
         // Cut short by the end of what is mapped, or not an instruction.
-        return (rip + LONGEST <= to).then_some(Fault::Illegal);
+        return Err((rip + LONGEST <= to).then_some(Fault::Illegal));
     }
     let mut sites = Vec::new();
     for (&ip, step) in &mut found {
@@ -1307,25 +1362,85 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
     let new: Vec<u64> = sites.iter().map(|i| i.ip()).collect();
     veh::add_sites(sites);
     for ip in new {
-        put(st, ip, 0xCC).ok()?;
+        put(st, ip, 0xCC).map_err(|_| None)?;
     }
-    let vma = st.vmas.range(..=page).next_back().map(|(_, v)| v);
-    let generated = vma
-        .is_some_and(|v| matches!(v.obj, Obj::Anon(None) | Obj::Closed) && v.name.starts_with('['));
-    gate.suspects.retain(|&at| {
-        !arrive::covers(&found, at)
-            && (!generated || arrive::reads_as_syscall(&bytes, from, rip, at))
-    });
-    if gate.suspects.is_empty() {
-        return None;
+    if !generated(st, page) {
+        carry_off(st, page, gate, &found, (&bytes, from)).map_err(|_| None)?;
     }
-    if let Some(entry) = copy_code(st, page, rip, &found) {
+    let site = |at: u64| found.get(&at).is_some_and(|s| s.site);
+    gate.suspects.retain(|&at| !site(at) && !changed(at));
+    Ok(found)
+}
+
+/// Is what is at `at` no longer the bytes of a `syscall`? The page can be read.
+fn changed(at: u64) -> bool {
+    // SAFETY: a suspect of a page that is there, seen in it before with the byte that follows.
+    let byte = |at: u64| unsafe { crate::mem::slice(at, 1)[0] };
+    byte(at) != 0x0F || readable(at + 1) && byte(at + 1) != 0x05
+}
+
+/// Moves the instructions of `page` that have a suspect inside, now that they are known to be
+/// instructions, to stubs without those bytes (see [`rewrite::carry`]). `code` is what `found` was
+/// found in, and where it is.
+fn carry_off(
+    st: &mut State,
+    page: u64,
+    gate: &Gate,
+    found: &BTreeMap<u64, arrive::Step>,
+    (code, from): (&[u8], u64),
+) -> Result<(), i64> {
+    let inside = |at: u64| {
+        // The bytes may be in two instructions.
+        [at, at + 1].into_iter().find_map(|at| {
+            let (_, s) = found.range(..=at).next_back()?;
+            let whole = s.ins.ip() >= page && s.ins.next_ip() <= page + PAGE;
+            (whole && !s.site && s.ins.next_ip() > at && s.ins.len() >= 5).then_some(s.ins)
+        })
+    };
+    let list: Vec<_> = gate.suspects.iter().filter_map(|&at| inside(at)).collect();
+    if list.is_empty() || gate.written() {
+        return Ok(());
+    }
+    let Some(at) = room_for_copy(st, page, PAGE) else {
+        return Ok(());
+    };
+    let mut next = at;
+    for ins in list {
+        let pool = (next, at + PAGE - next);
+        // Nobody runs in the page, and what is left of an instruction already begun is not read.
+        if let Some((patch, end)) = rewrite::carry_off(&ins, code, from, pool) {
+            for (k, byte) in patch.into_iter().enumerate() {
+                put(st, ins.ip() + k as u64, byte)?;
+            }
+            next = end.next_multiple_of(16);
+        }
+    }
+    if next == at {
+        not_used(st, at, PAGE);
+        return Ok(());
+    }
+    section::protect(at, PAGE, PAGE_EXECUTE_READ)?;
+    taken(st, page, at, PAGE);
+    Ok(())
+}
+
+/// How to run what was `found` from `rip` without its page.
+fn elsewhere(
+    st: &mut State,
+    page: u64,
+    (rip, rsp): (u64, u64),
+    found: &BTreeMap<u64, arrive::Step>,
+    gate: &mut Gate,
+) -> Option<Fault> {
+    if let Some(entry) = copy_code(st, page, rip, found) {
         gate.copies.insert(rip, entry);
         return Some(Fault::Go(entry));
     }
     // An instruction that only works in its place, or for whose copy there is no room, alone.
     Some(if found[&rip].site {
         Fault::Site
+    } else if arrive::blinds(&found[&rip].ins) {
+        Fault::Illegal
     } else {
         Fault::Step(rip, rsp)
     })
@@ -1389,6 +1504,22 @@ fn room_for_copy(st: &mut State, page: u64, len: u64) -> Option<u64> {
     Some(at)
 }
 
+/// What [`room_for_copy`] gave was not used.
+fn not_used(st: &mut State, at: u64, len: u64) {
+    if st.room.iter().all(|r| r.0 != at) {
+        st.spare.push((at, len));
+    }
+}
+
+/// What [`room_for_copy`] gave has code of `page` in it from here on.
+fn taken(st: &mut State, page: u64, at: u64, len: u64) {
+    if let Some(room) = st.room.iter_mut().find(|r| r.0 == at) {
+        room.0 += len;
+        st.room.retain(|r| r.0 != r.1);
+    }
+    st.copied.entry(page).or_default().push((at, len));
+}
+
 /// Puts a copy of `found`, or of its instruction at `rip` alone, near `page`; returns where to
 /// enter it. The copies stay until the page is unmapped: some thread may be in them, and the frames
 /// of its signals name their addresses.
@@ -1407,19 +1538,13 @@ fn copy_code(
         arrive::moved(&alone, rip, at)
     });
     let Some(copy) = copy.filter(|c| c.code.len() as u64 <= len) else {
-        if st.room.iter().all(|r| r.0 != at) {
-            st.spare.push((at, len));
-        }
+        not_used(st, at, len);
         return None;
     };
     // SAFETY: the block just committed, long enough.
     unsafe { crate::mem::slice_mut(at, copy.code.len()) }.copy_from_slice(&copy.code);
     section::protect(at, len, PAGE_EXECUTE_READ).ok()?;
-    if let Some(room) = st.room.iter_mut().find(|r| r.0 == at) {
-        room.0 += len;
-        st.room.retain(|r| r.0 != r.1);
-    }
-    st.copied.entry(page).or_default().push((at, len));
+    taken(st, page, at, len);
     let entry = copy.entry;
     veh::add_sites(copy.sites.clone());
     arrive::made(copy);
@@ -1440,18 +1565,54 @@ pub fn point_changed(rip: u64, registered: impl FnOnce() -> bool) -> bool {
 
 /// The single step of `fault` needs `page` unprotected, and maybe the one before too: an
 /// instruction may be in two.
-fn step_with(page: u64) {
+fn step_with(page: u64, open: u32, closed: u32) {
+    let (new, none) = ((page, open, closed), (0, 0, 0));
     let [first, second] = STEP.get();
-    STEP.set(match (first, second) {
-        (0, _) => [page, 0],
-        (first, 0) if first != page => [first, page],
-        _ => return,
+    STEP.set(match (first.0, second.0) {
+        (0, _) => [new, none],
+        (first, _) if first == page => [new, second],
+        _ => [first, new],
     });
+}
+
+/// Unprotects the pages of the step [`fault`] asked for, right before it. They are open to every
+/// thread, so the others are stopped until [`pause_step`]. `false`: they could not be.
+pub fn begin_step() -> bool {
+    if !crate::threads::alone() {
+        let turn = crate::others::turn();
+        if !crate::others::stop() {
+            return false;
+        }
+        std::mem::forget(turn);
+        LONE.set(true);
+    }
+    let all = (STEP.get().iter().filter(|p| p.0 != 0))
+        .all(|&(page, open, _)| section::protect(page, PAGE, open).is_ok());
+    if !all {
+        pause_step();
+    }
+    all
+}
+
+/// The step came to an exception, its own at the end or another: before anything is done about it,
+/// the pages are closed and the other threads go on. Takes no lock: they may have any.
+pub fn pause_step() {
+    if !LONE.get() {
+        return;
+    }
+    LONE.set(false);
+    for (page, _, closed) in STEP.get().into_iter().filter(|p| p.0 != 0) {
+        if section::protect(page, PAGE, closed).is_err() {
+            std::process::abort();
+        }
+    }
+    crate::others::go_on();
+    crate::others::end_turn();
 }
 
 /// End of the single step of `fault`.
 pub fn step_rwx() -> bool {
-    let pages = STEP.replace([0; 2]);
+    let pages = STEP.replace([(0, 0, 0); 2]).map(|p| p.0);
     for page in pages.into_iter().filter(|&p| p != 0) {
         let done = state(|st| {
             let closed = st.gates.get(&page).map_or(PAGE_READWRITE, Gate::closed);

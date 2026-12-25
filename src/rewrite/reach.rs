@@ -81,13 +81,6 @@ impl Bits {
         self.0[word + 1] &= !((bits >> 64) as u64);
     }
 
-    /// Sets `len` bits, up to 63.
-    fn set_run(&mut self, from: usize, len: usize) {
-        let (word, bits) = (from / 64, ((1u128 << len) - 1) << (from % 64));
-        self.0[word] |= bits as u64;
-        self.0[word + 1] |= (bits >> 64) as u64;
-    }
-
     /// Sets the bits of `from..to`, any number of them.
     fn set_range(&mut self, from: usize, to: usize) {
         if from >= to {
@@ -143,8 +136,6 @@ pub struct Reached {
     pub starts: Bits,
     /// The bytes of instructions.
     pub covered: Bits,
-    /// The bytes of what is an instruction if anything there runs (see [`Walk::islands`]).
-    pub inside: Bits,
     /// Where a jump, a call or a pointer may lead.
     pub targets: Bits,
     /// The `syscall` instructions and the `fs:` accesses, sorted.
@@ -198,7 +189,6 @@ fn walk(code: &[u8], ip0: u64, known: &Known, ahead: Ahead) -> Reached {
         walk.tables(memory, 0);
     }
     walk.gaps(known.bare, known.memory);
-    walk.islands();
     walk.done(known)
 }
 
@@ -252,10 +242,6 @@ struct Attempt {
     calls: Vec<u32>,
     /// Where it leads outside the gap.
     leads: Vec<u32>,
-    /// Is it one function, without those it calls?
-    alone: bool,
-    /// Jumps that led to where an instruction was already found.
-    agree: usize,
 }
 
 /// What reads as code in a gap but does not count as such yet. It would if a place it leads to
@@ -278,7 +264,6 @@ impl<'a> Walk<'a> {
             out: Reached {
                 starts: bits(),
                 covered: bits(),
-                inside: bits(),
                 targets: bits(),
                 sites: Vec::new(),
                 indirect: Vec::new(),
@@ -508,9 +493,6 @@ impl<'a> Walk<'a> {
                 break false;
             }
         };
-        // All of it reads as code, whatever leads there: see [`Walk::islands`].
-        let agree: usize = all.iter().map(|a| a.0.agree).sum();
-        let seen = whole && agree >= islands::LEADS;
         let mut later = Later::default();
         for (attempt, taken) in all {
             let known = attempt.linked
@@ -529,9 +511,6 @@ impl<'a> Walk<'a> {
             } else {
                 (later.starts).extend(attempt.found.first().map(|&(at, _)| at));
                 later.leads.extend(attempt.leads);
-                if seen {
-                    self.settle(&attempt.found);
-                }
                 self.forget(&attempt.found, before);
             }
         }
@@ -740,10 +719,8 @@ impl<'a> Walk<'a> {
                 Flow::Call => {
                     // One that takes its return address starts no function.
                     let takes_return = step.to.is_some_and(|to| self.takes_return(to, end));
-                    if !self.attempt.as_ref().is_some_and(|a| a.alone) {
-                        self.run_targets.extend(step.to.map(|to| to as u32));
-                        self.run_call = step.to.filter(|_| !takes_return);
-                    }
+                    self.run_targets.extend(step.to.map(|to| to as u32));
+                    self.run_call = step.to.filter(|_| !takes_return);
                     self.keep_run();
                     if self.ends.has(end) || takes_return {
                         return;
@@ -843,9 +820,6 @@ impl<'a> Walk<'a> {
                 }
             }
             attempt.calls.extend(self.run_call.map(|at| at as u32));
-            let starts = &self.out.starts;
-            let found = |&&at: &&u32| starts.has(at as usize);
-            attempt.agree += self.run_targets.iter().filter(found).count();
         } else if let Some(at) = self.run_call {
             self.called.set(at);
         }
@@ -1148,7 +1122,7 @@ mod tests {
     #[test]
     fn runs_of_bits_across_words() {
         let mut bits = Bits::new(200);
-        bits.set_run(60, 10);
+        bits.set_range(60, 70);
         assert_eq!(bits.first(0, 200, true), Some(60));
         assert_eq!(bits.first(60, 200, false), Some(70));
         assert_eq!(bits.first(0, 60, true), None);

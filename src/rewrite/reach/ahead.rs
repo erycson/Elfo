@@ -262,7 +262,7 @@ mod tests {
         };
         let found = |ahead: Ahead| {
             let r = walk(&code, 0x1000, &known, ahead);
-            (r.starts.0, r.covered.0, r.inside.0, r.targets.0, r.sites)
+            (r.starts.0, r.covered.0, r.targets.0, r.sites)
         };
         assert!(found(Ahead::of(&code)) == found(Ahead::none()));
     }

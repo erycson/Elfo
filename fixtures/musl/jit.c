@@ -31,9 +31,10 @@ static void *other(void *p) {
     return 0;
 }
 
-// jmp +2; <0F 05, a constant>; mov eax, 39; syscall; ret: over and over, each time in new memory.
+// jmp +10; <0F 05, a constant, more times than the processor can watch>; mov eax, 39; syscall; ret:
+// over and over, each time in new memory.
 static int unmapped(long pid) {
-    unsigned char c[] = {0xeb, 2, 0x0f, 0x05, 0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3};
+    unsigned char c[] = {0xeb, 10, 0x0f, 0x05, 0x0f, 0x05, 0x0f, 0x05, 0x0f, 0x05, 0x0f, 0x05, 0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3};
     int ok = 1;
     for (int i = 0; i < 300; i++) {
         unsigned char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

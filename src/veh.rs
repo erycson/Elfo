@@ -96,6 +96,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: Windows passes valid pointers for the duration of the handler call.
     let ctx = unsafe { &mut *(*info).ContextRecord };
     breakpoints::leave_alone(ctx);
+    crate::mm::pause_step();
     // SAFETY: the same pointers Windows passed.
     let result = unsafe { on_host_stack(info) };
     // Changed by the handler through `info`.
@@ -373,6 +374,11 @@ fn go_on(ctx: &mut CONTEXT, what: Fault) -> i32 {
             (ctx.Rip, ctx.Rsp) = (rip, rsp);
             BOTH_STEP.set(ctx.EFlags & delivery::TF != 0);
             ctx.EFlags |= delivery::TF;
+            let _d = threads::enter();
+            if !crate::mm::begin_step() {
+                drop(_d);
+                return fail(ctx, signals::SIGILL, 2, rip);
+            }
         }
         Fault::Site => {
             let found = {
@@ -394,6 +400,11 @@ fn go_on(ctx: &mut CONTEXT, what: Fault) -> i32 {
 fn settle(ctx: &mut CONTEXT) {
     if let Some((rip, rsp)) = arrive::original(ctx.Rip, ctx.Rsp) {
         (ctx.Rip, ctx.Rsp) = (rip, rsp);
+    } else if let Some((rip, rsp, saved)) = crate::rewrite::original(ctx.Rip, ctx.Rsp) {
+        (ctx.Rip, ctx.Rsp) = (rip, rsp);
+        if let Some((r, was)) = saved {
+            crate::regs::write(ctx, r, was).expect("a register of the loader's choice");
+        }
     }
 }
 

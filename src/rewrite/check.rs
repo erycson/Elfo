@@ -25,10 +25,13 @@ struct Count {
     syscalls: usize,
     traps: usize,
     fs: usize,
+    carriers: usize,
     in_functions: usize,
     in_nothing: usize,
     in_objects: usize,
     suspects: usize,
+    /// Of what is there after the patches, the bytes of a `syscall` that are no suspect.
+    unseen: usize,
     suspect_files: usize,
     suspect_pages: usize,
     blind: Blind,
@@ -45,10 +48,6 @@ struct Blind {
     right: usize,
     unknown: usize,
     wrong: usize,
-    /// With nothing known at all: the bytes of a `syscall` that were settled by what is around
-    /// them, and those that are a `syscall` after all.
-    around: usize,
-    missed: usize,
 }
 
 impl Count {
@@ -59,10 +58,12 @@ impl Count {
         self.syscalls += o.syscalls;
         self.traps += o.traps;
         self.fs += o.fs;
+        self.carriers += o.carriers;
         self.in_functions += o.in_functions;
         self.in_nothing += o.in_nothing;
         self.in_objects += o.in_objects;
         self.suspects += o.suspects;
+        self.unseen += o.unseen;
         self.suspect_files += o.suspect_files;
         self.suspect_pages += o.suspect_pages;
         self.blind.files += o.blind.files;
@@ -70,8 +71,6 @@ impl Count {
         self.blind.right += o.blind.right;
         self.blind.unknown += o.blind.unknown;
         self.blind.wrong += o.blind.wrong;
-        self.blind.around += o.blind.around;
-        self.blind.missed += o.blind.missed;
     }
 }
 
@@ -84,6 +83,28 @@ fn files_in(folder: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+/// `code`, at `from`, as it is once the trampolines are there.
+fn patched(s: &Scan, code: &[u8], from: u64) -> Vec<u8> {
+    let mut out = code.to_vec();
+    // As far from the code as the stubs of a program may be.
+    let mut put = |ip: u64, bytes: &[u8]| {
+        let at = (ip - from) as usize;
+        out[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    let mut at = (from + code.len() as u64).next_multiple_of(GRAN);
+    for t in &s.tramps {
+        while carry::holds(&finish(t, at)) || carry::holds(&t.patch(at)) {
+            at += STUB_ALIGN;
+        }
+        put(t.ip, &t.patch(at));
+        at += (t.size() as u64).next_multiple_of(STUB_ALIGN);
+    }
+    for i in &s.traps {
+        put(i.ip(), &[INT3, NOP]);
+    }
+    out
 }
 
 fn check(path: &Path, file: &[u8], count: &mut Count, list: &mut Vec<String>) {
@@ -111,12 +132,13 @@ fn check(path: &Path, file: &[u8], count: &mut Count, list: &mut Vec<String>) {
         let patches = (s
             .traps
             .iter()
-            .map(|i| (i.ip(), i.next_ip(), i.code(), true)))
-        .chain(s.tramps.iter().map(|t| (t.ip, t.ret, t.sys.code(), false)));
-        for (a, b, code, trap) in patches {
-            count.syscalls += usize::from(code == Code::Syscall);
+            .map(|i| (i.ip(), i.next_ip(), i.code(), true, true)))
+        .chain((s.tramps.iter()).map(|t| (t.ip, t.ret, t.sys.code(), false, t.how == How::Site)));
+        for (a, b, code, trap, site) in patches {
+            count.syscalls += usize::from(site && code == Code::Syscall);
             count.traps += usize::from(trap);
-            count.fs += usize::from(code != Code::Syscall);
+            count.fs += usize::from(site && code != Code::Syscall);
+            count.carriers += usize::from(!site);
             let what = if within(&layout.objects, a, b) {
                 count.in_objects += 1;
                 "OBJECT"
@@ -130,10 +152,24 @@ fn check(path: &Path, file: &[u8], count: &mut Count, list: &mut Vec<String>) {
             list.push(format!("{}\t{a:x}\t{:x}\t{what}", path.display(), b - 1));
         }
         count.code += to - from;
+        let after = patched(&s, code, from);
+        let mut raw: Vec<u32> = pairs(&after, 0, after.len());
+        raw.retain(|at| s.suspects.binary_search(at).is_err());
+        count.unseen += raw.len();
+        list.extend((raw.iter()).map(|at| {
+            let at = from + u64::from(*at);
+            format!("{}\t{at:x}\t{at:x}\tUNSEEN", path.display())
+        }));
         left += s.suspects.len();
         for &at in &s.suspects {
             let at = from + u64::from(at);
-            list.push(format!("{}\t{at:x}\t{:x}\tsuspect", path.display(), at + 1));
+            let near = &code
+                [(at - from).saturating_sub(8) as usize..code.len().min((at - from) as usize + 8)];
+            list.push(format!(
+                "{}\t{at:x}\t{:x}\tsuspect {near:02x?}",
+                path.display(),
+                at + 1
+            ));
         }
         let mut pages: Vec<u32> = s.suspects.iter().map(|at| at / PAGE as u32).collect();
         pages.dedup();
@@ -165,19 +201,15 @@ fn check(path: &Path, file: &[u8], count: &mut Count, list: &mut Vec<String>) {
             })
         };
         let (all, some) = (reach(layout), reach(&blind));
-        left += suspects(code, &some).len();
+        let mut scan = Scan::default();
+        rest(code, from, &some, &mut scan);
+        left += scan.suspects.len();
         let none = reach::reach(code, from, &Known::default());
         let mut at = 0;
         while let Some(next) = reach::syscall_bytes(&code[at..]) {
             at += next;
             let place = from + at as u64;
             for (found, how) in [(&some, "tables"), (&none, "alone")] {
-                let settled = found.inside.has(at) && found.inside.has(at + 1);
-                count.blind.around += usize::from(settled);
-                if settled && all.starts.has(at) {
-                    count.blind.missed += 1;
-                    list.push(format!("{}\t{place:x}\t{how}\tMISSED", path.display()));
-                }
                 if found.starts.has(at) && all.covered.has(at) && !all.starts.has(at) {
                     count.blind.wrong += 1;
                     list.push(format!("{}\t{place:x}\t{how}\tWRONG", path.display()));
@@ -244,9 +276,10 @@ fn every_patch_is_outside_the_data() {
         start.elapsed()
     );
     println!(
-        "patched: {} syscall, {} fs:, of them {} by int3; {} in functions, {} in no symbol, {} in objects",
+        "patched: {} syscall, {} fs:, {} with those bytes inside; {} by int3; {} in functions, {} in no symbol, {} in objects",
         count.syscalls,
         count.fs,
+        count.carriers,
         count.traps,
         count.in_functions,
         count.in_nothing,
@@ -258,15 +291,11 @@ fn every_patch_is_outside_the_data() {
     );
     let blind = &count.blind;
     println!(
-        "settled by what is around: {} suspects, {} wrong",
-        blind.around, blind.missed
-    );
-    println!(
         "without tables: {} files, {} with no suspect; {} sites right, {} not known, {} wrong",
         blind.files, blind.settled, blind.right, blind.unknown, blind.wrong
     );
     assert!(count.files > 0);
     assert_eq!(count.in_objects, 0);
+    assert_eq!(count.unseen, 0);
     assert_eq!(count.blind.wrong, 0);
-    assert_eq!(count.blind.missed, 0);
 }

@@ -35,10 +35,15 @@ All notable changes to this project are written here. The format follows
   upgrade does not disassemble everything again (8.5 s to 2.0 s for a very large program).
 - The first run of a very large program takes some 10 to 20% less: several threads decode its code
   ahead of the walk that follows it.
-- Far fewer pages run in copies or by the debug registers: a `syscall` repeated after a signal is
-  proven where nothing leads to it, and a `0F 05` inside an instruction of code that agrees with
-  itself is no longer in doubt. In 4,415 files, 30 pages have such bytes instead of 452, and none has
-  more than the four the debug registers can watch (39 had).
+- Every `0F 05` that can run is accounted for. One inside an instruction, in a constant or a distance,
+  was left there, and a jump into it ran it as a system call of Windows: the instruction now runs in a
+  stub without those bytes (about 1 ns each time). Those in parts of an executable segment that no
+  section calls code, and in code a program generates, have a guard as well.
+- Far fewer pages have a `0F 05` in doubt: a `syscall` repeated after a signal is proven where nothing
+  leads to it. In 4,415 files, 167 pages have one instead of 452. Such a page runs in its place from
+  the first arrival while the debug registers are free, not after 64 of them.
+- An instruction that has to run alone in a page without execute permission does it with the other
+  threads stopped: they could run what was in doubt there meanwhile.
 - The code a signal handler returns to in a static musl program is proven before it runs. Its page
   could stay without execution, and every call into it took a fault.
 - The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.

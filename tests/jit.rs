@@ -38,6 +38,23 @@ fn the_copy_of_code_goes_with_its_mapping() {
     );
 }
 
+/// Inside constants, distances and data, of the program or made by it: before anything ran there or
+/// after, with the processor watching or with too much for it to watch, and with other threads there.
+#[test]
+fn a_syscall_hidden_in_something_else_is_the_linux_one_or_a_trap() {
+    for mode in ["all", "first"] {
+        for env in [&[][..], &[("ELFO_NO_TRAMP", "1")]] {
+            let out = run_loader(&fixture("musl/hidden"), &[mode], env);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && !text.contains("FAILED") && text.contains("all done"),
+                "{mode}: {}",
+                describe(&out)
+            );
+        }
+    }
+}
+
 /// How many times something arrived at a page with a gate, by each process that ended.
 fn arrivals(trace: &str) -> Vec<u32> {
     (trace.lines())

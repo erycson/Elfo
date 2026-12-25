@@ -353,6 +353,7 @@ pub fn poke(i: usize) {
         }
         // SAFETY: handle of the thread itself, with full access; nothing is allocated while it is
         // suspended.
+        let turn = crate::others::turn();
         unsafe {
             if SuspendThread(h) == u32::MAX {
                 return;
@@ -386,6 +387,7 @@ pub fn poke(i: usize) {
                 return;
             }
         }
+        drop(turn);
         std::thread::yield_now();
     }
 }
@@ -799,6 +801,7 @@ pub fn end_other() {
             if turns < 20 || h.is_null() || l.inside.load(SeqCst) {
                 continue;
             }
+            let _turn = crate::others::turn();
             // SAFETY: handle of the thread itself, saved in the entry.
             unsafe {
                 if SuspendThread(h) == u32::MAX {

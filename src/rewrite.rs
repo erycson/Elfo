@@ -15,6 +15,9 @@
 //! jump target falls inside it after the start, and if its function has no jump to a place not
 //! known. Otherwise, int3.
 //!
+//! An instruction that has those two bytes inside it, in a constant or a distance, moves to a stub
+//! too, which does the same without them (see [`carry`]).
+//!
 //! Only bytes proven to be instructions are changed: those reached from the places the file says
 //! are code (see [`reach`]). Executable sections also hold constants (OpenSSL's table of P-256
 //! points), and nothing in how such bytes read tells them from code. A `syscall` that is not
@@ -41,6 +44,7 @@ use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 
 pub mod arrive;
 pub mod built;
+pub mod carry;
 #[cfg(test)]
 mod check;
 pub mod reach;
@@ -85,6 +89,69 @@ struct Tramp {
     relative: Vec<Relative>,
     /// The original instruction, to fall back to int3 if the trampoline cannot be installed.
     sys: Instruction,
+    how: How,
+}
+
+/// What a trampoline is for.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// A `syscall` or an `fs:` access: `jmp` to the stub, which jumps back.
+    Site,
+    /// Instructions with the bytes of a `syscall` inside (see [`carry`]).
+    Carrier(Lead),
+}
+
+/// What takes the place of a window: these bytes and the distance to the stub.
+#[derive(Clone, Copy, PartialEq)]
+struct Lead {
+    bytes: [u8; 4],
+    len: u8,
+    /// Does the stub jump back to what comes after the window?
+    back: bool,
+}
+
+impl Tramp {
+    fn lead(&self) -> Lead {
+        match self.how {
+            How::Carrier(lead) => lead,
+            How::Site => Lead {
+                bytes: [0xE9, 0, 0, 0],
+                len: 1,
+                back: true,
+            },
+        }
+    }
+
+    /// The length of the stub.
+    fn size(&self) -> usize {
+        self.body.len()
+            + if self.lead().back {
+                JMP_LEN as usize
+            } else {
+                0
+            }
+    }
+
+    /// What is written over the window when the stub is at `at`.
+    fn patch(&self, at: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.patch_in(at, &mut out);
+        out
+    }
+
+    /// The same, in place of what `out` has: a program has thousands, written at every exec.
+    fn patch_in(&self, at: u64, out: &mut Vec<u8>) {
+        let lead = self.lead();
+        out.clear();
+        out.extend_from_slice(&lead.bytes[..lead.len.into()]);
+        let end = self.ip + out.len() as u64 + 4;
+        let distance = i32::try_from(at.wrapping_sub(end) as i64);
+        let distance = distance.expect("stub out of range (checked earlier)");
+        out.extend(distance.to_le_bytes());
+        // Nothing of a carrier goes there: whatever jumps to where those bytes were stops.
+        let fill = if self.how == How::Site { NOP } else { INT3 };
+        out.resize((self.ret - self.ip) as usize, fill);
+    }
 }
 
 /// A RIP-relative instruction inside a stub body.
@@ -356,7 +423,10 @@ pub fn records(code: &[u8], offset: u64, read: FileRead) -> Vec<Found> {
 fn found_in(out: &Scan, ip0: u64) -> Vec<Found> {
     let offset = |ip: u64| (ip - ip0) as u32;
     let traps = out.traps.iter().map(|i| (offset(i.ip()), scans::TRAP));
-    let tramps = (out.tramps.iter()).map(|t| (offset(t.sys.ip()), offset(t.ip)));
+    let tramps = (out.tramps.iter()).map(|t| match t.how {
+        How::Site => (offset(t.sys.ip()), offset(t.ip)),
+        How::Carrier(_) => (offset(t.ip), scans::CARRIER + (t.ret - t.ip) as u32),
+    });
     let suspects = out.suspects.iter().map(|&at| (at, scans::SUSPECT));
     let mut found: Vec<Found> = traps
         .chain(tramps)
@@ -376,6 +446,15 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
             continue;
         }
         let at = f.at as usize;
+        if f.begin > scans::CARRIER && f.begin < scans::SUSPECT {
+            let end = at + (f.begin - scans::CARRIER) as usize;
+            let list: Vec<_> = instructions(&code[at..end], ip0 + u64::from(f.at)).collect();
+            match carry::carrier(&list, code, ip0) {
+                Some(t) => out.tramps.push(t),
+                None => out.suspects.extend(pairs(code, at, end)),
+            }
+            continue;
+        }
         let ins =
             Decoder::with_ip(64, &code[at..], ip0 + u64::from(f.at), DecoderOptions::NONE).decode();
         if f.begin == scans::TRAP {
@@ -387,6 +466,7 @@ fn restore(code: &[u8], ip0: u64, found: &[Found]) -> Scan {
                 body: body_sys(&code[f.begin as usize..at]),
                 relative: Vec::new(),
                 sys: ins,
+                how: How::Site,
             });
         } else {
             let begin = f.begin as usize;
@@ -404,10 +484,7 @@ type Lands<'a> = &'a dyn Fn(u64, u64) -> bool;
 
 fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
     let found = reach::reach(code, ip0, known);
-    let mut out = Scan {
-        suspects: suspects(code, &found),
-        ..Scan::default()
-    };
+    let mut out = Scan::default();
     let lands =
         |from: u64, to: u64| (found.targets).any((from - ip0) as usize, (to - ip0) as usize + 1);
     // End of the last fs window: the window after it must not reach into it.
@@ -454,6 +531,58 @@ fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
             }
         }
     }
+    rest(code, ip0, &found, &mut out);
+    out
+}
+
+/// Each time the bytes of a `syscall` are still in `code` after what `out` changes: a trampoline
+/// for the instruction they are in, if it is proven to be one, and a suspect otherwise.
+fn rest(code: &[u8], ip0: u64, found: &Reached, out: &mut Scan) {
+    let tramps = out.tramps.iter().map(|t| (t.ip, t.ret));
+    let traps = out.traps.iter().map(|i| (i.ip(), i.next_ip()));
+    let mut taken: Vec<(u64, u64)> = tramps.chain(traps).collect();
+    taken.sort_unstable();
+    let mut end = ip0;
+    let mut at = 0;
+    while let Some(next) = reach::syscall_bytes(&code[at..]) {
+        let here = at + next;
+        at = here + 1;
+        let ip = ip0 + here as u64;
+        let k = taken.partition_point(|w| w.1 <= ip);
+        let after = taken.get(k).map_or(u64::MAX, |w| w.0);
+        // One of the two is among bytes that change.
+        if end > ip || after <= ip + 1 {
+            continue;
+        }
+        let free = (k.checked_sub(1).map_or(ip0, |k| taken[k].1).max(end), after);
+        let lands = |w: &[Instruction]| {
+            let (from, to) = (w[0].ip() + 1, w.last().expect("not empty").next_ip());
+            (found.targets).any((from - ip0) as usize, (to - ip0) as usize)
+        };
+        let known = found.covered.has(here) && found.covered.has(here + 1);
+        let windows = known.then(|| carry::windows(code, ip0, found, here, free));
+        let made = (windows.into_iter().flatten())
+            .filter(|w| !lands(w))
+            .find_map(|w| carry::carrier(&w, code, ip0));
+        match made {
+            Some(t) => {
+                end = t.ret;
+                out.tramps.push(t);
+            }
+            None => out.suspects.push(here as u32),
+        }
+    }
+}
+
+/// Where the bytes of a `syscall` are in `code`, one of them at least in `from..to`.
+fn pairs(code: &[u8], from: usize, to: usize) -> Vec<u32> {
+    let mut at = from.saturating_sub(1);
+    let end = code.len().min(to + 1);
+    let mut out = Vec::new();
+    while let Some(next) = reach::syscall_bytes(&code[at..end]) {
+        out.push((at + next) as u32);
+        at += next + 1;
+    }
     out
 }
 
@@ -477,38 +606,6 @@ fn leading(code: &[u8], ip0: u64, starts: &Bits, mut at: usize) -> Vec<Instructi
     }
     out.reverse();
     out
-}
-
-/// The bytes of a `syscall` in `code` that are not inside instructions found.
-fn suspects(code: &[u8], found: &Reached) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(next) = reach::syscall_bytes(&code[at..]) {
-        at += next;
-        let within = |bytes: &Bits| bytes.has(at) && bytes.has(at + 1);
-        let inside = within(&found.covered) || within(&found.inside);
-        if !inside && !pushed(code, at, found) {
-            out.push(at as u32);
-        }
-        at += 1;
-    }
-    out
-}
-
-/// Is what is at `at` the number an entry of the PLT pushes: `push imm32` and a jump to the start
-/// of the table, which is known? Only the entry itself leads there, through a pointer.
-fn pushed(code: &[u8], at: usize, found: &Reached) -> bool {
-    let Some(entry) = at.checked_sub(1).and_then(|p| code.get(p..p + 11)) else {
-        return false;
-    };
-    let jump = match entry {
-        [0x68, _, _, _, _, 0xE9, ..] => 6,
-        [0x68, _, _, _, _, 0xF2, 0xE9, ..] => 7,
-        _ => return false,
-    };
-    let distance = i32::from_le_bytes(entry[jump..jump + 4].try_into().expect("4 bytes"));
-    let to = (at - 1 + jump + 4).checked_add_signed(distance as isize);
-    to.is_some_and(|to| to < code.len() && found.starts.has(to))
 }
 
 /// Is every `fs:` access rewritten or emulated? Not when the FS register can hold the guest's
@@ -586,6 +683,7 @@ fn window(all: &[Instruction], k: usize, lands: Lands, code: &[u8], ip0: u64) ->
         body: body_sys(&code[a..b]),
         relative: Vec::new(),
         sys,
+        how: How::Site,
     })
 }
 
@@ -693,6 +791,7 @@ fn fs_tramp(
         body,
         relative,
         sys: *ins,
+        how: How::Site,
     })
 }
 
@@ -797,8 +896,13 @@ fn body_sys(reloc: &[u8]) -> Vec<u8> {
     c.extend_from_slice(&[0x49, 0x89, 0xF0]); // mov r8, rsi
     c.extend_from_slice(&[0x48, 0x89, 0xFA]); // mov rdx, rdi
     c.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
-    c.extend_from_slice(&[0x48, 0xB8]); // mov rax, fast
-    c.extend_from_slice(&fast.to_le_bytes());
+    // mov rax, fast: turned over, and back by `not rax`, if it has the bytes of a `syscall`.
+    let other = carry::holds(&fast.to_le_bytes());
+    c.extend_from_slice(&[0x48, 0xB8]);
+    c.extend_from_slice(&if other { !fast } else { fast }.to_le_bytes());
+    if other {
+        c.extend_from_slice(&[0x48, 0xF7, 0xD0]);
+    }
     c.extend_from_slice(&[0xFF, 0xD0]); // call rax
     // mov rsp, rbx ; restores the guest
     c.extend_from_slice(&[0x48, 0x89, 0xDC]);
@@ -842,20 +946,31 @@ fn stack_swap() -> Vec<u8> {
     c
 }
 
-/// Complete body: the body followed by `jmp ret`, for a stub at `at`.
+/// Complete body: the body followed by `jmp ret`, if it goes back, for a stub at `at`.
+#[cfg(test)]
 fn finish(t: &Tramp, at: u64) -> Vec<u8> {
-    let mut c = t.body.clone();
+    let mut c = Vec::new();
+    finish_in(t, at, &mut c);
+    c
+}
+
+/// The same, in place of what `c` has.
+fn finish_in(t: &Tramp, at: u64, c: &mut Vec<u8>) {
+    c.clear();
+    c.extend_from_slice(&t.body);
     for r in &t.relative {
         let rel = r.target.wrapping_sub(at + r.end as u64) as i64;
         let rel = i32::try_from(rel).expect("target out of range (checked earlier)");
         c[r.disp..r.disp + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+    if !t.lead().back {
+        return;
     }
     let ret = t.ret;
     let jmp_em = at + c.len() as u64;
     let rel = ret as i64 - (jmp_em as i64 + JMP_LEN as i64);
     c.push(0xE9);
     c.extend_from_slice(&(rel as i32).to_le_bytes());
-    c
 }
 
 /// How many stub blocks there are: with `blocks_from`, what one image added.
@@ -906,6 +1021,7 @@ pub fn rewrite_code(
     let code = code.unwrap_or(&whole);
     let mut all = Points::default();
     let alone = parts(code, offset, len).count() == 1;
+    all.suspects = beyond(addr, len, offset, code);
     for (from, to) in parts(code, offset, len) {
         let skip = from - offset;
         let origin = origin.map(|[at, size]| [at + skip, size]);
@@ -924,6 +1040,28 @@ pub fn rewrite_code(
     all
 }
 
+/// The bytes of a `syscall` among the `len` at `addr`, which show the file from `offset` on, that
+/// no part of `code` has: what the file does not say to be code may run all the same.
+fn beyond(addr: u64, len: u64, offset: u64, code: &[(u64, u64)]) -> Vec<u64> {
+    let (mut out, mut at) = (Vec::new(), offset);
+    let end = (offset + len, offset + len);
+    for (from, to) in parts(code, offset, len).chain([end]) {
+        // One of the two may be in the code next to it.
+        let (a, b) = (
+            at.saturating_sub(1).max(offset),
+            (from + 1).min(offset + len),
+        );
+        if at < from {
+            // SAFETY: the caller guarantees the range is readable guest memory.
+            let bytes = unsafe { mem::slice(addr + (a - offset), (b - a) as usize) };
+            let found = pairs(bytes, 0, bytes.len());
+            out.extend(found.iter().map(|&p| addr + (a - offset) + u64::from(p)));
+        }
+        at = at.max(to);
+    }
+    out
+}
+
 /// The parts of `code` in the `len` bytes of the file from `offset` on.
 fn parts(code: &[(u64, u64)], offset: u64, len: u64) -> impl Iterator<Item = (u64, u64)> {
     code.iter()
@@ -940,11 +1078,15 @@ pub fn show(
     code: Option<&[(u64, u64)]>,
     origin: Option<Origin>,
 ) -> Option<Points> {
-    let mut parts = parts(code?, offset, len);
+    let code = code?;
+    let mut parts = parts(code, offset, len);
     let (from, to) = parts.next().filter(|_| parts.next().is_none())?;
     let ([at, size], skip) = (origin?, from - offset);
     let key = ([at + skip, size], (to - from) as usize);
-    known(key, env::var_os(VAR_WITHOUT_TRAMP).is_none())?.show(addr + skip, key)
+    let mut points =
+        known(key, env::var_os(VAR_WITHOUT_TRAMP).is_none())?.show(addr + skip, key)?;
+    points.suspects.extend(beyond(addr, len, offset, code));
+    Some(points)
 }
 
 /// What was already built for that code, in this process or in another of the container.
@@ -993,25 +1135,38 @@ fn rewrite_from(
     read |= all;
     let mut traps = scan.traps;
     let tramps = scan.tramps;
-    let mut block = None;
-    if !tramps.is_empty() && trampolines {
-        match install(&tramps, addr + len as u64) {
-            Some((nos_stubs, pool, size)) => {
-                block = Some((pool, size, nos_stubs));
-            }
-            // No room near the code: those points go back to using int3.
-            None => {
-                traps.extend(tramps.iter().map(|t| t.sys).filter(needs_trap));
-            }
-        }
-    } else {
-        traps.extend(tramps.iter().map(|t| t.sys).filter(needs_trap));
-    }
+    let block = (!tramps.is_empty() && trampolines)
+        .then(|| install(&tramps, addr + len as u64, code))
+        .flatten();
+    // Those with no room near the code, or no place without the bytes of a `syscall` in the
+    // distances: they go back to using int3, and what cannot has a gate.
+    let placed = |k: usize| (block.as_ref()).is_some_and(|b: &Block| b.placed[k].is_some());
+    let left: Vec<&Tramp> = (tramps.iter().enumerate())
+        .filter(|&(k, _)| !placed(k))
+        .map(|(_, t)| t)
+        .collect();
+    traps.extend(left.iter().filter(|t| needs_trap(t)).map(|t| t.sys));
     for ins in &traps {
         trap_in_place(ins.ip(), ins.len());
     }
-    if let Some((pool, size, nos_stubs)) = block {
-        let windows = tramps.iter().map(|t| (t.ip, (t.ret - t.ip) as usize));
+    let mut suspects = scan.suspects;
+    for t in left {
+        // SAFETY: the same code, now changed.
+        let code = unsafe { mem::slice(addr, len) };
+        suspects.extend(pairs(code, (t.ip - addr) as usize, (t.ret - addr) as usize));
+    }
+    suspects.sort_unstable();
+    suspects.dedup();
+    if let Some(Block {
+        pool,
+        len: size,
+        sites: nos_stubs,
+        placed,
+    }) = block
+    {
+        let windows = (tramps.iter().zip(&placed))
+            .filter(|(_, at)| at.is_some())
+            .map(|(t, _)| (t.ip, (t.ret - t.ip) as usize));
         let trapped = traps.iter().map(|i| (i.ip(), i.len()));
         let (mut writes, mut bytes) = (Vec::new(), Vec::new());
         for (ip, n) in windows.chain(trapped) {
@@ -1029,15 +1184,14 @@ fn rewrite_from(
             writes,
             bytes,
             sites: traps.clone(),
-            suspects: scan.suspects.clone(),
+            suspects: suspects.clone(),
         });
         built::put(name, len, &patched);
         keep(key, patched);
     }
-    let suspects = scan.suspects.iter().map(|&s| addr + u64::from(s));
     Points {
         sites: traps,
-        suspects: suspects.collect(),
+        suspects: suspects.iter().map(|&s| addr + u64::from(s)).collect(),
         read,
     }
 }
@@ -1052,8 +1206,8 @@ fn keep(key: Key, patched: Arc<Patched>) {
 }
 
 /// Must this instruction trap where it has no trampoline?
-fn needs_trap(ins: &Instruction) -> bool {
-    ins.code() == Code::Syscall || emulates_fs()
+fn needs_trap(t: &Tramp) -> bool {
+    t.how == How::Site && (t.sys.code() == Code::Syscall || emulates_fs())
 }
 
 fn trap_in_place(ip: u64, len: usize) {
@@ -1064,14 +1218,86 @@ fn trap_in_place(ip: u64, len: usize) {
     dst[1..].fill(NOP);
 }
 
-/// Builds the stubs in an RX block near `end` and replaces each window with `jmp stub`.
-/// Returns the int3 points that exist inside the stubs and the block, or None (without altering
-/// code) if there is no block within reach of all the points.
-fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
-    if tramps
-        .iter()
-        .any(|t| t.body.len() + JMP_LEN as usize > STUB_MAX)
-    {
+/// The same for `ins` alone, proven only now, in `code`, which starts at `ip0`: writes its stub in
+/// the `len` writable bytes at `pool`. Returns what to write over it, and where the stub ends.
+pub fn carry_off(
+    ins: &Instruction,
+    code: &[u8],
+    ip0: u64,
+    pool: (u64, u64),
+) -> Option<(Vec<u8>, u64)> {
+    let t = carry::carrier(&[*ins], code, ip0)?;
+    let near = (t.relative.iter()).all(|r| in_range(pool.0, &[r.target]));
+    let at = near.then(|| place(std::slice::from_ref(&t), pool, ip0, code))?[0]?;
+    Some((t.patch(at), at + t.size() as u64))
+}
+
+/// The stubs of some code.
+struct Block {
+    pool: u64,
+    len: u64,
+    /// The int3 points inside the stubs.
+    sites: Vec<Instruction>,
+    /// Where the stub of each trampoline is. `None`: it has none, and its window is as it was.
+    placed: Vec<Option<u64>>,
+}
+
+/// Each stub is on such a boundary: packed, as a program has thousands, and every page is a fault.
+const STUB_ALIGN: u64 = 16;
+
+/// Writes the stubs in the `len` writable bytes at `pool`, for windows in `code`, which is as it
+/// was, each where neither the stub nor what leads to it has the bytes of a `syscall`: all the
+/// distances depend on it. One that gets them waits for the places after it.
+fn place(tramps: &[Tramp], (pool, len): (u64, u64), addr: u64, code: &[u8]) -> Vec<Option<u64>> {
+    let mut placed = vec![None; tramps.len()];
+    let (mut body, mut patch) = (Vec::new(), Vec::new());
+    // The place after the stub, if that one can be at `at`.
+    let mut put = |k: usize, at: u64| {
+        let t = &tramps[k];
+        if at + t.size() as u64 > pool + len {
+            return None;
+        }
+        finish_in(t, at, &mut body);
+        t.patch_in(at, &mut patch);
+        // What comes after the code is not at hand.
+        patch.push(code.get((t.ret - addr) as usize).copied().unwrap_or(0x05));
+        if carry::holds(&body) || carry::holds(&patch) {
+            return None;
+        }
+        // SAFETY: inside the block, writable.
+        unsafe { ptr::copy_nonoverlapping(body.as_ptr(), at as *mut u8, body.len()) };
+        Some((at + body.len() as u64).next_multiple_of(STUB_ALIGN))
+    };
+    let mut at = pool;
+    let mut waiting: Vec<usize> = Vec::new();
+    let mut all = 0..tramps.len();
+    loop {
+        waiting.retain(|&k| {
+            let next = put(k, at);
+            placed[k] = next.map(|_| at);
+            at = next.unwrap_or(at);
+            next.is_none()
+        });
+        match all.next() {
+            Some(k) => {
+                let next = put(k, at);
+                placed[k] = next.map(|_| at);
+                at = next.unwrap_or(at);
+                if next.is_none() {
+                    waiting.push(k);
+                }
+            }
+            // The rest of the block is theirs.
+            None if waiting.is_empty() || at >= pool + len => return placed,
+            None => at += STUB_ALIGN,
+        }
+    }
+}
+
+/// Builds the stubs in an RX block near `end` and replaces each window with what leads to its own.
+/// None (without altering code) if there is no block within reach of all the points.
+fn install(tramps: &[Tramp], end: u64, code: &[u8]) -> Option<Block> {
+    if tramps.iter().any(|t| t.size() > STUB_MAX) {
         return None;
     }
     // The block must reach the code, and whatever the moved instructions refer to.
@@ -1079,16 +1305,9 @@ fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
         .iter()
         .flat_map(|t| std::iter::once(t.ip).chain(t.relative.iter().map(|r| r.target)))
         .collect();
-    // Packed, each on a 16-byte boundary: a program has thousands, and every page is a fault.
-    let mut size = 0;
-    let offsets: Vec<u64> = tramps
-        .iter()
-        .map(|t| {
-            let at = size;
-            size += ((t.body.len() + JMP_LEN as usize) as u64).next_multiple_of(16);
-            at
-        })
-        .collect();
+    let size: u64 = (tramps.iter())
+        .map(|t| (t.size() as u64).next_multiple_of(STUB_ALIGN))
+        .sum();
     let len = size.next_multiple_of(GRAN);
     let pool = allocate_block(len, &ips, end)?;
     if let Ok(mut b) = BLOCKS.write() {
@@ -1096,10 +1315,11 @@ fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
     }
     let mut nos_stubs = Vec::new();
     // The block is RW while the stubs are written; afterwards it becomes RX (W^X).
-    for (i, t) in tramps.iter().enumerate() {
-        let at = pool + offsets[i];
-        let code = finish(t, at);
-        if t.sys.code() == Code::Syscall {
+    let addr = end - code.len() as u64;
+    let placed = place(tramps, (pool, len), addr, code);
+    for (t, at) in tramps.iter().zip(&placed) {
+        let Some(at) = *at else { continue };
+        if t.how == How::Site && t.sys.code() == Code::Syscall {
             // The syscall is the last instruction of the window; before it comes what was relocated.
             let reloc = t.ret - t.sys.len() as u64 - t.ip;
             let mut ins = t.sys;
@@ -1112,8 +1332,6 @@ fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
             delivery.set_ip(at + t.body.len() as u64 - 1);
             nos_stubs.push(delivery);
         }
-        // SAFETY: `at..at+code.len()` is inside the block committed RW.
-        unsafe { ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
     }
     let mut old = 0u32;
     // SAFETY: block created by allocate_block; VirtualProtect validates the range.
@@ -1129,20 +1347,20 @@ fn install(tramps: &[Tramp], end: u64) -> Option<(Vec<Instruction>, u64, u64)> {
         "{} trampolines installed at 0x{pool:x} ({fs} of fs:)",
         tramps.len()
     );
-    for (i, t) in tramps.iter().enumerate() {
-        let target = pool + offsets[i];
-        let rel = target as i64 - (t.ip as i64 + JMP_LEN as i64);
-        let rel = i32::try_from(rel).expect("stub out of range (checked earlier)");
-        let window = (t.ret - t.ip) as usize;
+    let mut patch = Vec::new();
+    for (t, at) in tramps.iter().zip(&placed) {
+        let Some(at) = *at else { continue };
+        t.patch_in(at, &mut patch);
+        // Not through `mem`, which looks the memory up each time, and there are thousands.
         // SAFETY: `t.ip..t.ret` is the window of decoded instructions, still RW.
-        unsafe {
-            let dst = slice::from_raw_parts_mut(t.ip as *mut u8, window);
-            dst[0] = 0xE9;
-            dst[1..5].copy_from_slice(&rel.to_le_bytes());
-            dst[5..].fill(NOP);
-        }
+        unsafe { ptr::copy_nonoverlapping(patch.as_ptr(), t.ip as *mut u8, patch.len()) };
     }
-    Some((nos_stubs, pool, len))
+    Some(Block {
+        pool,
+        len,
+        sites: nos_stubs,
+        placed,
+    })
 }
 
 /// Stub blocks: loader code outside any module.
@@ -1153,6 +1371,54 @@ pub fn em_stub(rip: u64) -> bool {
     BLOCKS
         .read()
         .is_ok_and(|b| b.iter().any(|&(begin, end)| (begin..end).contains(&rip)))
+}
+
+/// Where a window starts, the stack pointer there, and a register to put back with what was in it.
+pub type Original = (u64, u64, Option<(Register, u64)>);
+
+/// The place in the program's code of what faulted at `rip`, in a stub, with the stack pointer at
+/// `rsp`: where the window starts, its stack pointer, and the register the stub had saved, if it had,
+/// with what was in it. `None`: it is no stub that goes back to a window.
+pub fn original(rip: u64, rsp: u64) -> Option<Original> {
+    if !em_stub(rip) {
+        return None;
+    }
+    // SAFETY: in the block, readable, which ends in the next stub or in zeros.
+    let list = |from: u64, len: usize| instructions(unsafe { mem::slice(from, len) }, from);
+    let most = (align_down(rip, GRAN) + GRAN - rip).min(STUB_MAX as u64) as usize;
+    let back = (list(rip, most))
+        .take_while(|i| !i.is_invalid())
+        .find(|i| i.code() == Code::Jmp_rel32_64)?;
+    let ret = back.near_branch_target();
+    // The window ends there, and starts with the jump to the stub.
+    let (ip, stub) = (ret - 32..=ret - JMP_LEN).rev().find_map(|ip| {
+        // SAFETY: code of the program that leads here, or is before what does.
+        let bytes = mm::readable(ip).then(|| unsafe { mem::slice(ip, JMP_LEN as usize) })?;
+        let to = i32::from_le_bytes(bytes[1..].try_into().ok()?);
+        let to = (ip + JMP_LEN).wrapping_add_signed(to.into());
+        (bytes[0] == 0xE9 && to <= rip && rip - to < STUB_MAX as u64).then_some((ip, to))
+    })?;
+    let mut saved = None;
+    let done: Vec<Instruction> = list(stub, (rip - stub) as usize).collect();
+    for w in done.windows(2) {
+        let moves = w[0].mnemonic() == Mnemonic::Lea && w[0].op0_register() == Register::RSP;
+        if moves && w[1].code() == Code::Push_r64 {
+            saved = Some(w[1].op0_register());
+        }
+    }
+    let Some(r) = saved.filter(|&r| {
+        let popped = |i: &Instruction| i.code() == Code::Pop_r64 && i.op0_register() == r;
+        !done.iter().any(popped)
+    }) else {
+        return Some((ip, rsp, None));
+    };
+    // SAFETY: the stub pushed it there.
+    let was = unsafe { mem::read(rsp, 8) };
+    Some((ip, rsp + 128 + 8, Some((r, was))))
+}
+
+fn align_down(at: u64, to: u64) -> u64 {
+    at & !(to - 1)
 }
 
 /// Block of `len` bytes committed RW within reach of all the `ips` and near `end`.
@@ -1237,6 +1503,52 @@ mod tests {
         };
         assert_eq!(of(&s), of(&again));
         s
+    }
+
+    #[test]
+    fn what_has_the_bytes_of_a_syscall_inside_moves_without_them() {
+        // mov rax, 0x9090c3050f909090 ; ret
+        let s = scan(
+            &[0x48, 0xB8, 0x90, 0x90, 0x90, 0x0F, 0x05, 0xC3, 0x90, 0x90],
+            0x1000,
+        );
+        assert_eq!((s.tramps.len(), s.suspects.len()), (1, 0));
+        assert!(s.tramps[0].how != How::Site && !carry::holds(&s.tramps[0].body));
+        // cmp dword [rdi+15], 5 ; je +0 ; mov eax, 1: jumped to in the middle of what it would take.
+        let s = scan(&[0x83, 0x7F, 0x0F, 0x05, 0x74, 0, 0xB8, 1, 0, 0, 0], 0x1000);
+        assert_eq!((s.tramps.len(), s.suspects), (0, vec![2]));
+    }
+
+    #[test]
+    fn a_stub_waits_for_a_place_that_gives_it_other_distances() {
+        let mut block = vec![0u8; 0x1000];
+        let pool = block.as_mut_ptr() as u64;
+        let addr = pool + 0x100_0000;
+        // jmp [rip+n]: the stub has that distance too, and what leads to it another.
+        let code = [0xFF, 0x25, 0x0F, 0x05, 0, 0, 0xC3];
+        let i = Decoder::with_ip(64, &code, addr, DecoderOptions::NONE).decode();
+        let mut t = carry::carrier(&[i], &code, addr).expect("a stub");
+        // At the first place its own distance would be 0x50f.
+        t.relative[0].target = pool + 6 + 0x50F;
+        let at = place(&[t.clone(), t.clone()], (pool, 0x1000), addr, &code);
+        assert_eq!(at, [Some(pool + 16), Some(pool + 32)]);
+        assert_eq!(place(&[t], (pool, 8), addr, &code), [None]);
+    }
+
+    #[test]
+    fn what_the_file_does_not_call_code_has_a_gate_too() {
+        let mut bytes = [0u8; 64];
+        for at in [3, 15, 20, 31, 40] {
+            bytes[at..at + 2].copy_from_slice(&[0x0F, 0x05]);
+        }
+        let addr = bytes.as_ptr() as u64;
+        let code = [(0x1010, 0x1020), (0x1030, 0x1040)];
+        let of = |code: &[(u64, u64)]| -> Vec<u64> {
+            (beyond(addr, 64, 0x1000, code).iter().map(|a| a - addr)).collect()
+        };
+        // Those half in it count.
+        assert_eq!(of(&code), [3, 15, 31, 40]);
+        assert_eq!(of(&[(0x1000, 0x1040)]), [0u64; 0]);
     }
 
     fn sites_in(code: &[u8], ip0: u64) -> Vec<Instruction> {
@@ -1450,6 +1762,7 @@ mod tests {
             body: body_sys(&[0xB8, 0x01, 0, 0, 0]),
             relative: Vec::new(),
             sys: Instruction::default(),
+            how: How::Site,
         };
         let c = finish(&t, at);
         assert!(c.len() <= STUB_MAX);

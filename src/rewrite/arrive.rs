@@ -2,12 +2,14 @@
 //!
 //! Such a page is mapped without execution. The fault taken on arriving says where an instruction
 //! starts for sure, and what is reached from there inside the page, through direct jumps, are the
-//! instructions that run: a `syscall` among them is one, and an immediate among them is not.
+//! instructions that run: a `syscall` among them is one. One with those bytes inside it runs from
+//! then on in a stub without them (see [`super::carry`]).
 //! What follows a call is not taken for granted: the return is an arrival too.
 //!
 //! When suspects are left after that, the page stays as it is and what was reached runs in a copy
 //! elsewhere, which jumps back to the page (and to the next arrival) where it leaves what is known.
 
+use super::{carry, reach};
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
     InstructionBlock, MemoryOperand, Mnemonic, OpKind, Register,
@@ -108,30 +110,10 @@ fn successors(s: &Step) -> Vec<u64> {
     }
 }
 
-/// Is the byte at `at` and the one after it inside instructions of `found`?
-pub fn covers(found: &BTreeMap<u64, Step>, at: u64) -> bool {
-    let inside = |at: u64| {
-        let last = found.range(..=at).next_back();
-        last.is_some_and(|(_, s)| at < s.ins.next_ip())
-    };
-    inside(at) && inside(at + 1)
-}
-
-/// Does what is at `suspect` read as a `syscall` when `code`, at `at`, is read in a row from its
-/// start or from `rip`? For code a program generates, which mixes no constants with it beyond those
-/// inside instructions: bytes that are part of one either way are not a `syscall`.
-pub fn reads_as_syscall(code: &[u8], at: u64, rip: u64, suspect: u64) -> bool {
-    let from = |start: u64| {
-        let skip = start.wrapping_sub(at) as usize;
-        let Some(code) = code.get(skip..).filter(|_| start <= suspect) else {
-            return false;
-        };
-        Decoder::with_ip(64, code, start, DecoderOptions::NONE)
-            .into_iter()
-            .take_while(|i| i.ip() <= suspect)
-            .any(|i| i.ip() == suspect && i.code() == Code::Syscall)
-    };
-    from(at) || from(rip)
+/// Does the processor hold back, for one instruction after `i`, what stops it: a single step and
+/// the debug registers?
+pub fn blinds(i: &Instruction) -> bool {
+    i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register() == Register::SS
 }
 
 /// A copy of code, to run at `at`.
@@ -152,6 +134,9 @@ struct Origin {
     of: u64,
     pushed: bool,
 }
+
+/// How many times a copy is made again to take the bytes of a `syscall` out of it.
+const MOST_TURNS: usize = 32;
 
 /// Makes the copy of `found`, entered at `rip`. `None` if some instruction cannot be moved.
 pub fn moved(found: &BTreeMap<u64, Step>, rip: u64, at: u64) -> Option<Moved> {
@@ -200,7 +185,45 @@ pub fn moved(found: &BTreeMap<u64, Step>, rip: u64, at: u64) -> Option<Moved> {
         }
     }
     let options = BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS;
-    let made = BlockEncoder::encode(64, InstructionBlock::new(&list, at), options).ok()?;
+    // A copy runs with nobody watching it: the bytes of a `syscall` must be nowhere in it.
+    let mut turns = 0;
+    let made = loop {
+        let made = BlockEncoder::encode(64, InstructionBlock::new(&list, at), options).ok()?;
+        let Some(pair) = reach::syscall_bytes(&made.code_buffer) else {
+            break made;
+        };
+        turns += 1;
+        if turns > MOST_TURNS {
+            return None;
+        }
+        // Some have no offset of their own.
+        let k = (made.new_instruction_offsets.iter())
+            .rposition(|&o| o != u32::MAX && o as usize <= pair)?;
+        let (old, (ip, pushed)) = (list[k], of[k]);
+        let new = if old.flow_control() == FlowControl::Next && carry::has(&old) {
+            let mut new = carry::without(&old)?;
+            // What it keeps on the stack meanwhile could not be told from here.
+            if new[0].mnemonic() == Mnemonic::Lea && new[0].op0_register() == Register::RSP {
+                return None;
+            }
+            new[0].set_ip(old.ip());
+            new
+        } else {
+            // It is a distance, or two instructions: they move.
+            let nop = Instruction::with(Code::Nopd);
+            let mut first = nop;
+            first.set_ip(old.ip());
+            let mut old = old;
+            old.set_ip(0);
+            vec![first, old, nop]
+        };
+        let push = new[0].code() == Code::Pushq_imm32;
+        for t in traps.iter_mut().filter(|t| t.0 >= k) {
+            t.0 += if t.0 > k { new.len() - 1 } else { 1 };
+        }
+        of.splice(k..=k, (0..new.len()).map(|n| (ip, pushed || push && n > 0)));
+        list.splice(k..=k, new);
+    };
     let place = |k: usize| {
         let offset = made.new_instruction_offsets[k];
         (offset != u32::MAX).then(|| at + u64::from(offset))
@@ -301,8 +324,6 @@ mod tests {
         let found = from(&code, AT);
         let at: Vec<u64> = found.keys().map(|k| k - AT).collect();
         assert_eq!(at, [0, 4, 9, 11]);
-        assert!(!covers(&found, AT + 2));
-        assert!(covers(&found, AT + 9));
     }
 
     #[test]
@@ -360,5 +381,29 @@ mod tests {
         assert_eq!(list[1].mnemonic(), Mnemonic::Int3);
         assert_eq!(list[3].near_branch_target(), AT + 0x200E);
         assert_eq!(list[4].near_branch_target(), AT + 14);
+    }
+
+    #[test]
+    fn a_copy_has_no_bytes_of_a_syscall() {
+        // mov rax, 0x9090c3050f909090 ; cmp dword [rdi+15], 5 ; push 0x50f ; mov eax, 0x0f000000 ;
+        // add eax, 0xc3 ; jmp [rip+0x50f]
+        let code = [
+            &[0x48u8, 0xB8, 0x90, 0x90, 0x90, 0x0F, 0x05, 0xC3, 0x90, 0x90][..],
+            &[0x83, 0x7F, 0x0F, 0x05, 0x68, 0x0F, 0x05, 0, 0],
+            &[0xB8, 0, 0, 0, 0x0F, 0x05, 0xC3, 0, 0, 0],
+            &[0xFF, 0x25, 0x0F, 0x05, 0, 0],
+        ]
+        .concat();
+        let found = from(&code, AT);
+        assert_eq!(found.len(), 6);
+        // One of these has the distance of the last one be those bytes again.
+        for to in (0..64).map(|k| AT + 0x1000 + k * 0x1000) {
+            let copy = moved(&found, AT, to).expect("movable");
+            assert!(!carry::holds(&copy.code), "{:02x?}", copy.code);
+            assert_eq!(copy.entry, to);
+            // The push, and what sets its byte right with the number on the stack.
+            let of: Vec<_> = (copy.origins.iter()).filter(|o| o.of == AT + 14).collect();
+            assert!(!of[0].pushed && of[1].pushed);
+        }
     }
 }
