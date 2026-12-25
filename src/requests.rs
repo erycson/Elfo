@@ -189,8 +189,8 @@ fn exec(req: &Value, base: &Path) -> i32 {
     let mut envp = envp;
     for kv in strings(&req["env"]) {
         let key = kv.split('=').next().unwrap_or("").to_string();
+        envp.retain(|e| e.split('=').next() != Some(key.as_str()));
         if kv.contains('=') {
-            envp.retain(|e| e.split('=').next() != Some(key.as_str()));
             envp.push(kv);
         } else if let Some(v) = std::env::var_os(&key) {
             envp.push(format!("{key}={}", v.to_string_lossy()));

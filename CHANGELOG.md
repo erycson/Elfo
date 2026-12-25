@@ -54,6 +54,8 @@ All notable changes to this project are written here. The format follows
   are now laid out in memory in the order Linux uses; in the reverse order npm, which writes over its
   arguments at the start, wiped the first variables: `exec app npm run build` ran without the `PATH`
   npm had made (`sh: 1: vite: not found`), while `exec app sh -c 'npm run build'` worked.
+- `exec -e` wins over `--env-file`, as in Docker, and a variable given by name only is no longer
+  there twice.
 - `Healthcheck` in `inspect` is what Docker gives: `StartInterval` is no longer missing from
   `image inspect`, only what is set appears (no filled-in defaults), and a container shows its
   own `--health-*` settings over the image's, also in the CLI. A Compose `healthcheck` with a

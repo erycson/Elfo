@@ -2188,14 +2188,7 @@ pub fn exec(args: &[String]) -> i32 {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
-    // As the Docker CLI: a name alone takes the value it has here.
-    let mut env: Vec<String> = vals(&flags, &["-e", "--env"])
-        .into_iter()
-        .filter_map(|e| match e.contains('=') {
-            true => Some(e),
-            false => std::env::var(&e).ok().map(|v| format!("{e}={v}")),
-        })
-        .collect();
+    let mut env: Vec<String> = Vec::new();
     for f in vals(&flags, &["--env-file"]) {
         match std::fs::read_to_string(&f) {
             Ok(t) => env.extend(
@@ -2206,6 +2199,16 @@ pub fn exec(args: &[String]) -> i32 {
             Err(e) => return fail(format!("{f}: {e}")),
         }
     }
+    // After the files, over which it wins. As the Docker CLI: a name alone takes the value it has
+    // here.
+    env.extend(
+        vals(&flags, &["-e", "--env"])
+            .into_iter()
+            .filter_map(|e| match e.contains('=') {
+                true => Some(e),
+                false => std::env::var(&e).ok().map(|v| format!("{e}={v}")),
+            }),
+    );
     let detach = has(&flags, &["-d", "--detach"]);
     // `-i`: the input is streamed while the command runs (see `feed_stdin`).
     let interactive = has(&flags, &["-i", "--interactive"]) && !detach;
