@@ -1,0 +1,151 @@
+name: ci
+
+# The whole suite on the runner that builds the releases. It publishes nothing. A tag is only
+# pushed once the run of its commit on main is green (CLAUDE.md, scripts/check-release.ps1).
+on:
+  push:
+    branches: [main, "ci/**"]
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "Arguments for cargo test, such as: --test jit generated_code"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  # Every commit of main has its result; of a branch only the last one matters.
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  # The names of the functions in a report of a fault, which the code generated does not change.
+  CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # `again` is only here while the causes are looked for.
+        part: [suite, again]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check the release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install markdown
+          ./scripts/check-release.ps1
+
+      # What the tests run: programs compiled with Zig and binaries of Alpine.
+      - name: Get the test fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install ziglang
+          pwsh -NoProfile -File fixtures/build.ps1
+          pwsh -NoProfile -File fixtures/alpine/fetch.ps1
+          pwsh -NoProfile -File fixtures/alpine-dyn/fetch.ps1
+          python fixtures/alpine-py/fetch.py
+          python fixtures/alpine-php/fetch.py
+          python fixtures/alpine-x11/fetch.py
+
+      - run: cargo fmt --check
+      - if: matrix.part == 'suite'
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Windows writes a dump of each process that ends by a fault, and the tests one of each
+      # process that is late.
+      - name: Keep what a fault leaves
+        shell: pwsh
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
+          New-Item -ItemType Directory -Force $dumps | Out-Null
+          "ELFO_TEST_DUMPS=$dumps" >> $env:GITHUB_ENV
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\elfo.exe'
+          New-Item -Force $key | Out-Null
+          Set-ItemProperty $key DumpFolder $dumps
+          Set-ItemProperty $key DumpType 1 -Type DWord
+          Set-ItemProperty $key DumpCount 40 -Type DWord
+
+      - name: Test
+        if: matrix.part == 'suite'
+        shell: pwsh
+        timeout-minutes: 18
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          $filter = @("$env:FILTER".Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+          cargo test --release --no-fail-fast @filter 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'tests.txt')
+          exit $LASTEXITCODE
+
+      # Only while the causes are looked for.
+      - name: Again, with the trace
+        if: matrix.part == 'again'
+        shell: pwsh
+        timeout-minutes: 18
+        env:
+          LOADER_TRACE: 1
+          ELFO_TEST_DEADLINE: 60
+        run: |
+          $crash = Join-Path $env:RUNNER_TEMP 'crash'
+          fsutil fsinfo volumeinfo D:
+          fsutil fsinfo ntfsinfo D:
+          Get-Volume | Format-Table -AutoSize
+          Get-CimInstance Win32_Processor | Format-List Name, NumberOfCores, NumberOfLogicalProcessors
+          whoami /priv
+          foreach ($i in 1..6) {
+            foreach ($t in 'jit', 'chroot', 'fifo', 'inotify') {
+              cargo test --release --no-fail-fast --test $t > "$crash\$t-$i.txt" 2>&1
+              if (-not $LASTEXITCODE) { Remove-Item "$crash\$t-$i.txt" } else { "$t $i failed" }
+            }
+          }
+          cargo test --release --no-fail-fast --test files > "$crash\files.txt" 2>&1
+          cargo test --release --no-fail-fast --test many_threads never_touched > "$crash\untouched.txt" 2>&1
+          exit 0
+
+      - name: Read what the faults left
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001 } -ErrorAction Ignore |
+            Where-Object Message -match 'elfo' | Format-List TimeCreated, Message |
+            Out-File (Join-Path $dumps 'events.txt') -Width 300
+          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+          if (Test-Path $cdb) {
+            $symbols = (Get-ChildItem target\release -Recurse -Filter elfo.pdb | Select-Object -First 1).DirectoryName
+            foreach ($dump in Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 30) {
+              & $cdb -y "$symbols" -z $dump.FullName -c '.lines;.exr -1;.ecxr;k 40;~*k 40;lm;q' > "$($dump.FullName).txt"
+            }
+          }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tests-${{ matrix.part }}
+          path: |
+            ${{ runner.temp }}/tests.txt
+            ${{ runner.temp }}/crash
+          if-no-files-found: ignore
