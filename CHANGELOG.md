@@ -10,7 +10,6 @@ All notable changes to this project are written here. The format follows
 
 - With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
   without execution because it may hold a `syscall` not proven, and at which pages.
-- Headless Chromium runs, alone and under Playwright, with `--no-sandbox` as in Docker.
 - A container could end with 101 when others were created or removed while it listed them.
 - Under a memory limit already reached, a process that needs memory gets it from those at rest. It
   could only page itself out, and a new one stayed slow for as long as the others lived.
