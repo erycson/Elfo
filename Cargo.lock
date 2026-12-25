@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "elfo"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "camellia",
  "flate2",

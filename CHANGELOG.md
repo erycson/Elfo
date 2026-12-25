@@ -6,6 +6,8 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-25
+
 ### Added
 
 - `prctl(PR_SET_CHILD_SUBREAPER)` and `PR_GET_CHILD_SUBREAPER`: the orphans below a subreaper become its
@@ -83,7 +85,7 @@ All notable changes to this project are written here. The format follows
   start of a very large one went from 10.0 s to 5.9 s.
 - Static programs without symbols or an unwind table, such as the `busybox` of Alpine's static package,
   run at full speed again: their code is proven before it runs, instead of piece by piece at a fault
-  each time. A loop of 100,000 steps in its `sh` went from 11.3 s to 0.31 s, one of 40,000 in its
+  each time. A loop of 100,000 steps in its `sh` went from 11.3 s to 0.37 s, one of 40,000 in its
   `awk` from 3.8 s to 0.09 s, and starting it from 82 ms to 59.
 - Signals treat the first process of a container as Linux treats the init of a PID namespace: it
   gets only what it has a handler for, `SIGKILL` and `SIGSTOP` work only from outside, and `stop`
@@ -121,7 +123,7 @@ All notable changes to this project are written here. The format follows
 - `readv`, `writev`, `preadv` and `pwritev` with small blocks make a single call to Windows instead
   of one per block: 4 µs instead of 10 for eight blocks of 512 bytes. A `readv` from a pipe no
   longer waits for more data once the first block is full.
-- `elfo run --rm alpine true` takes 0.16 s instead of 0.23: a container that starts or ends no
+- `elfo run --rm alpine true` takes about 0.3 s: a container that starts or ends no
   longer reads back from disk the records it has just written. The records of a container are also
   replaced in one step, so another command never reads one half written.
 
