@@ -331,7 +331,7 @@ fn clone_process(
         });
         console.reattach(parent);
         if let Some(v) = slot {
-            tree::was_born(v, std::process::id(), parent);
+            tree::was_born(v, std::process::id(), parent, hidden.is_some());
         }
         // The lock belongs to the parent: there is nothing to release here.
         std::mem::forget(temp_fs);
@@ -384,7 +384,7 @@ fn clone_process(
         crate::cpusets::inherit(info.process);
         // Already in the tree before releasing the temp FS: whatever is created from here on reaches it.
         if let Some(v) = slot {
-            tree::was_born(v, info.pid as u32, parent);
+            tree::was_born(v, info.pid as u32, parent, hidden.is_some());
         }
         crate::ram::to_child(info.pid as u32);
         crate::files::scm_rights::to_child(info.pid as u32);

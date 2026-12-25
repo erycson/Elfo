@@ -2167,3 +2167,48 @@ fn a_removed_record_is_gone_when_run_returns() {
     let again = elfo(&home, &["run", "--rm", "--name", "held", "bb", "true"]);
     assert!(again.status.success(), "{}", describe(&again));
 }
+
+/// What `exec` starts dies alone: neither its faults nor a signal to its group reach the program of
+/// the container.
+#[test]
+fn what_exec_starts_dies_alone() {
+    let (home, ctx) = (folder("home-engalone"), folder("ctx-engalone"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let crash = ctx.join("mnt");
+    std::fs::create_dir_all(&crash).expect("create");
+    std::fs::copy(fixture("musl/crash"), crash.join("crash")).expect("copy");
+    let volume = format!("{}:/f:ro", crash.display());
+    let program = "/bin/busybox sleep 600 & wait";
+    let o = elfo(
+        &home,
+        &[
+            "run", "-d", "--name", "m", "-v", &volume, "bb", "sh", "-c", program,
+        ],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let state = || {
+        let format = "{{.State.Status}} {{.State.Pid}} {{.State.StartedAt}} {{.State.ExitCode}}";
+        text(&elfo(&home, &["inspect", "-f", format, "m"]))
+    };
+    let sh = |line: &str| elfo(&home, &["exec", "m", "/bin/busybox", "sh", "-c", line]);
+    let before = state();
+    assert!(before.starts_with("running "), "{before}");
+    for i in 0..10 {
+        let o = elfo(&home, &["exec", "m", "/f/crash"]);
+        assert_eq!(o.status.code(), Some(139), "{i}: {}", describe(&o));
+        assert_eq!(state(), before, "{i}");
+    }
+    // Leader of its own session and group.
+    let o = sh(
+        "read pid name state parent group session rest </proc/$$/stat; echo $((pid - group)) $((pid - session))",
+    );
+    assert_eq!(text(&o), "0 0\n", "{}", describe(&o));
+    let o = sh("kill -9 0");
+    assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+    assert_eq!(state(), before);
+    let o = sh("kill -0 2 && /bin/busybox cat /proc/2/cmdline");
+    assert!(text(&o).contains("sleep"), "{}", describe(&o));
+    assert!(elfo(&home, &["rm", "-f", "m"]).status.success());
+}

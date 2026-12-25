@@ -115,6 +115,7 @@ pub fn set_foreground(g: u32) {
 /// The process of an `exec -t`: its terminal settings go to the client.
 pub fn enable_remote(base: PathBuf) {
     enable();
+    set_foreground(crate::tree::my());
     publish(&base, SANE);
     *REMOTE.lock().expect("tty mutex poisoned") = Some(base);
 }

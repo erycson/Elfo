@@ -798,15 +798,20 @@ pub fn reserve() -> Option<usize> {
     t.slots.iter().position(free_slot).map(clear).map(number)
 }
 
-/// Fills the child's slot; parent and child call it, with the same values.
-pub fn was_born(i: usize, child: u32, parent: u32) {
+/// Fills the child's slot; parent and child call it, with the same values. `apart` is a process
+/// that comes from outside (`exec`, a health check): it leads a session of its own, as runc's
+/// `setsid` gives it, and a signal to its group does not reach the first process's.
+pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
     let (Some(t), Some(p)) = (table(), slot(parent)) else {
         return;
     };
     let v = &t.slots[i];
     if v.ppid.swap(parent, SeqCst) != parent || v.pid.load(SeqCst) == u32::MAX {
-        v.pgid.store(p.pgid.load(SeqCst), SeqCst);
-        v.sid.store(p.sid.load(SeqCst), SeqCst);
+        let own = apart.then(|| v.vpid.load(SeqCst));
+        v.pgid
+            .store(own.unwrap_or_else(|| p.pgid.load(SeqCst)), SeqCst);
+        v.sid
+            .store(own.unwrap_or_else(|| p.sid.load(SeqCst)), SeqCst);
         v.stop.store(0, SeqCst);
         v.adj.store(p.adj.load(SeqCst), SeqCst);
         v.warning_mq.store(0, SeqCst);
@@ -1257,7 +1262,7 @@ mod tests {
         let t = table().expect("table");
         let i = reserve().expect("slot");
         let old = t.slots[i].vpid.load(SeqCst);
-        was_born(i, 99_999, self_pid());
+        was_born(i, 99_999, self_pid(), false);
         for k in 0..2 * HISTORY as u32 {
             register(200_000 + k, new_id());
         }

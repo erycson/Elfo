@@ -76,6 +76,9 @@ All notable changes to this project are written here. The format follows
 - A thread or signal stack in memory that is only committed when touched (a mapping larger than a
   process may commit whole) no longer ends the process without a word: the stack is committed when
   the thread starts or `sigaltstack` is called.
+- What `exec` and the health check start leads a session and a process group of its own, as in
+  Docker. It shared those of the container's program, so a signal to its own group (`kill 0`) also
+  reached the program's processes.
 - A program that sets its title no longer erases its own environment. The arguments and the variables
   are now laid out in memory in the order Linux uses; in the reverse order npm, which writes over its
   arguments at the start, wiped the first variables: `exec app npm run build` ran without the `PATH`
