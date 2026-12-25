@@ -30,6 +30,10 @@ All notable changes to this project are written here. The format follows
 - A page that may hold a `syscall` not proven, and that a program keeps coming back to, runs at full
   speed: the processor's debug registers stop it only if it gets to those bytes. Each call into such
   a page took a fault, some 9 us.
+- Far fewer pages run in copies or by the debug registers: a `syscall` repeated after a signal is
+  proven where nothing leads to it, and a `0F 05` inside an instruction of code that agrees with
+  itself is no longer in doubt. In 4,415 files, 30 pages have such bytes instead of 452, and none has
+  more than the four the debug registers can watch (39 had).
 - The code a signal handler returns to in a static musl program is proven before it runs. Its page
   could stay without execution, and every call into it took a fault.
 - The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.

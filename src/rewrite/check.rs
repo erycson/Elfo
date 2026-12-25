@@ -45,6 +45,10 @@ struct Blind {
     right: usize,
     unknown: usize,
     wrong: usize,
+    /// With nothing known at all: the bytes of a `syscall` that were settled by what is around
+    /// them, and those that are a `syscall` after all.
+    around: usize,
+    missed: usize,
 }
 
 impl Count {
@@ -66,6 +70,8 @@ impl Count {
         self.blind.right += o.blind.right;
         self.blind.unknown += o.blind.unknown;
         self.blind.wrong += o.blind.wrong;
+        self.blind.around += o.blind.around;
+        self.blind.missed += o.blind.missed;
     }
 }
 
@@ -160,6 +166,25 @@ fn check(path: &Path, file: &[u8], count: &mut Count, list: &mut Vec<String>) {
         };
         let (all, some) = (reach(layout), reach(&blind));
         left += suspects(code, &some).len();
+        let none = reach::reach(code, from, &Known::default());
+        let mut at = 0;
+        while let Some(next) = reach::syscall_bytes(&code[at..]) {
+            at += next;
+            let place = from + at as u64;
+            for (found, how) in [(&some, "tables"), (&none, "alone")] {
+                let settled = found.inside.has(at) && found.inside.has(at + 1);
+                count.blind.around += usize::from(settled);
+                if settled && all.starts.has(at) {
+                    count.blind.missed += 1;
+                    list.push(format!("{}\t{place:x}\t{how}\tMISSED", path.display()));
+                }
+                if found.starts.has(at) && all.covered.has(at) && !all.starts.has(at) {
+                    count.blind.wrong += 1;
+                    list.push(format!("{}\t{place:x}\t{how}\tWRONG", path.display()));
+                }
+            }
+            at += 1;
+        }
         for &at in &some.sites {
             let place = at as usize;
             if all.starts.has(place) {
@@ -233,10 +258,15 @@ fn every_patch_is_outside_the_data() {
     );
     let blind = &count.blind;
     println!(
+        "settled by what is around: {} suspects, {} wrong",
+        blind.around, blind.missed
+    );
+    println!(
         "without tables: {} files, {} with no suspect; {} sites right, {} not known, {} wrong",
         blind.files, blind.settled, blind.right, blind.unknown, blind.wrong
     );
     assert!(count.files > 0);
     assert_eq!(count.in_objects, 0);
     assert_eq!(count.blind.wrong, 0);
+    assert_eq!(count.blind.missed, 0);
 }

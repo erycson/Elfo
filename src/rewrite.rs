@@ -485,7 +485,8 @@ fn suspects(code: &[u8], found: &Reached) -> Vec<u32> {
     let mut at = 0;
     while let Some(next) = reach::syscall_bytes(&code[at..]) {
         at += next;
-        let inside = found.covered.has(at) && found.covered.has(at + 1);
+        let within = |bytes: &Bits| bytes.has(at) && bytes.has(at + 1);
+        let inside = within(&found.covered) || within(&found.inside);
         if !inside && !pushed(code, at, found) {
             out.push(at as u32);
         }
