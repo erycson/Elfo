@@ -74,10 +74,11 @@ pub fn set_tracer(pid: u64) -> i64 {
 /// What others need to know of this process to be let in, after its ids: see [`Seen::of`].
 pub fn published() -> String {
     format!(
-        "{} {:x} {}",
+        "{} {:x} {} {}",
         u8::from(dumpable()),
         caps::permitted(),
-        tracer()
+        tracer(),
+        std::process::id()
     )
 }
 
@@ -87,6 +88,9 @@ pub struct Seen {
     pub dumpable: bool,
     permitted: u64,
     tracer: u32,
+    /// The process that published this: one just born shows what its parent published, whose
+    /// `tracer` is not its own.
+    by: u32,
 }
 
 impl Seen {
@@ -104,6 +108,7 @@ impl Seen {
                 .and_then(|v| u64::from_str_radix(v, 16).ok())
                 .unwrap_or(0),
             tracer: parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            by: parts.next().and_then(|v| v.parse().ok()).unwrap_or(0),
         })
     }
 }
@@ -136,7 +141,7 @@ pub fn may_attach(real: u32, o: Option<&Seen>) -> bool {
         return false;
     }
     tree::descends(real, me)
-        || match o.map_or(0, |o| o.tracer) {
+        || match o.filter(|o| o.by == real).map_or(0, |o| o.tracer) {
             0 => false,
             ANYONE => true,
             pid => tree::real(pid).is_some_and(|t| tree::descends(me, t)),

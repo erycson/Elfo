@@ -80,6 +80,8 @@ All notable changes to this project are written here. The format follows
   the program had already done with.
 - A container that joined the PID namespace of another always ends with it: when other containers started or
   ended at that moment, it could stay.
+- A child just born could be reached with `process_vm_readv` by whoever its parent had let in with
+  `PR_SET_PTRACER`, which a child does not inherit.
 
 ## [0.2.3] - 2026-12-25
 
