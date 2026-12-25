@@ -133,8 +133,10 @@ All notable changes to this project are written here. The format follows
 - `openat` and the like, from the descriptor of a folder that another process is renaming, no longer
   fail with `ENOENT`, in memory and on disk.
 - Files in memory made by short-lived processes could have the same inode number, when Windows gave
-  a process the number of one that had ended. Containers of this version and of earlier ones that
-  run at the same time do not share `tmpfs` volumes or IPC.
+  a process the number of one that had ended. The numbers are also never the same in containers of
+  different stores (`ELFO_HOME`), where the address of a Unix socket in memory is made from them.
+  Containers of this version and of earlier ones that run at the same time do not share `tmpfs`
+  volumes or IPC.
 - In volumes and folders of Windows, `open` with `O_CREAT` and `O_EXCL` gives a file of its own also
   to read or to append. The new file was opened again by its name, and another process that removed
   and created it in between shared it without knowing; since v0.1.0. A name that is taken, also by

@@ -29,7 +29,7 @@ const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
 /// Part of the name of what containers share, changed with the layout of what is in there: the
 /// containers of two versions of Elfo that run at the same time do not see each other's.
-const LAYOUT: u32 = 5;
+const LAYOUT: u32 = 6;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -87,8 +87,6 @@ pub struct Bus {
     pub bells: [AtomicU32; crate::bell::SHARED],
     /// Renames and removals of directories the guests did (see `files::follow`).
     pub moves: AtomicU64,
-    /// The last number given to a file in memory, or to a piece of one.
-    pub numbers: AtomicU64,
     /// Renames of directories on disk only.
     pub folders: AtomicU64,
     /// Who has each [`turn`] (see [`me`]; 0 is free).
@@ -194,6 +192,26 @@ fn bus_heap() -> &'static Heap {
 pub fn bus() -> *mut Bus {
     // SAFETY: field of the bus heap's header.
     unsafe { &raw mut (*(bus_heap().base as *mut Head)).bus }
+}
+
+/// The last number given to a file in memory, or to a piece of one (0: none yet). Not in the bus:
+/// what the machine names by these numbers (the address of a Unix socket) is not one store's
+/// alone, so all the stores, and versions, count in one place.
+pub fn numbers() -> &'static AtomicU64 {
+    static NUMBERS: OnceLock<u64> = OnceLock::new();
+    let at = *NUMBERS.get_or_init(|| {
+        let name: Vec<u16> = "Local\\elfo-numbers\0".encode_utf16().collect();
+        let section = section::create_named(GRAIN, &name).expect("file numbers");
+        let at = section::map(&section, 0, GRAIN, PAGE_READWRITE, None)
+            .expect("view of the file numbers")
+            .base;
+        section::commit(at, GRAIN).expect("commit of the file numbers");
+        // The name lasts while a handle is open: this one stays until the process ends.
+        std::mem::forget(section);
+        at
+    });
+    // SAFETY: a committed view that is never unmapped, only touched atomically.
+    unsafe { &*(at as *const AtomicU64) }
 }
 
 /// An address in the bus, for [`allocate_by`].

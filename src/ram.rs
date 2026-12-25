@@ -715,14 +715,14 @@ pub fn to_child(child: u32) {
     cursor::to_child(child);
 }
 
-/// A number no other file or segment ever had, in any container (inodes and segments). Counted in
-/// the bus: made from the process's, two files got one when Windows gave the process number again.
+/// A number no other file or segment ever had, in any container of any store (inodes and
+/// segments): see [`common::numbers`]. Made from the process's, two files got one when Windows
+/// gave the process number again.
 fn new_id() -> u64 {
-    // SAFETY: a field of the bus, only touched atomically.
-    let last = unsafe { &(*common::bus()).numbers };
+    let last = common::numbers();
     if last.load(Ordering::Relaxed) == 0 {
-        // The bus goes with the last container, and what is named by these numbers may outlast it
-        // or be of another store: the count begins at the time, in sixteenths of a second since
+        // The count goes with the last container, and what is named by these numbers may outlast
+        // it: it begins at the time, in sixteenths of a second since
         // 2025, each with room for a million. It stays below 2^53, which a double can hold.
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

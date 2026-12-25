@@ -209,3 +209,65 @@ fn dockerfile_user_hits_permission_barrier() {
         let _ = std::fs::remove_dir_all(p);
     }
 }
+
+/// What the machine names by the inode number of a file in memory (the address of a Unix socket)
+/// is not one store's alone: containers of two stores must not count their files apart.
+#[test]
+fn files_in_memory_of_two_stores_get_different_numbers() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let busybox = fixture("alpine/busybox");
+    if !busybox.exists() {
+        eprintln!("skipping: run fixtures/alpine/fetch.ps1");
+        return;
+    }
+    let homes = [folder("numbers-a"), folder("numbers-b")];
+    let root = folder("numbers-root");
+    std::fs::create_dir_all(root.join("bin")).expect("create the root");
+    std::fs::copy(&busybox, root.join("bin/busybox")).expect("copy");
+    let container = |home: &Path, line: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_elfo"));
+        c.env("ELFO_HOME", home)
+            .env("ELFO_ROOT", &root)
+            .env("ELFO_TMPFS", "/ram")
+            .arg(root.join("bin/busybox"))
+            .args(["sh", "-c", line]);
+        c
+    };
+    let number = |line: &str| line.trim().parse::<u64>().expect("an inode number");
+    // The first one stays while the second one runs, then makes another file.
+    let mut first = container(
+        &homes[0],
+        ": > /ram/a; /bin/busybox stat -c %i /ram/a; read -t 60 go; \
+         : > /ram/b; /bin/busybox stat -c %i /ram/b",
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .expect("run the loader");
+    let mut out = std::io::BufReader::new(first.stdout.take().expect("piped"));
+    let mut next = || {
+        let mut line = String::new();
+        out.read_line(&mut line).expect("read");
+        number(&line)
+    };
+    let before = next();
+    // Longer than a count takes to pass another one that began later.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let second = container(&homes[1], ": > /ram/a; /bin/busybox stat -c %i /ram/a")
+        .output()
+        .expect("run the loader");
+    let other = number(&text(&second));
+    first
+        .stdin
+        .take()
+        .expect("piped")
+        .write_all(b"go\n")
+        .expect("write");
+    let after = next();
+    assert!(first.wait().expect("wait").success());
+    assert!(before < other && other < after, "{before} {other} {after}");
+    for p in homes.into_iter().chain([root]) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
