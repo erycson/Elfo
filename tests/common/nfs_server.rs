@@ -2,6 +2,7 @@
 //! to 4.2, as far as a client of ordinary files needs. It exports `/export`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -291,6 +292,33 @@ impl State {
     }
 }
 
+/// One port number of `address` bound for both protocols, `first` if it can be (0 lets the
+/// system choose). Windows reserves ranges of ports for one protocol and not the other, so a
+/// number that TCP gave may be refused to UDP.
+pub fn bind_both(address: IpAddr, first: u16) -> Result<(TcpListener, UdpSocket), String> {
+    const TRIES: u32 = 32;
+    let mut port = first;
+    let mut why = String::new();
+    for _ in 0..TRIES {
+        match TcpListener::bind((address, port)) {
+            Err(e) => why = format!("TCP port {port} of {address}: {e}"),
+            Ok(listener) => {
+                let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+                match UdpSocket::bind((address, port)) {
+                    Ok(socket) => return Ok((listener, socket)),
+                    Err(e) => why = format!("UDP port {port} of {address}: {e}"),
+                }
+            }
+        }
+        // Not the system's next number, which is likely in the same reserved range: a random
+        // one below the ports that Windows gives out.
+        port = 10_000 + (RandomState::new().hash_one(()) % (49_152 - 10_000)) as u16;
+    }
+    Err(format!(
+        "no port for TCP and UDP in {TRIES} tries, the last: {why}"
+    ))
+}
+
 #[derive(Clone)]
 pub struct Server {
     state: Arc<Mutex<State>>,
@@ -299,11 +327,12 @@ pub struct Server {
 }
 
 impl Server {
-    /// Listens on `address`; with `portmap`, also on port 111 of it.
-    pub fn start(address: impl Into<IpAddr>, portmap: bool) -> Option<Server> {
+    /// Listens on `address`; with `portmap`, also on port 111 of it. The error says which port
+    /// could not be bound.
+    pub fn start(address: impl Into<IpAddr>, portmap: bool) -> Result<Server, String> {
         let address = address.into();
-        let listener = TcpListener::bind((address, 0)).expect("listen");
-        let port = listener.local_addr().expect("address").port();
+        let (listener, socket) = bind_both(address, 0)?;
+        let port = socket.local_addr().map_err(|e| e.to_string())?.port();
         let mut state = State {
             next: EXPORT,
             newest: 2,
@@ -325,10 +354,15 @@ impl Server {
             port,
         };
         let mut listeners = vec![listener];
-        let mut sockets = vec![UdpSocket::bind((address, port)).ok()?];
+        let mut sockets = vec![socket];
         if portmap {
-            listeners.push(TcpListener::bind((address, 111)).ok()?);
-            sockets.push(UdpSocket::bind((address, 111)).ok()?);
+            let fail = |proto, e| {
+                let why = format!("{proto} port 111 of {address}: {e}");
+                eprintln!("no portmapper, {why}");
+                why
+            };
+            listeners.push(TcpListener::bind((address, 111)).map_err(|e| fail("TCP", e))?);
+            sockets.push(UdpSocket::bind((address, 111)).map_err(|e| fail("UDP", e))?);
         }
         for socket in sockets {
             let s = server.clone();
@@ -343,7 +377,7 @@ impl Server {
                 }
             });
         }
-        Some(server)
+        Ok(server)
     }
 
     pub fn state(&self) -> MutexGuard<'_, State> {

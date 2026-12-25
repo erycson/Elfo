@@ -6,7 +6,7 @@ mod nfs_server;
 
 use common::{describe, fixture};
 use nfs_server::{Lock, Server};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -99,6 +99,17 @@ dd if=/dev/zero of=big bs=65536 count=8 2>/dev/null
 stat -c %s big
 ls
 "#;
+
+/// A port that UDP cannot have, as one Windows reserved for it, is passed over.
+#[test]
+fn a_server_takes_a_port_free_for_tcp_and_udp() {
+    let taken = UdpSocket::bind((ADDRESS, 0)).expect("a UDP port");
+    let port = taken.local_addr().expect("address").port();
+    let (tcp, udp) = nfs_server::bind_both(ADDRESS.into(), port).expect("another port");
+    let got = tcp.local_addr().expect("address").port();
+    assert_ne!(got, port);
+    assert_eq!(udp.local_addr().expect("address").port(), got);
+}
 
 #[test]
 fn files_of_every_version() {
@@ -284,7 +295,7 @@ fn image_files_reach_an_empty_volume() {
 fn locks_seen_by_the_server() {
     let Some(home) = image("locks") else { return };
     // Version 3 asks the portmapper where the lock manager is.
-    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 78), true) else {
+    let Ok(server) = Server::start(Ipv4Addr::new(127, 0, 0, 78), true) else {
         return;
     };
     for (name, vers) in [("three", "vers=3"), ("four", "vers=4.2")] {
@@ -354,7 +365,7 @@ fn datagrams_and_ipv6() {
     let Some(home) = image("transport") else {
         return;
     };
-    let Some(four) = Server::start(Ipv4Addr::new(127, 0, 0, 79), true) else {
+    let Ok(four) = Server::start(Ipv4Addr::new(127, 0, 0, 79), true) else {
         return;
     };
     let six = Server::start(Ipv6Addr::LOCALHOST, true);
@@ -367,7 +378,7 @@ fn datagrams_and_ipv6() {
         "addr=127.0.0.79",
     )];
     // Port 111 of ::1 may belong to someone else.
-    if let Some(six) = &six {
+    if let Ok(six) = &six {
         cases.push(("tcp6", six, "::1", "vers=4.2", "proto=tcp6,", "addr=::1"));
         cases.push(("three6", six, "::1", "vers=3", "proto=tcp6,", "addr=::1"));
         cases.push(("udp6", six, "::1", "proto=udp6", "proto=udp6,", "addr=::1"));
@@ -396,7 +407,7 @@ fn datagrams_and_ipv6() {
 #[test]
 fn locks_taken_back_from_a_restarted_server() {
     let Some(home) = image("reclaim") else { return };
-    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 80), true) else {
+    let Ok(server) = Server::start(Ipv4Addr::new(127, 0, 0, 80), true) else {
         return;
     };
     for (name, vers) in [
@@ -453,7 +464,7 @@ fn locks_taken_back_from_a_restarted_server() {
 #[test]
 fn locks_given_back_by_a_killed_container() {
     let Some(home) = image("killed") else { return };
-    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 81), true) else {
+    let Ok(server) = Server::start(Ipv4Addr::new(127, 0, 0, 81), true) else {
         return;
     };
     server.state().put("l", b"locked\n");
@@ -518,12 +529,12 @@ fn files_sent_to_another_container() {
         &["build", "-t", "send:1", ctx.to_str().expect("utf8")],
     );
     // Version 3 asks the portmapper where the lock manager is.
-    let Some(server) = Server::start(Ipv4Addr::new(127, 0, 0, 79), true) else {
+    let Ok(server) = Server::start(Ipv4Addr::new(127, 0, 0, 82), true) else {
         return;
     };
     for vers in ["vers=3", "vers=4.2"] {
         let (nfs, meet) = (format!("n{}", &vers[5..]), format!("meet{}", &vers[5..]));
-        volume_at(&home, &nfs, "127.0.0.79", server.port, vers);
+        volume_at(&home, &nfs, "127.0.0.82", server.port, vers);
         ok(&home, &["volume", "create", &meet]);
         let meet = format!("{meet}:/meet");
         let taker = command(
