@@ -638,6 +638,62 @@ fn cgroup_limits_are_real() {
     assert!(t.contains("oom=1"), "{t}");
 }
 
+/// The memory files of the cgroup: what a process that ended had shows in the peak, with and
+/// without a limit, and the other files are those of a cgroup nothing happened to.
+#[test]
+fn the_memory_files_of_the_cgroup_tell_what_was_used() {
+    let (home, ctx) = (folder("home-engmem"), folder("ctx-engmem"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "B=/bin/busybox; cd /sys/fs/cgroup; \
+                  $B dd if=/dev/zero of=/dev/null bs=100M count=1 2>/dev/null; \
+                  for f in memory.*; do echo \"= $f\"; $B cat $f; done";
+    for (limit, max) in [(&[][..], "max"), (&["-m", "256m"], "268435456")] {
+        let mut all = vec!["run", "--rm"];
+        all.extend(limit);
+        all.extend(["bb", "sh", "-c", script]);
+        let o = elfo(&home, &all);
+        let t = text(&o);
+        let files: std::collections::BTreeMap<&str, &str> = t
+            .split("= ")
+            .filter_map(|f| f.split_once('\n'))
+            .map(|(name, text)| (name, text.trim_end()))
+            .collect();
+        let number = |f: &str| files[f].parse::<u64>().expect(f);
+        let (peak, now) = (number("memory.peak"), number("memory.current"));
+        assert!(peak > 100 << 20 && peak <= 256 << 20, "{t}");
+        assert!(now > 0 && now < 50 << 20, "{t}");
+        assert_eq!(files["memory.max"], max, "{t}");
+        for (file, content) in [
+            ("memory.min", "0"),
+            ("memory.low", "0"),
+            ("memory.high", "max"),
+            ("memory.oom.group", "0"),
+            ("memory.swap.current", "0"),
+            ("memory.swap.peak", "0"),
+            ("memory.swap.high", "max"),
+            ("memory.swap.max", max),
+            ("memory.swap.events", "high 0\nmax 0\nfail 0"),
+            (
+                "memory.events",
+                "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0",
+            ),
+        ] {
+            assert_eq!(files[file], content, "{file}: {t}");
+        }
+        assert_eq!(files["memory.events.local"], files["memory.events"]);
+        let stat = |key: &str| {
+            files["memory.stat"]
+                .lines()
+                .find_map(|l| l.strip_prefix(key)?.trim().parse::<u64>().ok())
+                .expect(key)
+        };
+        assert!(stat("anon ") + stat("file ") < 50 << 20, "{t}");
+        assert!(stat("pgfault ") > (100 << 20) / 4096, "{t}");
+    }
+}
+
 #[test]
 fn update_reaches_the_running_container_and_inspect_shows_limits() {
     let (home, ctx) = (folder("home-engupd"), folder("ctx-engupd"));

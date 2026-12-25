@@ -3348,14 +3348,19 @@ fn charge_tmpfs(more: u64) {
         return;
     }
     SAID_AT.store(now, Ordering::Relaxed);
-    let used: u64 = crate::limits::tmpfs_mounts()
+    let used = tmpfs_used();
+    let file = crate::status::ctl_dir().join("elfo-tmpfs");
+    let _ = std::fs::write(file, (used + more).to_string());
+}
+
+/// Bytes in the `tmpfs` mounts and `/dev/shm`.
+pub fn tmpfs_used() -> u64 {
+    crate::limits::tmpfs_mounts()
         .iter()
         .map(String::as_str)
         .chain(["/dev/shm"])
         .map(used_under)
-        .sum();
-    let file = crate::status::ctl_dir().join("elfo-tmpfs");
-    let _ = std::fs::write(file, (used + more).to_string());
+        .sum()
 }
 
 /// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.

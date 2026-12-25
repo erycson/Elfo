@@ -731,12 +731,19 @@ fn cgroup(rest: &str) -> Option<Entry> {
         "io.weight",
         "memory.current",
         "memory.events",
+        "memory.events.local",
         "memory.high",
         "memory.low",
         "memory.max",
+        "memory.min",
         "memory.oom.group",
+        "memory.peak",
+        "memory.stat",
         "memory.swap.current",
+        "memory.swap.events",
+        "memory.swap.high",
         "memory.swap.max",
+        "memory.swap.peak",
         "pids.current",
         "pids.events",
         "pids.max",
@@ -786,16 +793,30 @@ fn cgroup(rest: &str) -> Option<Entry> {
             }
             t
         }
-        "memory.current" => format!("{}\n", crate::oom::used(&crate::tree::pids())),
-        "memory.events" => {
-            let kills = crate::status::oom_stats().0;
-            format!("low 0\nhigh 0\nmax 0\noom {kills}\noom_kill {kills}\n")
+        "memory.current" => format!("{}\n", cgroup_memory().current),
+        // The only cgroup there is: the same as with those below it.
+        "memory.events" | "memory.events.local" => {
+            let r = crate::status::oom_stats();
+            format!(
+                "low 0\nhigh 0\nmax {}\noom {}\noom_kill {}\noom_group_kill 0\n",
+                r.reclaims, r.ooms, r.kills
+            )
         }
+        // Linux 5.19; only since 6.12 can it be written, to start again.
+        "memory.peak" => format!("{}\n", cgroup_memory().peak),
+        "memory.stat" => memory_stat(&cgroup_memory()),
         "memory.high" => "max\n".into(),
         "memory.low" => format!("{}\n", n("reservation").unwrap_or(0)),
         "memory.max" => format!("{}\n", max(n("memory"))),
-        "memory.oom.group" => "0\n".into(),
-        "memory.swap.current" => format!("{}\n", crate::status::oom_stats().1),
+        "memory.min" | "memory.oom.group" => "0\n".into(),
+        "memory.swap.current" => format!("{}\n", crate::status::oom_stats().swap),
+        "memory.swap.peak" => format!("{}\n", crate::status::oom_stats().swap_peak),
+        "memory.swap.high" => "max\n".into(),
+        // Going past the bound is what calls the killer.
+        "memory.swap.events" => {
+            let ooms = crate::status::oom_stats().ooms;
+            format!("high 0\nmax {ooms}\nfail {ooms}\n")
+        }
         "memory.swap.max" => match (n("memswap"), n("memory")) {
             (Some(-1), _) => "max\n".into(),
             (Some(s), Some(m)) if s > 0 => format!("{}\n", s - m),
@@ -813,6 +834,51 @@ fn cgroup(rest: &str) -> Option<Entry> {
         _ => return None,
     };
     Some(Entry::File(text.into_bytes()))
+}
+
+/// The memory of the container as its cgroup counts it.
+struct CgroupMemory {
+    current: u64,
+    peak: u64,
+    anon: u64,
+    shared: u64,
+    tmpfs: u64,
+    faults: u64,
+}
+
+fn cgroup_memory() -> CgroupMemory {
+    let all = crate::oom::together(&crate::tree::pids());
+    // In no working set while nobody maps them, and in the shared pages of who does.
+    let tmpfs = files::tmpfs_used();
+    let (anon, shared) = (all.private as u64, (all.shared as u64).max(tmpfs));
+    // What does not fit is in the swap.
+    let most = crate::limits::num("memory").filter(|m| *m > 0);
+    let current = (anon + shared).min(most.map_or(u64::MAX, |m| m as u64));
+    let (left, faults) = crate::tree::left_memory();
+    let seen = crate::status::oom_stats().peak as u64;
+    CgroupMemory {
+        current,
+        peak: current.max(seen).max(left).max(all.peak as u64),
+        anon,
+        shared,
+        tmpfs,
+        faults: faults + all.faults,
+    }
+}
+
+/// `memory.stat`, with the lines that have a count behind them. Windows does not say which pages
+/// were used of late, so all are in the lists new pages start in.
+fn memory_stat(m: &CgroupMemory) -> String {
+    let file = m.shared - m.tmpfs;
+    format!(
+        "anon {}\nfile {}\nshmem {}\nfile_mapped {file}\ninactive_anon {}\nactive_anon 0\n\
+         inactive_file {file}\nactive_file 0\nunevictable 0\npgfault {}\n",
+        m.anon,
+        m.shared,
+        m.tmpfs,
+        m.anon + m.tmpfs,
+        m.faults,
+    )
 }
 
 fn list_of(l: &std::collections::BTreeMap<String, String>, key: &str) -> Vec<String> {

@@ -207,8 +207,33 @@ fn counters(h: HANDLE) -> Option<PROCESS_MEMORY_COUNTERS_EX2> {
     }
 }
 
-/// Resident `(private, shared)` bytes of one process.
-pub fn resident(pid: u32) -> Option<(usize, usize)> {
+/// What Windows counts of the memory of one process.
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
+    pub private: usize,
+    pub shared: usize,
+    /// The most it had resident at once.
+    pub peak: usize,
+    pub faults: u64,
+}
+
+fn counts(c: &PROCESS_MEMORY_COUNTERS_EX2) -> Counts {
+    Counts {
+        private: c.PrivateWorkingSetSize,
+        shared: c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
+        peak: c.PeakWorkingSetSize,
+        faults: u64::from(c.PageFaultCount),
+    }
+}
+
+/// The counts of this process.
+pub fn own() -> Counts {
+    // SAFETY: the pseudo-handle needs no closing.
+    counters(unsafe { GetCurrentProcess() }).map_or_else(Counts::default, |c| counts(&c))
+}
+
+/// The counts of process `pid`.
+pub fn resident(pid: u32) -> Option<Counts> {
     // SAFETY: the handle is opened and closed here.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -217,19 +242,72 @@ pub fn resident(pid: u32) -> Option<(usize, usize)> {
         }
         let c = counters(h);
         CloseHandle(h);
-        c.map(|c| {
-            (
-                c.PrivateWorkingSetSize,
-                c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
-            )
-        })
+        c.map(|c| counts(&c))
     }
 }
 
 /// What processes use together, as a cgroup counts it: private pages add up, shared ones once.
+/// `peak` is the most one of them had, so the group had at least that.
+pub fn together(pids: &[u32]) -> Counts {
+    pids.iter()
+        .filter_map(|&p| resident(p))
+        .fold(Counts::default(), |a, p| Counts {
+            private: a.private + p.private,
+            shared: a.shared.max(p.shared),
+            peak: a.peak.max(p.peak),
+            faults: a.faults + p.faults,
+        })
+}
+
 pub fn used(pids: &[u32]) -> usize {
-    let all: Vec<_> = pids.iter().filter_map(|&p| resident(p)).collect();
-    all.iter().map(|p| p.0).sum::<usize>() + all.iter().map(|p| p.1).max().unwrap_or(0)
+    let all = together(pids);
+    all.private + all.shared
+}
+
+/// What the killer says of a container, in the file `elfo-oom-ID` of its control folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Report {
+    /// Processes killed.
+    pub kills: u64,
+    /// Bytes swapped out, now and at most.
+    pub swap: usize,
+    pub swap_peak: usize,
+    /// The most bytes resident at once.
+    pub peak: usize,
+    /// Times something was to be killed (more than `kills` with `--oom-kill-disable`).
+    pub ooms: u64,
+    /// Looks at which memory had to go to swap for the limit to hold.
+    pub reclaims: u64,
+}
+
+impl Report {
+    fn text(&self) -> String {
+        format!(
+            "{} {} {} {} {} {}",
+            self.kills, self.swap, self.swap_peak, self.peak, self.ooms, self.reclaims
+        )
+    }
+
+    pub fn parse(text: &str) -> Report {
+        let mut n = text
+            .split_whitespace()
+            .map(|v| v.parse::<u64>().unwrap_or(0));
+        let mut next = || n.next().unwrap_or(0);
+        Report {
+            kills: next(),
+            swap: next() as usize,
+            swap_peak: next() as usize,
+            peak: next() as usize,
+            ooms: next(),
+            reclaims: next(),
+        }
+    }
+
+    /// Worth telling now: a kill, or a change of a MiB.
+    fn far_from(&self, said: &Report) -> bool {
+        let coarse = |r: &Report| (r.kills, r.ooms, r.swap >> 20, r.peak >> 20);
+        coarse(self) != coarse(said)
+    }
 }
 
 /// The pids of the processes of the Job.
@@ -509,12 +587,11 @@ struct Monitor {
     stamp: Option<SystemTime>,
     rebalance: bool,
     scan_after: Instant,
-    kills: u64,
-    swap: usize,
+    now: Report,
     /// After a kill, what was still charged: tmpfs pages outlive their writer, and only new
     /// charges kill again, as on Linux.
     held: usize,
-    reported: (u64, usize),
+    reported: Report,
     /// Looks in a row at which nothing moved: the pause grows while they pile up.
     calm: u32,
     /// What the processes held and recorded at the last look.
@@ -525,7 +602,16 @@ impl Monitor {
     /// Follows the processes of the Job.
     fn look(&mut self) {
         let now = members(self.job);
-        self.processes.retain(|pid, _| now.contains(pid));
+        let mut peak = self.now.peak;
+        self.processes.retain(|pid, p| {
+            let stays = now.contains(pid);
+            // What it had between two looks: the handle still tells.
+            if !stays && let Some(c) = counters(p.handle) {
+                peak = peak.max(c.PeakWorkingSetSize);
+            }
+            stays
+        });
+        self.now.peak = peak;
         for pid in now {
             if self.processes.contains_key(&pid) {
                 continue;
@@ -580,10 +666,14 @@ impl Monitor {
             };
             p.private = c.PrivateWorkingSetSize;
             p.shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+            peak = peak.max(c.PeakWorkingSetSize);
             p.commit = c.PrivateUsage;
             p.shared_commit = c.SharedCommitUsage as usize;
             p.faults = c.PageFaultCount;
         }
+        let private: usize = self.processes.values().map(|p| p.private).sum();
+        let shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
+        self.now.peak = peak.max(private + shared);
     }
 
     fn priorities(&self, h: HANDLE) {
@@ -728,7 +818,7 @@ impl Monitor {
             .unwrap_or(0);
         let ceiling = committed.saturating_add(shared_commit.max(most_shared));
         if ceiling <= bound.min(self.group.memory) || (ceiling <= bound && !trimmed) {
-            self.swap = 0;
+            self.now.swap = 0;
             return None;
         }
         if Instant::now() < self.scan_after {
@@ -788,7 +878,10 @@ impl Monitor {
         // What is mapped of the tmpfs files is already in the shared pages.
         let shared = all.iter().map(|p| p.2).max().unwrap_or(0).max(tmpfs);
         let used = private + shared;
-        self.swap = used.saturating_sub(self.group.memory);
+        let swap = used.saturating_sub(self.group.memory).min(bound);
+        self.now.reclaims += u64::from(swap > self.now.swap);
+        self.now.swap = swap;
+        self.now.swap_peak = self.now.swap_peak.max(swap);
         if used <= bound {
             self.held = 0;
             self.resume();
@@ -813,6 +906,7 @@ impl Monitor {
         let Some((_, pid)) = victim else {
             return;
         };
+        self.now.ooms += 1;
         if self.group.no_kill {
             let p = self.processes.get_mut(&pid).expect("listed");
             // SAFETY: a handle with the right to suspend.
@@ -836,7 +930,7 @@ impl Monitor {
             // Gone before the next look, or it would be counted again.
             WaitForSingleObject(p.handle, 1000);
         }
-        self.kills += 1;
+        self.now.kills += 1;
         self.rebalance = true;
         killed();
     }
@@ -849,15 +943,14 @@ impl Monitor {
         }
     }
 
-    /// `memory.events` and `memory.swap.current`, for the guest.
+    /// `memory.events`, `memory.peak` and the swap, for the guest.
     fn report(&mut self) {
-        let now = (self.kills, self.swap >> 20 << 20);
-        if now != self.reported
-            && let Some(f) = &self.folder
-        {
-            let text = format!("{} {}", self.kills, self.swap);
-            if std::fs::write(f.join(format!("elfo-oom-{}", self.id)), text).is_ok() {
-                self.reported = now;
+        // The small changes are told once memory rests.
+        let due = self.now.far_from(&self.reported) || self.calm > 0 && self.now != self.reported;
+        if due && let Some(f) = &self.folder {
+            let file = f.join(format!("elfo-oom-{}", self.id));
+            if std::fs::write(file, self.now.text()).is_ok() {
+                self.reported = self.now;
             }
         }
     }
@@ -901,11 +994,15 @@ impl Monitor {
     /// Milliseconds until the next look: sooner the closer the container is to its limit.
     fn pause(&mut self) -> u32 {
         if self.group.idle() {
+            self.calm = 1;
             return 250;
         }
         let resident: usize = self.processes.values().map(|p| p.private + p.shared).sum();
         let base = match self.group.memory {
-            0 => return 250,
+            0 => {
+                self.calm = 1;
+                return 250;
+            }
             m if resident > m / 4 || self.processes.len() > 1 => 1,
             _ => 4,
         };
@@ -967,10 +1064,9 @@ pub fn wait(
         stamp: None,
         rebalance: true,
         scan_after: Instant::now(),
-        kills: 0,
-        swap: 0,
+        now: Report::default(),
         held: 0,
-        reported: (0, 0),
+        reported: Report::default(),
         calm: 0,
         last: (0, 0, 0),
     };
@@ -991,8 +1087,11 @@ pub fn wait(
             m.hear();
             m.check(&mut killed);
             m.answer();
-            m.report();
+        } else {
+            // `memory.peak` is there without a limit too.
+            m.look();
         }
+        m.report();
         // A wait of a few milliseconds is only that short on a high resolution timer.
         let wait = m.pause();
         let pause = -i64::from(wait) * 10_000;
@@ -1068,6 +1167,20 @@ mod tests {
         );
         assert_eq!(group(&[("memory", "100"), ("memswap", "-1")]).total, None);
         assert_eq!(group(&[]).total, None);
+    }
+
+    #[test]
+    fn reports_read_back() {
+        let r = Report {
+            kills: 1,
+            swap: 2,
+            swap_peak: 3,
+            peak: 4,
+            ooms: 5,
+            reclaims: 6,
+        };
+        assert_eq!(Report::parse(&r.text()), r);
+        assert_eq!(Report::parse(""), Report::default());
     }
 
     #[test]

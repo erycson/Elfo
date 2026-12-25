@@ -112,6 +112,10 @@ struct Table {
     ports: [AtomicU16; PORTS],
     /// TCP guest ports also served over AF_UNIX (see `files::socket::beside`).
     beside: [AtomicU8; 1 << 16],
+    /// The most memory a process that ended had resident, and the page faults of all of those: the
+    /// killer, which looks from time to time, may never have seen them.
+    memory_peak: AtomicU64,
+    faults: AtomicU64,
     /// Slots ever taken: the searches stop there, so the pages of the others are never touched.
     taken: AtomicUsize,
     /// `--pids-limit` (0 = none), the most tasks there were and the times one more was refused.
@@ -847,6 +851,22 @@ pub fn ended(code: u32) -> bool {
     let entry = u64::from(self_pid()) << 32 | u64::from(code);
     t.ends[v % HISTORY].store(entry, SeqCst);
     true
+}
+
+/// Leaves what this process, which is ending, had of memory in the counts of the container.
+pub fn leave_memory() {
+    if let Some(t) = table() {
+        let c = crate::oom::own();
+        t.memory_peak.fetch_max(c.peak as u64, SeqCst);
+        t.faults.fetch_add(c.faults, SeqCst);
+    }
+}
+
+/// `(peak, faults)` of the processes that ended.
+pub fn left_memory() -> (u64, u64) {
+    table().map_or((0, 0), |t| {
+        (t.memory_peak.load(SeqCst), t.faults.load(SeqCst))
+    })
 }
 
 /// The exit code process `pid`, `virt` for the guest, recorded in `ended`. None if a newer process

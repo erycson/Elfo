@@ -872,6 +872,7 @@ fn end(code: u32) -> ! {
     tree::left();
     crate::mm::trace_arrivals();
     crate::ram::common::end();
+    tree::leave_memory();
     // SAFETY: ends the whole process; there is no state to preserve.
     unsafe {
         if CLONED.load(Ordering::Relaxed) {
