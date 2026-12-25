@@ -65,7 +65,7 @@ fn set(f: &File, class: u32, info: &mut [u64], len: usize) -> io::Result<()> {
     // SAFETY: an output structure; zero is valid.
     let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: a valid handle and `len` bytes of the buffer, which is not shorter.
-    nt(unsafe {
+    let st = unsafe {
         NtSetInformationFile(
             f.as_raw_handle() as HANDLE,
             &mut status,
@@ -73,7 +73,14 @@ fn set(f: &File, class: u32, info: &mut [u64], len: usize) -> io::Result<()> {
             len as u32,
             class,
         )
-    })
+    };
+    if st < 0 {
+        crate::trace!(
+            "NtSetInformationFile class {class} flags 0x{:x}: 0x{st:08x}",
+            info[0] as u32
+        );
+    }
+    nt(st)
 }
 
 /// `p` as the kernel names it: `\??\D:\a\b`.

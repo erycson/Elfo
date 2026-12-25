@@ -103,7 +103,7 @@ pub fn each(access: u32, mut f: impl FnMut(HANDLE)) {
 }
 
 /// Where the module that `address` is in was loaded. Only asks the kernel.
-fn module(address: u64) -> u64 {
+pub fn module(address: u64) -> u64 {
     // SAFETY: zeroed structure filled in by VirtualQuery.
     unsafe {
         let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();

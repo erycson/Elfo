@@ -36,6 +36,7 @@ mod gui;
 mod health;
 mod help;
 mod hostfs;
+mod hostinfo;
 mod image;
 mod images;
 mod input;
@@ -219,6 +220,13 @@ fn main() {
             eprintln!("[loader] warning: {a}");
         }
     }
+    // Also in the process outside the sandbox, which opens files for the one inside.
+    if let Some(how) = env::var_os("LOADER_TRACE") {
+        trace::enable(&how);
+        if trace::enabled() {
+            hostinfo::tell();
+        }
+    }
     if sandbox::request() {
         match sandbox::run_child() {
             Ok(code) => exit(code as i32),
@@ -227,9 +235,6 @@ fn main() {
                 exit(1);
             }
         }
-    }
-    if let Some(how) = env::var_os("LOADER_TRACE") {
-        trace::enable(&how);
     }
     if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
         tty::enable();

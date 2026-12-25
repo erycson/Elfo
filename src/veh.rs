@@ -11,12 +11,12 @@ use iced_x86::{Code, Instruction};
 use std::arch::asm;
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -63,6 +63,12 @@ pub fn keep_sites(ranges: &[(u64, u64)]) {
 /// Installs the handler (once, before jumping into the guest).
 pub fn install() {
     INSTALL.call_once(|| {
+        let name: Vec<u16> = "vcruntime140.dll\0".encode_utf16().collect();
+        // SAFETY: a name that ends in zero.
+        COPIES.store(
+            unsafe { GetModuleHandleW(name.as_ptr()) } as u64,
+            Ordering::Relaxed,
+        );
         // SAFETY: the handler has the required signature and lives for the whole process.
         unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
     });
@@ -411,17 +417,25 @@ fn settle(ctx: &mut CONTEXT) {
 /// Fault in the guest's own code: becomes a signal. A loader or Windows fault goes on.
 fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     if threads::in_module(ctx.Rip) {
-        crate::trace!(
-            "fault in the loader or in Windows (process {}) at rip 0x{:x}, address 0x{address:x}: \
-             {}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}",
+        // One in the loader itself, or in what copies memory for it, ends the process. Windows may
+        // have a handler for its own.
+        let base = crate::others::module(ctx.Rip);
+        if !trace::enabled() && base != own_base() && base != COPIES.load(Ordering::Relaxed) {
+            return CONTINUE_SEARCH;
+        }
+        let module = module_name(base);
+        let line = format!(
+            "[loader] fault in {module}+0x{:x} (process {}, signal {signal}), address \
+             0x{address:x}: {}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}\n",
+            ctx.Rip.wrapping_sub(base),
             std::process::id(),
-            ctx.Rip,
             crate::mm::describe(address),
             ctx.R8,
             ctx.Rdx,
             ctx.Rcx,
             callers(ctx)
         );
+        trace::print(&line);
         return CONTINUE_SEARCH;
     }
     settle(ctx);
@@ -434,6 +448,25 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     info.value = address;
     delivery::fail(ctx, info);
     CONTINUE_EXECUTION
+}
+
+/// Where the image of the loader is.
+fn own_base() -> u64 {
+    // SAFETY: the base of the program itself.
+    unsafe { GetModuleHandleW(std::ptr::null()) as u64 }
+}
+
+/// The library of the C runtime, where `memcpy` is.
+static COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// The file name of the module loaded at `base`.
+fn module_name(base: u64) -> String {
+    let mut name = [0u16; 260];
+    // SAFETY: a module that is loaded, whose code just ran, and a buffer of the length given.
+    let len =
+        unsafe { GetModuleFileNameW(base as *mut c_void, name.as_mut_ptr(), name.len() as u32) };
+    let whole = String::from_utf16_lossy(&name[..(len as usize).min(name.len())]);
+    whole.rsplit('\\').next().unwrap_or_default().to_string()
 }
 
 /// The loader's functions the thread of `ctx` was in, innermost first, as offsets in its image.
@@ -458,8 +491,7 @@ fn callers(ctx: &CONTEXT) -> String {
         return String::from("callers not known");
     }
     let mut at = *ctx;
-    // SAFETY: the base of the program itself.
-    let own = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+    let own = own_base();
     let mut text = String::from("callers");
     for _ in 0..40 {
         let mut base = 0;
