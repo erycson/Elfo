@@ -27,9 +27,25 @@ pub struct Layout {
     pub entries: Vec<u64>,
     /// Symbols of data, sorted.
     pub objects: Vec<(u64, u64)>,
+    /// Places in the code that the data of the program has the address of, sorted. Only for a file
+    /// that is [`Layout::bare`].
+    pub pointers: Vec<u64>,
+    /// What the linker left between two sections of code, sorted: it is in no section.
+    pub holes: Vec<(u64, u64)>,
 }
 
 impl Layout {
+    /// Does the file say where few of its functions end? Then the functions that nothing calls
+    /// directly are named nowhere.
+    pub fn bare(&self) -> bool {
+        let in_table = |&&at: &&u64| {
+            let next = self.functions.partition_point(|f| f.0 <= at);
+            next.checked_sub(1)
+                .is_some_and(|k| at < self.functions[k].1)
+        };
+        2 * self.entries.iter().filter(in_table).count() < self.entries.len()
+    }
+
     /// The address of what is at `offset` of the file.
     pub fn address(&self, offset: u64) -> Option<u64> {
         let part = |&&(_, at, len): &&(u64, u64, u64)| offset.wrapping_sub(at) < len;
@@ -61,6 +77,7 @@ struct Header {
 struct Section {
     name: u32,
     kind: u32,
+    flags: u64,
     address: u64,
     at: u64,
     len: u64,
@@ -104,6 +121,16 @@ impl<R: Fn(u64, &mut [u8]) -> bool> File<R> {
 /// Reads the layout. `None`: not an ELF file. What a file lacks, or has in a form not known, is
 /// left empty.
 pub fn layout(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Layout> {
+    read_layout(read, false)
+}
+
+/// The layout the same file would have without what `strip` takes out and without an unwind table.
+#[cfg(test)]
+pub fn stripped(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Layout> {
+    read_layout(read, true)
+}
+
+fn read_layout(read: impl Fn(u64, &mut [u8]) -> bool, strip: bool) -> Option<Layout> {
     let mut head = [0u8; 64];
     if !read(0, &mut head) || !head.starts_with(b"\x7fELF\x02\x01") {
         return None;
@@ -139,10 +166,13 @@ pub fn layout(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Layout> {
     };
     out.entries.extend(file.code_offset(u64at(&head, 24).ok()?));
     let sections = sections(&file, &head).unwrap_or_default();
-    unwind(&file, &sections, &mut out);
+    out.holes = holes(&sections);
+    if !strip {
+        unwind(&file, &sections, &mut out);
+    }
     let mut symbols = false;
     for s in &sections {
-        if matches!(s.kind, SHT_SYMTAB | SHT_DYNSYM)
+        if (s.kind == SHT_DYNSYM || s.kind == SHT_SYMTAB && !strip)
             && let Some(table) = file.bytes(s.at, s.len)
         {
             symbols |= s.kind == SHT_DYNSYM;
@@ -150,13 +180,22 @@ pub fn layout(read: impl Fn(u64, &mut [u8]) -> bool) -> Option<Layout> {
         }
     }
     dynamic(&file, !symbols, &mut out);
-    go(&file, u64at(&head, 24).ok()?, &sections, &mut out);
+    if strip {
+        out.objects.clear();
+    } else {
+        go(&file, u64at(&head, 24).ok()?, &sections, &mut out);
+    }
     out.functions.sort_unstable();
     out.functions.dedup();
     out.entries.sort_unstable();
     out.entries.dedup();
     out.objects.sort_unstable();
     out.objects.dedup();
+    if out.bare() {
+        out.pointers = pointers(&file, u16at(&head, 16).ok()?).unwrap_or_default();
+        out.pointers.sort_unstable();
+        out.pointers.dedup();
+    }
     Some(out)
 }
 
@@ -170,12 +209,28 @@ fn sections<R: Fn(u64, &mut [u8]) -> bool>(file: &File<R>, head: &[u8]) -> Optio
         Some(Section {
             name: u32at(s, 0).ok()?,
             kind: u32at(s, 4).ok()?,
+            flags: u64at(s, 8).ok()?,
             address: u64at(s, 16).ok()?,
             at: u64at(s, 24).ok()?,
             len: u64at(s, 32).ok()?,
         })
     });
     Some(all.collect())
+}
+
+/// Between the end of an executable section and the start of the next one.
+fn holes(sections: &[Section]) -> Vec<(u64, u64)> {
+    const SHT_NOBITS: u32 = 8;
+    const SHF_EXECINSTR: u64 = 4;
+    let mut code: Vec<(u64, u64)> = (sections.iter())
+        .filter(|s| s.flags & SHF_EXECINSTR != 0 && s.kind != SHT_NOBITS && s.len != 0)
+        .map(|s| (s.at, s.at.saturating_add(s.len)))
+        .collect();
+    code.sort_unstable();
+    code.windows(2)
+        .map(|w| (w[0].1, w[1].0))
+        .filter(|(from, to)| from < to)
+        .collect()
 }
 
 fn take_symbols<R: Fn(u64, &mut [u8]) -> bool>(file: &File<R>, table: &[u8], out: &mut Layout) {
@@ -238,6 +293,74 @@ fn dynamic<R: Fn(u64, &mut [u8]) -> bool>(
     let table = file.bytes(at, len.min(rest))?;
     take_symbols(file, &table, out);
     Some(())
+}
+
+/// The offsets of the code that words of the data point to. In a file loaded anywhere the linker
+/// says which words are addresses; in one loaded where it says (`ET_EXEC`), they are those that
+/// have the value of one.
+fn pointers<R: Fn(u64, &mut [u8]) -> bool>(file: &File<R>, kind: u16) -> Option<Vec<u64>> {
+    const ET_EXEC: u16 = 2;
+    const DT_RELA: u64 = 7;
+    const DT_RELASZ: u64 = 8;
+    const DT_RELRSZ: u64 = 35;
+    const DT_RELR: u64 = 36;
+    const R_X86_64_RELATIVE: u64 = 8;
+    const R_X86_64_IRELATIVE: u64 = 37;
+    let words = |table: &[u8]| -> Vec<u64> {
+        let all = table.as_chunks::<8>().0.iter();
+        all.map(|w| u64::from_le_bytes(*w)).collect()
+    };
+    if kind == ET_EXEC {
+        let data = file.loaded().filter(|h| h.flags & PF_X == 0);
+        let tables = data.filter_map(|h| {
+            // Words are aligned in memory, and so in the file but for what comes first.
+            let skip = h.address.wrapping_neg() & 7;
+            file.bytes(h.at + skip, h.len.checked_sub(skip)?)
+        });
+        let all = tables.flat_map(|t| words(&t));
+        return Some(all.filter_map(|a| file.code_offset(a)).collect());
+    }
+    let header = file.headers.iter().find(|h| h.kind == PT_DYNAMIC)?;
+    let entries = words(&file.bytes(header.at, header.len)?);
+    let entry = |tag: u64| {
+        let pair = entries.as_chunks::<2>().0.iter().find(|e| e[0] == tag);
+        pair.map(|e| e[1])
+    };
+    let table = |at: u64, size: u64| {
+        let (at, rest) = file.offset(entry(at)?)?;
+        file.bytes(at, entry(size)?.min(rest))
+    };
+    let mut out = Vec::new();
+    for r in words(&table(DT_RELA, DT_RELASZ).unwrap_or_default())
+        .as_chunks::<3>()
+        .0
+    {
+        if matches!(r[1], R_X86_64_RELATIVE | R_X86_64_IRELATIVE) {
+            out.extend(file.code_offset(r[2]));
+        }
+    }
+    // `DT_RELR`: an address, then one bit for each of the 63 words after it, and so on.
+    let mut read = |place: u64| {
+        let mut word = [0; 8];
+        if let Some((at, 8..)) = file.offset(place)
+            && (file.read)(at, &mut word)
+        {
+            out.extend(file.code_offset(u64::from_le_bytes(word)));
+        }
+    };
+    let mut place = 0u64;
+    for r in words(&table(DT_RELR, DT_RELRSZ).unwrap_or_default()) {
+        if r & 1 == 0 {
+            read(r);
+            place = r.wrapping_add(8);
+        } else {
+            for bit in (0..63).filter(|bit| r >> (bit + 1) & 1 != 0) {
+                read(place.wrapping_add(8 * bit));
+            }
+            place = place.wrapping_add(63 * 8);
+        }
+    }
+    Some(out)
 }
 
 /// The entries of `.eh_frame`.

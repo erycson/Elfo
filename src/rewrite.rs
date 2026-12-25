@@ -334,6 +334,12 @@ pub fn with_known<T>(
             .map(|at| at - offset)
             .collect(),
         objects: layout.objects.iter().filter_map(within).collect(),
+        holes: layout.holes.iter().filter_map(within).collect(),
+        bare: layout.bare(),
+        pointers: (layout.pointers.iter())
+            .filter(|&&at| (offset..end).contains(&at))
+            .map(|at| at - offset)
+            .collect(),
     })
 }
 
@@ -408,7 +414,7 @@ fn disassemble(code: &[u8], ip0: u64, known: &Known) -> Scan {
         let recent = leading(code, ip0, &found.starts, at as usize);
         let ins = *recent.last().expect("the site itself");
         // Some jump of the function may lead into the middle of a window.
-        let alone = found.wanders(known, at);
+        let alone = found.wanders(at);
         if ins.code() == Code::Syscall {
             let mut tramp = (!alone)
                 .then(|| window(&recent, recent.len() - 1, &lands, code, ip0))
@@ -1207,6 +1213,9 @@ mod tests {
             functions: functions.to_vec(),
             entries,
             objects: Vec::new(),
+            holes: Vec::new(),
+            bare: false,
+            pointers: Vec::new(),
         };
         disassemble(code, ip0, &known)
     }

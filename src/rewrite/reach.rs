@@ -27,19 +27,13 @@ pub struct Known<'a> {
     pub entries: Vec<u64>,
     /// Data.
     pub objects: Vec<(u64, u64)>,
-}
-
-impl Known<'_> {
+    /// What is between two sections: neither code nor data of the program.
+    pub holes: Vec<(u64, u64)>,
     /// Does the file say where few of its functions end? Then one that nothing names is as good as
     /// any other. In a file with an unwind table it is not.
-    fn bare(&self) -> bool {
-        let in_table = |&&at: &&u64| {
-            let next = self.functions.partition_point(|f| f.0 <= at);
-            next.checked_sub(1)
-                .is_some_and(|k| at < self.functions[k].1)
-        };
-        2 * self.entries.iter().filter(in_table).count() < self.entries.len()
-    }
+    pub bare: bool,
+    /// Where pointers in the data of a `bare` file lead.
+    pub pointers: Vec<u64>,
 }
 
 /// One bit for each byte of the code.
@@ -130,18 +124,26 @@ pub struct Reached {
     pub sites: Vec<u32>,
     /// The jumps to places not known that may be in the same function, sorted.
     pub indirect: Vec<u32>,
+    /// Functions: where each starts and ends, as the file says.
+    functions: Vec<(u64, u64)>,
+    /// Where else a function starts.
+    begins: Bits,
 }
 
 impl Reached {
     /// Does the function of the instruction at `at` have a jump to a place not known?
-    pub fn wanders(&self, known: &Known, at: u32) -> bool {
+    pub fn wanders(&self, at: u32) -> bool {
+        if self.indirect.is_empty() {
+            return false;
+        }
         let place = u64::from(at);
-        let next = known.functions.partition_point(|f| f.0 <= place);
-        let named = (next.checked_sub(1).map(|k| known.functions[k])).filter(|f| f.1 > place);
+        let next = self.functions.partition_point(|f| f.0 <= place);
+        let named = (next.checked_sub(1).map(|k| self.functions[k])).filter(|f| f.1 > place);
         let (from, to) = named.unwrap_or_else(|| {
-            let next = known.entries.partition_point(|&e| e <= place);
-            let from = next.checked_sub(1).map_or(0, |k| known.entries[k]);
-            (from, known.entries.get(next).copied().unwrap_or(u64::MAX))
+            let end = self.begins.0.len() * 64;
+            let from = self.begins.last(0, at as usize + 1).unwrap_or(0);
+            let to = self.begins.first(at as usize + 1, end, true);
+            (from as u64, to.map_or(u64::MAX, |to| to as u64))
         });
         let first = self.indirect.partition_point(|&i| u64::from(i) < from);
         self.indirect.get(first).is_some_and(|&i| u64::from(i) < to)
@@ -160,12 +162,14 @@ pub fn reach(code: &[u8], ip0: u64, known: &Known) -> Reached {
     if let Some(memory) = known.memory {
         walk.tables(memory, 0);
     }
-    walk.gaps(known.bare(), known.memory);
-    walk.done()
+    walk.gaps(known.bare, known.memory);
+    walk.done(known)
 }
 
 struct Walk<'a> {
     code: &'a [u8],
+    /// See [`Known::bare`].
+    bare: bool,
     ip0: u64,
     decoder: Decoder<'a>,
     out: Reached,
@@ -176,6 +180,8 @@ struct Walk<'a> {
     called: Bits,
     /// Bytes of data.
     data: Bits,
+    /// Bytes between two sections, which are in `data` too.
+    holes: Bits,
     /// Where to go on from.
     next: Vec<u32>,
     /// The run at hand, not yet known to be code.
@@ -188,6 +194,10 @@ struct Walk<'a> {
     attempt: Option<Attempt>,
     /// The instructions of functions that only have their address taken (see [`Walk::gaps`]).
     trusted: Vec<(u32, u8)>,
+    /// Where their direct calls lead.
+    trusted_calls: Vec<u32>,
+    /// Was something in a gap taken for code since this was last cleared?
+    grew: bool,
 }
 
 /// The code found from one place of a gap.
@@ -201,6 +211,18 @@ struct Attempt {
     failed: bool,
     /// Does it call, or jump to, a function known before?
     linked: bool,
+    /// Where its direct calls lead.
+    calls: Vec<u32>,
+    /// Where it leads outside the gap.
+    leads: Vec<u32>,
+}
+
+/// What reads as code in a gap but does not count as such yet. It would if a place it leads to
+/// turned out to be a function or, while the file is trusted, if code took the address of its start.
+#[derive(Default)]
+struct Later {
+    starts: Vec<u32>,
+    leads: Vec<u32>,
 }
 
 impl<'a> Walk<'a> {
@@ -208,6 +230,7 @@ impl<'a> Walk<'a> {
         let bits = || Bits::new(code.len());
         let mut walk = Walk {
             code,
+            bare: known.bare,
             ip0,
             decoder: Decoder::with_ip(64, code, ip0, DecoderOptions::NONE),
             out: Reached {
@@ -216,10 +239,13 @@ impl<'a> Walk<'a> {
                 targets: bits(),
                 sites: Vec::new(),
                 indirect: Vec::new(),
+                functions: Vec::new(),
+                begins: bits(),
             },
             roots: bits(),
             ends: bits(),
             data: bits(),
+            holes: bits(),
             called: bits(),
             next: Vec::new(),
             run: Vec::new(),
@@ -228,6 +254,8 @@ impl<'a> Walk<'a> {
             run_call: None,
             attempt: None,
             trusted: Vec::new(),
+            trusted_calls: Vec::new(),
+            grew: false,
         };
         let len = code.len() as u64;
         for &(from, to) in &known.functions {
@@ -239,15 +267,35 @@ impl<'a> Walk<'a> {
             walk.out.targets.set(at.min(len) as usize);
             walk.roots.set(at.min(len) as usize);
         }
+        for &at in &known.pointers {
+            walk.out.targets.set(at.min(len) as usize);
+        }
         for &(from, to) in &known.objects {
             for at in from.min(len)..to.min(len) {
                 walk.data.set(at as usize);
             }
         }
+        for &(from, to) in &known.holes {
+            for at in from.min(len)..to.min(len) {
+                walk.data.set(at as usize);
+                walk.holes.set(at as usize);
+            }
+        }
         walk
     }
 
-    fn done(mut self) -> Reached {
+    fn done(mut self, known: &Known) -> Reached {
+        // Where functions start: what the file says, and in one that says little, what is called.
+        // What its data points to may be a place inside a function.
+        let own = if known.bare {
+            &self.called.0
+        } else {
+            &self.roots.0
+        };
+        for ((begins, root), own) in (self.out.begins.0.iter_mut()).zip(&self.roots.0).zip(own) {
+            *begins = if known.bare { *begins } else { 0 } | root | own;
+        }
+        self.out.functions = known.functions.clone();
         self.out.sites.sort_unstable();
         self.out.indirect.sort_unstable();
         self.out
@@ -287,35 +335,68 @@ impl<'a> Walk<'a> {
     /// something constants hold. The others count if code takes their address, but only when
     /// `bare` (nothing says where functions are) and nothing at all in the section fails to read
     /// as code: a file that keeps constants there is not trusted with this.
+    ///
+    /// What keeps this sound, that is, no place taken for an instruction that is not one:
+    /// - Padding and what is between two sections ([`Known::holes`]) prove nothing and disprove
+    ///   nothing. The linker makes the latter: it is no byte of the program, whatever it reads as,
+    ///   and no code may run into it.
+    /// - A pointer in the data ([`Known::pointers`]) proves nothing by itself, as a number may look
+    ///   like one. It only takes the place of the `lea` in code that is trusted for the rest.
+    /// - One failure anywhere takes back all that was taken on trust. This includes what was found
+    ///   through the tables of jumps of those functions.
+    /// - The bytes of a `syscall` that are in no instruction found stay suspects, in the holes too:
+    ///   their page has a gate.
     fn gaps(&mut self, bare: bool, memory: Option<(u64, Read)>) {
         let mut trusted = bare;
+        // Where to look, and what must be known to look again: not where there is only padding,
+        // nor where nothing found since says more of the code (see [`Later`]).
+        let mut places = vec![(0, self.code.len(), None)];
         loop {
-            let before = self.out.sites.len();
-            let mut at = 0;
-            while let Some((from, to)) = self.gap_after(at, bare) {
-                at = to;
-                let tiled = self.gap(from, to, trusted, memory);
-                if trusted && !tiled {
-                    // What was taken on trust so far goes.
-                    trusted = false;
-                    let gone = std::mem::take(&mut self.trusted);
-                    self.forget(&gone, (0, 0));
+            self.grew = false;
+            let (mut left, mut again) = (Vec::new(), false);
+            for (start, end, later) in std::mem::take(&mut places) {
+                let same = (later.as_ref()).is_some_and(|l: &Later| !self.changed(l, trusted));
+                if same && self.gap_after(start, end, bare) == Some((start, end)) {
+                    left.push((start, end, later));
+                    continue;
+                }
+                let mut at = start;
+                while let Some((from, to)) = self.gap_after(at, end, bare) {
+                    at = to;
+                    let later = self.gap(from, to, trusted, memory);
+                    let whole = later.is_some();
+                    if later.as_ref().is_none_or(|l| !l.starts.is_empty()) {
+                        left.push((from, to, later));
+                    }
+                    if trusted && !whole {
+                        // What was taken on trust so far goes, and is looked at again without.
+                        trusted = false;
+                        let gone = std::mem::take(&mut self.trusted);
+                        self.trusted_calls.clear();
+                        self.forget(&gone, (0, 0));
+                        left.clear();
+                        left.push((0, to, None));
+                        again = true;
+                    }
                 }
             }
-            if self.out.sites.len() == before {
-                return;
+            if !again && !self.grew {
+                break;
             }
+            places = left;
+        }
+        for at in std::mem::take(&mut self.trusted_calls) {
+            self.out.begins.set(at as usize);
         }
     }
 
-    /// The next gap from `at` on: any one, or one with the bytes of a `syscall`.
-    fn gap_after(&self, at: usize, any: bool) -> Option<(usize, usize)> {
+    /// The next gap from `at` on, before `end`: any one, or one with the bytes of a `syscall`.
+    fn gap_after(&self, at: usize, end: usize, any: bool) -> Option<(usize, usize)> {
         let covered = &self.out.covered;
-        let end = self.code.len();
         let inside = if any {
             covered.first(at, end, false)?
         } else {
-            self.suspect(at)?
+            self.suspect(at).filter(|&at| at < end)?
         };
         let from = covered.last(at, inside).map_or(at, |p| p + 1);
         Some((from, covered.first(inside, end, true).unwrap_or(end)))
@@ -332,8 +413,25 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Looks at one gap. False if not all of it reads as code.
-    fn gap(&mut self, from: usize, to: usize, trust: bool, memory: Option<(u64, Read)>) -> bool {
+    /// Is `at` the start of a function of code already known?
+    fn function(&self, at: usize) -> bool {
+        self.roots.has(at) || self.called.has(at)
+    }
+
+    /// Would what was left of a gap count now?
+    fn changed(&self, left: &Later, trusted: bool) -> bool {
+        left.leads.iter().any(|&at| self.function(at as usize))
+            || trusted && (left.starts.iter()).any(|&at| self.out.targets.has(at as usize))
+    }
+
+    /// Looks at one gap. `None` if not all of it reads as code.
+    fn gap(
+        &mut self,
+        from: usize,
+        to: usize,
+        trust: bool,
+        memory: Option<(u64, Read)>,
+    ) -> Option<Later> {
         let (mut at, mut all) = (from, Vec::new());
         let before = (self.out.sites.len(), self.out.indirect.len());
         let whole = loop {
@@ -341,7 +439,7 @@ impl<'a> Walk<'a> {
                 break true;
             };
             at = next;
-            if matches!(self.code[at], 0x90 | 0xCC) {
+            if matches!(self.code[at], 0x90 | 0xCC) || self.holes.has(at) {
                 at += 1;
                 continue;
             }
@@ -368,16 +466,25 @@ impl<'a> Walk<'a> {
                 break false;
             }
         };
+        let mut later = Later::default();
         for (attempt, taken) in all {
+            let counts = whole && (attempt.linked || trust && taken);
+            self.grew |= counts;
             if whole && attempt.linked {
                 self.called.set(attempt.found[0].0 as usize);
-            } else if whole && trust && taken {
+                for at in attempt.calls {
+                    self.out.begins.set(at as usize);
+                }
+            } else if counts {
                 self.trusted.extend(attempt.found);
+                self.trusted_calls.extend(attempt.calls);
             } else {
+                (later.starts).extend(attempt.found.first().map(|&(at, _)| at));
+                later.leads.extend(attempt.leads);
                 self.forget(&attempt.found, before);
             }
         }
-        whole
+        whole.then_some(later)
     }
 
     /// Takes back the instructions `found`. Their sites and jumps are among those from `since` on.
@@ -513,11 +620,19 @@ impl<'a> Walk<'a> {
         {
             return Some(at);
         }
-        // The function: up to the places known on each side.
+        // The function: up to the places known on each side. In a file that names few, up to what
+        // code calls: that may be too much, and never too little.
         const FAR: usize = 1 << 16;
-        let from = self.roots.last(at.saturating_sub(FAR), at + 1)?;
-        let end = (at + FAR).min(self.code.len());
-        let to = self.roots.first(at + 1, end, true)?;
+        let (start, end) = (at.saturating_sub(FAR), (at + FAR).min(self.code.len()));
+        let (from, to) = if self.bare {
+            let known = [&self.roots, &self.called];
+            let from = known.iter().filter_map(|b| b.last(start, at + 1)).max()?;
+            let to = known.iter().filter_map(|b| b.first(at + 1, end, true));
+            (from, to.min().unwrap_or(end))
+        } else {
+            let from = self.roots.last(start, at + 1)?;
+            (from, self.roots.first(at + 1, end, true)?)
+        };
         let mut found = None;
         for p in (from..to).filter(|&p| self.out.starts.has(p)) {
             // `lea r64, [rip+disp32]`.
@@ -587,7 +702,8 @@ impl<'a> Walk<'a> {
                 FlowControl::Call => {
                     if ins.code() != Code::Syscall {
                         self.jump(&ins);
-                        self.run_call = self.target(&ins);
+                        // One that takes its return address starts no function.
+                        self.run_call = self.target(&ins).filter(|_| !self.takes_return(&ins));
                     }
                     self.keep_run();
                     if self.ends.has(end) || self.takes_return(&ins) {
@@ -683,15 +799,18 @@ impl<'a> Walk<'a> {
     }
 
     fn keep_run(&mut self) {
+        let known = |at: usize| self.roots.has(at) || self.called.has(at);
         if let Some(attempt) = &mut self.attempt {
             attempt
                 .found
                 .extend(self.run.iter().map(|&(at, len, _)| (at, len)));
-            attempt.linked |= self.run_targets.iter().any(|&at| {
-                let at = at as usize;
-                !(attempt.from..attempt.to).contains(&at)
-                    && (self.roots.has(at) || self.called.has(at))
-            });
+            for &at in &self.run_targets {
+                if !(attempt.from..attempt.to).contains(&(at as usize)) {
+                    attempt.linked |= known(at as usize);
+                    attempt.leads.push(at);
+                }
+            }
+            attempt.calls.extend(self.run_call.map(|at| at as u32));
         } else if let Some(at) = self.run_call {
             self.called.set(at);
         }
@@ -866,6 +985,51 @@ fn prefix(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sections: a `ret`, what the linker left, then at 16 a `ret` and at 17 a `syscall` in a
+    /// function that nothing calls.
+    fn two_sections(known: &Known, tail: &[u8]) -> Vec<u32> {
+        let mut code = vec![0u8; 16];
+        code[0] = 0xC3;
+        code.extend([0xC3, 0x0F, 0x05, 0xC3]);
+        code.extend(tail);
+        reach(&code, 0x1000, known).sites
+    }
+
+    #[test]
+    fn a_function_only_data_points_to_is_code_in_a_file_that_reads_as_code() {
+        let known = |bare, holes: &[(u64, u64)], pointers: &[u64]| Known {
+            entries: vec![0, 16],
+            bare,
+            holes: holes.to_vec(),
+            pointers: pointers.to_vec(),
+            ..Known::default()
+        };
+        let hole = [(1, 16)];
+        assert_eq!(two_sections(&known(true, &hole, &[17]), &[]), [17]);
+        // The zeros between the sections run into the second one.
+        assert!(two_sections(&known(true, &[], &[17]), &[]).is_empty());
+        assert!(two_sections(&known(true, &hole, &[]), &[]).is_empty());
+        assert!(two_sections(&known(false, &hole, &[17]), &[]).is_empty());
+        // `06` is no instruction: the file keeps data in its code. It comes after.
+        assert!(two_sections(&known(true, &hole, &[17]), &[0x06]).is_empty());
+    }
+
+    #[test]
+    fn an_address_taken_by_code_found_later_counts() {
+        // 1: `syscall; ret`, whose address only the function after it takes, which only data
+        // points to.
+        let code = [
+            0xC3, 0x0F, 0x05, 0xC3, 0x48, 0x8D, 0x05, 0xF6, 0xFF, 0xFF, 0xFF, 0xC3,
+        ];
+        let known = Known {
+            entries: vec![0],
+            bare: true,
+            pointers: vec![4],
+            ..Known::default()
+        };
+        assert_eq!(reach(&code, 0x1000, &known).sites, [1]);
+    }
 
     /// The instructions of `code`, the last one first.
     fn back(code: &[u8]) -> Vec<Instruction> {

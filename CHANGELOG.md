@@ -28,6 +28,10 @@ All notable changes to this project are written here. The format follows
   the user they run as (with `--user` it was still `/root`). `USER`, `LOGNAME` and `SHELL` are no
   longer added, variables that look like Windows ones are no longer dropped, a `RUN` has no
   `HOSTNAME`, and a health check runs with the user and folder of the container.
+- Static programs without symbols or an unwind table, such as the `busybox` of Alpine's static package,
+  run at full speed again: their code is proven before it runs, instead of piece by piece at a fault
+  each time. A loop of 100,000 steps in its `sh` went from 11.3 s to 0.31 s, one of 40,000 in its
+  `awk` from 3.8 s to 0.09 s, and starting it from 82 ms to 59.
 - Signals treat the first process of a container as Linux treats the init of a PID namespace: it
   gets only what it has a handler for, `SIGKILL` and `SIGSTOP` work only from outside, and `stop`
   and `kill -s` signal it alone instead of every process. A program without a `SIGTERM` handler now
