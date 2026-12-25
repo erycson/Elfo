@@ -321,12 +321,13 @@ fn cpu_limits_are_real() {
         "{}",
         describe(&o)
     );
-    // The same work takes much longer under a hard cap.
+    // The same work takes much longer under a hard cap. A few seconds of it are enough: each
+    // iteration of the shell loop costs over 100 us here, far above the start of the container.
     let work = [
         "bb",
         "sh",
         "-c",
-        "i=0; while [ $i -lt 600000 ]; do i=$((i+1)); done; echo done",
+        "i=0; while [ $i -lt 40000 ]; do i=$((i+1)); done; echo done",
     ];
     let time = |extra: &[&str]| {
         let mut a = vec!["run", "--rm"];

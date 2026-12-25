@@ -12,6 +12,7 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.
 - Signals of `kill` and `stop` sent in a row are all delivered, in order; one sent within 250 ms of
   another used to replace it.
 - `--pids-limit` counts threads as well as processes, as Linux does: `pthread_create` and `fork`
