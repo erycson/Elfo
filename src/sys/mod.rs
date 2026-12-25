@@ -12,6 +12,8 @@ mod fs;
 pub(crate) mod info;
 mod io;
 mod misc;
+mod narrow;
+pub(crate) mod pointers;
 mod proc;
 
 /// What `uname` reports.
@@ -393,7 +395,18 @@ pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
 }
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
-    let r = run(nr, a);
+    let a = narrow::arguments(nr, a);
+    let r = if pointers::usable(nr, &a) {
+        run(nr, a)
+    } else {
+        -errno::EFAULT
+    };
+    trace!(
+        "{}.{} syscall {nr}({a:x?}){} = {r:#x}",
+        tree::my(),
+        threads::gettid(),
+        path_of(nr, a)
+    );
     if r > 0 {
         charge_read(nr, a, r as u64);
     }
@@ -405,6 +418,22 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
         crate::mm::follow();
     }
     r
+}
+
+/// The path the call takes, for the trace.
+fn path_of(nr: u64, a: [u64; 6]) -> String {
+    let at = match nr {
+        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_READLINK | SYS_EXECVE | SYS_UNLINK
+        | SYS_STATFS | SYS_MKDIR => a[0],
+        SYS_OPENAT | SYS_NEWFSTATAT | SYS_READLINKAT | SYS_FACCESSAT | SYS_FACCESSAT2
+        | SYS_UNLINKAT | 254 | 332 => a[1],
+        _ => return String::new(),
+    };
+    if at == 0 || !pointers::usable(nr, &a) {
+        return String::new();
+    }
+    // SAFETY: the guest's C string, which the call has just read.
+    format!(" {:?}", unsafe { crate::mem::cstr(at, 256) })
 }
 
 /// The data a `read` puts in the guest's memory is charged to it, zeros included.
@@ -454,7 +483,7 @@ fn on_the_file(nr: u64) -> bool {
 }
 
 fn run(nr: u64, a: [u64; 6]) -> i64 {
-    trace!("syscall {nr} args={:x?}", &a[..3]);
+    trace!("{}.{} call {nr}", tree::my(), threads::gettid());
     if on_the_file(nr) && crate::files::is_path(a[0]) {
         return -errno::EBADF;
     }

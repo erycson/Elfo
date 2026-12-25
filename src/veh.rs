@@ -177,6 +177,10 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
                 );
             }
         }
+        if let Some(rip) = crate::sys::pointers::recover(ctx.Rip) {
+            ctx.Rip = rip;
+            return CONTINUE_EXECUTION;
+        }
         let beyond = {
             let _d = threads::enter();
             crate::mm::end_beyond(addr)
@@ -222,7 +226,10 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         EXCEPTION_PRIV_INSTRUCTION => return fail(ctx, signals::SIGSEGV, SI_KERNEL, 0),
         EXCEPTION_DATATYPE_MISALIGNMENT => return fail(ctx, signals::SIGBUS, 1, 0),
-        _ => return CONTINUE_SEARCH,
+        _ => {
+            crate::trace!("exception 0x{code:x} at 0x{rip:x}");
+            return CONTINUE_SEARCH;
+        }
     }
     let found = {
         let _d = threads::enter();
