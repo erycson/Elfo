@@ -122,7 +122,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 `procfs.rs` 提供一个虚拟的 `/proc`：
 
-- `/proc/self` 和 `/proc/<pid>`：`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`maps`、`mountinfo`、`root`、`stat`、`status`、`task/`
+- `/proc/self` 和 `/proc/<pid>`：`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`maps`、`mountinfo`、`root`、`stat`、`statm`、`status`、`task/`
 - `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`
 - `/proc/<pid>/root/...` 和 `/proc/<pid>/cwd/...` 通向这些目录下的文件，出现在路径中间时同样如此，对容器内的其他进程也有效
 - 进程的 `mounts`、`limits`、`oom_score` 和 `oom_score_adj`，`/proc/sys`，以及 `/sys/class/net` 和 `/sys/fs/cgroup`

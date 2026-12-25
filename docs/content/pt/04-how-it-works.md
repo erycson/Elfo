@@ -124,7 +124,7 @@ Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nome
 
 O `procfs.rs` serve um `/proc` virtual:
 
-- `/proc/self` e `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `status`, `task/`
+- `/proc/self` e `/proc/<pid>`: `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `maps`, `mountinfo`, `root`, `stat`, `statm`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
 - `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`

@@ -6,6 +6,10 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Headless Chromium runs, alone and under Playwright, with `--no-sandbox` as in Docker.
+
 ### Changed
 
 - Signals treat the first process of a container as Linux treats the init of a PID namespace: it
@@ -59,6 +63,22 @@ All notable changes to this project are written here. The format follows
   every start. With `LOADER_TRACE`, a program ended by a fault says where it was and what is there.
 - `exec -e` wins over `--env-file`, as in Docker, and a variable given by name only is no longer
   there twice.
+- The upper half of a 32-bit argument (a descriptor, a flag) is ignored, as Linux ignores it.
+- A pointer the program may not read or write gives `EFAULT` in every system call that copies from
+  or to it; some ended the process instead.
+- `SO_PASSCRED` and `SCM_CREDENTIALS` tell which process sent each message, also when several share
+  one end of a socket, and check the credentials a message claims.
+- A process that received by `SCM_RIGHTS` a file it had already, or the same file twice, lost the
+  position of all of them when it closed one, and could end with a fault in the loader.
+- `/proc/self/fd/N` opens a file of its own, with the access asked for, also when the file has no
+  name (`memfd_create`). It was the same description under another number.
+- `/proc/<pid>` of another process has `task`, `oom_score_adj` (writable), `oom_score` and
+  `oom_adj`, `/proc/self` has `statm`, and `/proc/sys` has the `fs.inotify` limits and other keys
+  programs look for. `oom_score` counted the address space instead of the memory in use.
+- `setpriority` applies to the calling thread, as on Linux, and does not raise the priority without
+  `CAP_SYS_NICE`: a background thread lowered the whole process.
+- `clock_gettime` knows the CPU clocks of other threads and processes, `getrusage` the times of the
+  calling thread, and `membarrier` its commands within a process.
 - `Healthcheck` in `inspect` is what Docker gives: `StartInterval` is no longer missing from
   `image inspect`, only what is set appears (no filled-in defaults), and a container shows its
   own `--health-*` settings over the image's, also in the CLI. A Compose `healthcheck` with a

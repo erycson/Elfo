@@ -44,6 +44,19 @@ elfo fixtures\alpine\busybox echo hi 2> trace.log
 
 The loader prints `[trace]` lines to stderr. To compare the two interception paths, set `ELFO_NO_TRAMP=1`.
 
+## Chromium and Playwright
+
+Headless Chromium runs, alone or under Playwright, as long as it is started as Docker needs it:
+
+```powershell
+elfo run --rm my-playwright-image chrome-headless-shell --no-sandbox --disable-gpu --dump-dom https://example.com
+```
+
+- `--no-sandbox` is required, as in Docker without `--cap-add SYS_ADMIN` or `--security-opt seccomp=unconfined`: a container cannot create user namespaces. Without it Chromium ends with `Running as root without --no-sandbox is not supported` or, for another user, `No usable sandbox!`. Playwright passes the flag by itself unless `chromiumSandbox` is `true`. In Elfo those two options do not make the sandbox work.
+- `/dev/shm` has 64 MiB. For heavy pages use `--shm-size 1g`, `--ipc=host` or Chromium's `--disable-dev-shm-usage`.
+- With `--memory`, give it 1 GB or more: the files the container writes to its root also count.
+- Messages about D-Bus, udev, `vaapi` and Bluetooth are normal in a container, and Chromium goes on.
+
 ## A syscall is not implemented
 
 Elfo implements part of the Linux system call surface. If a program fails on a missing syscall or feature, see [Compatibility](compatibility.md). Use `LOADER_TRACE` to see the failing call.
