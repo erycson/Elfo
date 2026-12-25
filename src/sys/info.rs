@@ -625,6 +625,11 @@ pub fn times(buf: u64) -> i64 {
             // SAFETY: within the 32 bytes.
             unsafe { mem::write(buf + off, 8, n / 100_000) };
         }
+        let (user, kernel, _) = crate::iocount::children(&crate::iocount::own());
+        for (off, n) in [(16, user), (24, kernel)] {
+            // SAFETY: within the 32 bytes.
+            unsafe { mem::write(buf + off, 8, n / 100_000) };
+        }
     }
     // SAFETY: GetTickCount64 has no preconditions.
     (unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 10) as i64
@@ -644,6 +649,8 @@ pub fn getrusage(who: u64, buf: u64) -> i64 {
     // SAFETY: 144-byte struct rusage in the guest.
     unsafe { mem::slice_mut(buf, 144) }.fill(0);
     if who == CHILDREN {
+        let (user, kernel, memory) = crate::iocount::children(&crate::iocount::own());
+        crate::process::write_rusage(buf, ((user, kernel), memory));
         return 0;
     }
     let zero = FILETIME {

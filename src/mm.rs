@@ -3302,12 +3302,58 @@ pub fn place(addr: u64) -> String {
 pub struct Region {
     pub start: u64,
     pub end: u64,
-    /// Of a file, not anonymous memory.
-    pub file: bool,
+    pub kind: Kind,
     /// Its line in /proc/<pid>/maps.
     pub line: String,
     /// The `VmFlags` of smaps.
     pub flags: String,
+}
+
+/// What the pages of a mapping are counted as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Anonymous,
+    File,
+    /// Shared memory without a file on a disk.
+    Shared,
+}
+
+impl Vma {
+    fn kind(&self) -> Kind {
+        match self.obj {
+            _ if self.name == SHARED => Kind::Shared,
+            Obj::File(_) => Kind::File,
+            Obj::Anon(_) | Obj::Closed => Kind::Anonymous,
+        }
+    }
+}
+
+/// A mapping without what it takes to name it.
+pub struct Extent {
+    pub start: u64,
+    pub end: u64,
+    pub kind: Kind,
+    pub writable: bool,
+    pub executable: bool,
+    pub stack: bool,
+    /// Of the program or its interpreter, as loaded.
+    pub program: bool,
+}
+
+/// Where the mappings are, in order.
+pub fn extents() -> Vec<Extent> {
+    let g = lock();
+    let vmas = g.as_ref().into_iter().flat_map(|st| &st.vmas);
+    vmas.map(|(&start, v)| Extent {
+        start,
+        end: v.end,
+        kind: v.kind(),
+        writable: v.prot & PROT_WRITE != 0,
+        executable: v.prot & PROT_EXEC != 0,
+        stack: v.name == "[stack]",
+        program: v.program.is_some(),
+    })
+    .collect()
 }
 
 /// The mappings, in order.
@@ -3364,7 +3410,7 @@ fn region(start: u64, r: &Vma) -> Region {
     Region {
         start,
         end: r.end,
-        file: matches!(r.obj, Obj::File(_)),
+        kind: r.kind(),
         line: maps::finish(&head, &r.name, &behind),
         flags,
     }

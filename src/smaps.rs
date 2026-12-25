@@ -1,10 +1,15 @@
 //! `/proc/<pid>/smaps` and `smaps_rollup`: what is resident of each mapping, asked of Windows page
 //! by page (`NtQueryVirtualMemory`). A page mapped by more than one process is shared; a page of a
 //! private file mapping that only this process has is a copy it wrote. Windows says nothing of
-//! dirty bits or of what it paged out, so `Referenced` and `Swap` are not listed.
+//! dirty bits.
+//!
+//! It takes from the working set what has not been used for a while: such a page of the process's
+//! own is still resident, but not `Referenced`, until it is only in the page file (`Swap`).
 
-use crate::mm;
+use crate::mm::{self, Kind};
 use std::ffi::c_void;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 
 #[link(name = "ntdll")]
@@ -62,25 +67,46 @@ struct Sums {
     private_dirty: u64,
     anonymous: u64,
     locked: u64,
+    pss_shared: u64,
+    referenced: u64,
+    swap: u64,
 }
 
+/// Where a page that is not in the working set is: nowhere yet, in RAM or in the page file.
+const IN_RAM: u64 = 1;
+const PAGED_OUT: u64 = 2;
+
 impl Sums {
-    /// Counts a resident page: of a file or anonymous, and as Windows describes it.
-    fn page(&mut self, file: bool, attributes: u64) {
+    /// Counts a page, as Windows describes it.
+    fn page(&mut self, kind: Kind, attributes: u64) {
+        if attributes & 1 != 0 {
+            self.referenced += PAGE;
+            return self.resident(kind, attributes);
+        }
+        // Of a page of others too, it may be that this process never used it.
+        match attributes >> 22 & 3 {
+            IN_RAM if kind == Kind::Anonymous => self.resident(kind, 0),
+            PAGED_OUT if kind == Kind::Anonymous => self.swap += PAGE,
+            _ => {}
+        }
+    }
+
+    fn resident(&mut self, kind: Kind, attributes: u64) {
         let sharers = attributes >> 1 & 7;
         let shared_bit = attributes >> 15 & 1 != 0;
         let shared = shared_bit && sharers >= 2;
         // A page of a file mapping that is nobody else's to share is a copy made by writing.
-        let anonymous = !file || !shared_bit;
+        let anonymous = kind == Kind::Anonymous || kind == Kind::File && !shared_bit;
         let share = PAGE * 8 / if shared { sharers } else { 1 };
         self.rss += PAGE;
         self.pss += share;
-        *if anonymous {
-            &mut self.pss_anon
-        } else {
-            &mut self.pss_file
+        *match kind {
+            _ if anonymous => &mut self.pss_anon,
+            Kind::Shared => &mut self.pss_shared,
+            _ => &mut self.pss_file,
         } += share;
-        *match (shared, anonymous) {
+        // What is not in a file on a disk is dirty.
+        *match (shared, anonymous || kind == Kind::Shared) {
             (true, true) => &mut self.shared_dirty,
             (true, false) => &mut self.shared_clean,
             (false, true) => &mut self.private_dirty,
@@ -105,10 +131,13 @@ impl Sums {
         self.private_dirty += o.private_dirty;
         self.anonymous += o.anonymous;
         self.locked += o.locked;
+        self.pss_shared += o.pss_shared;
+        self.referenced += o.referenced;
+        self.swap += o.swap;
     }
 }
 
-fn measure(start: u64, end: u64, file: bool) -> Sums {
+fn measure(start: u64, end: u64, kind: Kind) -> Sums {
     let mut sums = Sums::default();
     let mut pages = [Page {
         address: 0,
@@ -153,8 +182,8 @@ fn measure(start: u64, end: u64, file: bool) -> Sums {
                 )
             };
             if status >= 0 {
-                for p in pages[..n].iter().filter(|p| p.attributes & 1 != 0) {
-                    sums.page(file, p.attributes);
+                for p in &pages[..n] {
+                    sums.page(kind, p.attributes);
                 }
             }
             at += n as u64 * PAGE;
@@ -179,12 +208,13 @@ fn residency(s: &mut String, m: &Sums, rollup: bool) {
     if rollup {
         line(s, "Pss_Anon", m.pss_anon / 8);
         line(s, "Pss_File", m.pss_file / 8);
-        line(s, "Pss_Shmem", 0);
+        line(s, "Pss_Shmem", m.pss_shared / 8);
     }
     line(s, "Shared_Clean", m.shared_clean);
     line(s, "Shared_Dirty", m.shared_dirty);
     line(s, "Private_Clean", m.private_clean);
     line(s, "Private_Dirty", m.private_dirty);
+    line(s, "Referenced", m.referenced);
     line(s, "Anonymous", m.anonymous);
     // Elfo keeps no lazily freed, huge or hugetlb pages.
     for name in [
@@ -197,13 +227,88 @@ fn residency(s: &mut String, m: &Sums, rollup: bool) {
     ] {
         line(s, name, 0);
     }
+    line(s, "Swap", m.swap);
+    // What is paged out is of this process alone.
+    line(s, "SwapPss", m.swap);
     line(s, "Locked", m.locked);
+}
+
+/// The memory of the process in `status`, `stat` and `statm`, in bytes.
+#[derive(Default, Clone, Copy)]
+pub struct Memory {
+    pub size: u64,
+    pub anonymous: u64,
+    pub file: u64,
+    pub shared: u64,
+    pub swap: u64,
+    /// Private and writable, but for the stack.
+    pub data: u64,
+    pub stack: u64,
+    /// Code of the program, and other code.
+    pub text: u64,
+    pub library: u64,
+}
+
+impl Memory {
+    pub fn resident(&self) -> u64 {
+        self.anonymous + self.file + self.shared
+    }
+}
+
+/// What was last measured, when, and how long it took.
+static LAST: Mutex<Option<(Memory, Instant, Duration)>> = Mutex::new(None);
+/// Measuring takes at most one part in this many of the time.
+const SHARE: u32 = 20;
+
+/// A forked process measures its own.
+pub fn in_child() {
+    *LAST.lock().expect("memory of the process") = None;
+}
+
+/// The mappings of the guest, without what is of the loader. Linux keeps these counts; here each
+/// page is looked at, so a process with much memory that asks all the time is told of a moment ago.
+pub fn memory() -> Memory {
+    let mut last = LAST.lock().expect("memory of the process");
+    if let Some((m, when, took)) = *last
+        && when.elapsed() < took * SHARE
+        && took > Duration::from_millis(1)
+    {
+        return m;
+    }
+    let start = Instant::now();
+    let mut m = Memory::default();
+    for e in mm::extents() {
+        let size = e.end - e.start;
+        let s = measure(e.start, e.end, e.kind);
+        m.size += size;
+        m.swap += s.swap;
+        if e.kind == Kind::Shared {
+            m.shared += s.rss;
+        } else {
+            m.anonymous += s.anonymous;
+            m.file += s.rss - s.anonymous;
+        }
+        if e.stack {
+            m.stack += size;
+        } else if e.writable && e.kind != Kind::Shared {
+            m.data += size;
+        }
+        if e.executable {
+            *if e.program {
+                &mut m.text
+            } else {
+                &mut m.library
+            } += size;
+        }
+    }
+    *last = Some((m, Instant::now(), start.elapsed()));
+    m
 }
 
 pub fn smaps() -> String {
     let mut s = String::new();
     for r in mm::regions() {
-        let m = measure(r.start, r.end, r.file);
+        let m = measure(r.start, r.end, r.kind);
         s.push_str(&r.line);
         line(&mut s, "Size", r.end - r.start);
         line(&mut s, "KernelPageSize", PAGE);
@@ -220,7 +325,7 @@ pub fn rollup() -> String {
     let regions = mm::regions();
     let mut all = Sums::default();
     for r in &regions {
-        all.add(&measure(r.start, r.end, r.file));
+        all.add(&measure(r.start, r.end, r.kind));
     }
     let (first, last) = regions
         .iter()

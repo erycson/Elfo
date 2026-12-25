@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Console::{
     STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
     GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess, PROCESS_DUP_HANDLE,
@@ -338,7 +339,7 @@ fn clone_process(
         std::mem::forget(held);
         threads::in_child();
         crate::mm::in_child();
-        crate::iocount::in_child();
+        crate::smaps::in_child();
         crate::neighbors::in_child();
         crate::gpu::in_child();
         crate::limits::publish_to_oom_killer();
@@ -1348,6 +1349,7 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                         if fell(&f) {
                             settle(pid);
                         }
+                        collected.spent.count();
                         retire(f);
                     }
                     return Ok(Some(collected));
@@ -1359,7 +1361,7 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                             Some(s) => State::Stopped(s),
                             None => State::Continued,
                         },
-                        times: (0, 0),
+                        spent: Spent::default(),
                     }));
                 }
             }
@@ -1410,8 +1412,48 @@ struct Collected {
     /// The child, as the guest knows it.
     virt: u32,
     state: State,
+    spent: Spent,
+}
+
+/// What a child spent.
+#[derive(Default)]
+struct Spent {
     /// (user, system) in units of 100 ns.
     times: (u64, u64),
+    /// The most memory it had, in bytes.
+    memory: u64,
+    /// What it kept for its parent (see `iocount`).
+    used: [u64; tree::USED],
+}
+
+impl Spent {
+    fn of(f: &Child) -> Spent {
+        let h = f.process as HANDLE;
+        // SAFETY: structure of integers only.
+        let mut m: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: process handle, and a structure of the size it says.
+        unsafe { K32GetProcessMemoryInfo(h, &mut m, m.cb) };
+        Spent {
+            times: tree::times_left(f.pid, f.virt).unwrap_or_else(|| times(h)),
+            memory: m.PeakWorkingSetSize as u64,
+            used: tree::used_in_life(f.pid, f.virt),
+        }
+    }
+
+    /// Adds it to what the children of this process spent.
+    fn count(&self) {
+        crate::iocount::waited_for(self.used, self.times, self.memory);
+    }
+
+    /// The times and the memory, with those of the children it waited for (`RUSAGE_BOTH`).
+    fn total(&self) -> ((u64, u64), u64) {
+        let (user, kernel, memory) = crate::iocount::children(&self.used);
+        (
+            (self.times.0 + user, self.times.1 + kernel),
+            self.memory.max(memory),
+        )
+    }
 }
 
 /// User and kernel times of a process, in units of 100 ns.
@@ -1439,12 +1481,12 @@ fn collect(f: &Child, raw: u32) -> Collected {
         } else {
             State::Left(code)
         },
-        times: (tree::times_left(f.pid, virt)).unwrap_or_else(|| times(f.process as HANDLE)),
+        spent: Spent::of(f),
     }
 }
 
-/// struct rusage: only the two CPU times are known.
-fn write_rusage(end: u64, times: (u64, u64)) {
+/// struct rusage: the two CPU times and the greatest memory.
+pub fn write_rusage(end: u64, (times, memory): ((u64, u64), u64)) {
     if end == 0 {
         return;
     }
@@ -1455,6 +1497,8 @@ fn write_rusage(end: u64, times: (u64, u64)) {
         b[16 * i..16 * i + 8].copy_from_slice(&(t / 10_000_000).to_le_bytes());
         b[16 * i + 8..16 * i + 16].copy_from_slice(&(t % 10_000_000 / 10).to_le_bytes());
     }
+    // ru_maxrss, in KiB.
+    b[32..40].copy_from_slice(&(memory / 1024).to_le_bytes());
 }
 
 /// wait4(pid, status, options, rusage).
@@ -1494,7 +1538,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
                 // SAFETY: guest int.
                 unsafe { mem::write(status, 4, u64::from(v)) };
             }
-            write_rusage(rusage, c.times);
+            write_rusage(rusage, c.spent.total());
             i64::from(c.virt)
         }
         Ok(None) => 0,
@@ -1541,7 +1585,7 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
                 si.virt = c.virt;
                 si.value = u64::from(value);
                 b.copy_from_slice(&si.bytes());
-                write_rusage(rusage, c.times);
+                write_rusage(rusage, c.spent.total());
             }
             0
         }

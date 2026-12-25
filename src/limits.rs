@@ -478,12 +478,22 @@ pub fn nproc() -> u64 {
 
 /// /proc/self/limits.
 pub fn limits_text() -> String {
+    limits_as(|i| rlimit(i as u64))
+}
+
+/// What the container started with, which its init keeps.
+pub fn first_limits_text() -> String {
+    let first = build(all(), None).rlimits;
+    limits_as(|i| first[i])
+}
+
+fn limits_as(of: impl Fn(usize) -> (u64, u64)) -> String {
     let mut s = format!(
         "{:<26}{:<21}{:<21}{}\n",
         "Limit", "Soft Limit", "Hard Limit", "Units"
     );
     for (i, (label, unit)) in LABELS.iter().enumerate() {
-        let (a, b) = rlimit(i as u64);
+        let (a, b) = of(i);
         let t = |v: u64| {
             if v == INFINITY {
                 "unlimited".to_string()

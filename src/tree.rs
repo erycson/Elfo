@@ -39,7 +39,8 @@ mod across;
 mod unreaped;
 pub use across::{abandon, bequeath, hand_over, take_foreign, tell_end};
 pub use unreaped::{
-    Zombie, code_left, forget, has_child, pass, reaped, times_left, zombie, zombies, zombies_of,
+    Zombie, code_left, forget, has_child, pass, reaped, times_left, used_in_life, zombie, zombies,
+    zombies_of,
 };
 
 const SLOTS: usize = 1024;
@@ -64,6 +65,10 @@ const SEEN: u32 = 0x200;
 /// `stop` bit: the process was asked to stop, and some of its threads still run.
 const ASKED: u32 = 0x400;
 
+/// The counts of [`crate::iocount`]: 6 of input and output, the user and kernel times and the
+/// greatest memory of the children.
+pub const USED: usize = 9;
+
 struct Slot {
     pid: AtomicU32,
     /// pid the guest sees (1 for the first process, 2, 3... for the children).
@@ -85,6 +90,8 @@ struct Slot {
     subreaper: AtomicU32,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
+    /// What it used of its own and of the children it waited for (see `iocount`).
+    used: [AtomicU64; USED],
     pending: AtomicU64,
     sender: [AtomicU32; 65],
     code: [AtomicU32; 65],
@@ -189,6 +196,11 @@ pub const PORTS: usize = 2 << 16;
 /// Which TCP guest ports a listener also serves over AF_UNIX; None before `start`.
 pub fn beside_table() -> Option<&'static [AtomicU8; 1 << 16]> {
     table().map(|t| &t.beside)
+}
+
+/// What this process used; None before `start`.
+pub fn used() -> Option<&'static [AtomicU64; USED]> {
+    table().map(|t| &t.slots[MY.load(SeqCst)].used)
 }
 
 /// The container's port table; None before `start`.
@@ -1030,6 +1042,13 @@ pub fn reserve() -> Option<usize> {
         t.slots[i].extra.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
+        t.slots[i].used.iter().for_each(|n| n.store(0, SeqCst));
+        // Until it publishes its own, /proc shows the copy of its parent that it is.
+        let (mine, new) = (&t.slots[MY.load(SeqCst)].record, &t.slots[i].record);
+        let words = 1 + (mine[0].load(SeqCst) as usize).div_ceil(8);
+        for (to, from) in new.iter().zip(mine).take(words) {
+            to.store(from.load(SeqCst), SeqCst);
+        }
         i
     };
     let number = |i: usize| {
@@ -1219,6 +1238,12 @@ pub fn publish(data: &[u8]) {
 /// The record published by process `pid`, and whether it is stopped.
 pub fn record(pid: u32) -> Option<(Vec<u8>, bool)> {
     let v = slot(pid)?;
+    // Empty while the process writes it.
+    let mut tries = 0;
+    while v.record[0].load(SeqCst) == 0 && tries < 1000 && v.pid.load(SeqCst) == pid {
+        std::thread::yield_now();
+        tries += 1;
+    }
     let len = (v.record[0].load(SeqCst) as usize).min((RECORD_WORDS - 1) * 8);
     let mut data: Vec<u8> = v.record[1..]
         .iter()

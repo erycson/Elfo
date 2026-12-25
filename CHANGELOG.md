@@ -33,6 +33,9 @@ All notable changes to this project are written here. The format follows
   `State.Health.Log`.
 - `prctl(PR_SET_PTRACER)` names the process that may reach into the memory of the caller, and
   `PR_SET_DUMPABLE` keeps the others out; `/proc/<pid>` has the owners and modes of Linux.
+- `/proc/version`, with what `uname` says; `Referenced`, `Swap` and `SwapPss` in `smaps`; `Umask`,
+  `RssAnon`, `RssFile`, `RssShmem`, `VmData`, `VmStk`, `VmExe`, `VmLib` and `VmSwap` in `status`; and
+  `cgroup`, `limits`, `mounts` and `mountinfo` of the pid 1 that `--init` gives.
 - With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
   without execution because it may hold a `syscall` not proven, and at which pages. A fault that
   becomes a signal and a process that was killed are reported, a fault in the loader or in
@@ -122,6 +125,12 @@ All notable changes to this project are written here. The format follows
   who named it with `PR_SET_PTRACER`, and all of them with `--cap-add SYS_PTRACE`. A process that
   changed user and did not run another program since, or that turned `PR_SET_DUMPABLE` off, shows its
   memory, environment and descriptors only to that capability.
+- `VmRSS`, `VmSize`, `stat` and `statm` count the mappings of the program, as the sum of `smaps`; they
+  counted the memory of the loader too.
+- What a child read and wrote, its CPU times and its greatest memory are added to its parent's when it
+  is waited for: `/proc/<pid>/io`, `getrusage(RUSAGE_CHILDREN)`, `times` and `cutime` of `stat`,
+  which were 0, and `ru_maxrss` of `wait4`.
+- `/proc/<pid>` of a process just born could be missing for a moment.
 - A process stopped by a signal (`SIGSTOP`, `SIGTSTP`) still answers: `process_vm_readv` and
   `process_vm_writev` reach memory it never used and code it ran, and `/proc/<pid>/maps`, `status` and
   the rest are there. It was suspended as a whole, wherever its threads were, and could keep a lock

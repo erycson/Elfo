@@ -1483,6 +1483,10 @@ pub fn chroot(path: &str) -> Result<(), i64> {
     Ok(())
 }
 
+pub fn umask_now() -> u32 {
+    with(|t| t.umask)
+}
+
 /// Swaps the creation mask and returns the previous one.
 pub fn umask(new: u32) -> u32 {
     with(|t| std::mem::replace(&mut t.umask, new & 0o777))

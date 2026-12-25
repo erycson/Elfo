@@ -2,7 +2,9 @@
 //! a task, still in /proc and still somebody's to wait for, even when the parent was killed and the
 //! handles of the child went with it.
 
-use super::{SLOTS, Slot, Table, find, find_slot, open_or_mine, self_pid, shown, slot, table};
+use super::{
+    SLOTS, Slot, Table, USED, find, find_slot, open_or_mine, self_pid, shown, slot, table,
+};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -34,6 +36,7 @@ pub(super) struct Entry {
     at: AtomicU32,
     pgid: AtomicU32,
     sid: AtomicU32,
+    used: [AtomicU64; USED],
     record: [AtomicU64; RECORD],
 }
 
@@ -63,6 +66,9 @@ impl Entry {
     fn keep(&self, v: &Slot) {
         self.pgid.store(v.pgid.load(SeqCst), SeqCst);
         self.sid.store(v.sid.load(SeqCst), SeqCst);
+        for (to, from) in self.used.iter().zip(&v.used) {
+            to.store(from.load(SeqCst), SeqCst);
+        }
         // The first word of a record is its length.
         for (to, from) in self.record.iter().zip(&v.record[1..]) {
             to.store(from.load(SeqCst), SeqCst);
@@ -74,6 +80,9 @@ impl Entry {
         with_data(t, other, |data| {
             self.pgid.store(data.pgid.load(SeqCst), SeqCst);
             self.sid.store(data.sid.load(SeqCst), SeqCst);
+            for (to, from) in self.used.iter().zip(&data.used) {
+                to.store(from.load(SeqCst), SeqCst);
+            }
             for (to, from) in self.record.iter().zip(&data.record) {
                 to.store(from.load(SeqCst), SeqCst);
             }
@@ -104,6 +113,7 @@ pub(super) fn vacant(t: &Table) -> Option<&Entry> {
         v.store(0, SeqCst);
     }
     e.code.store(0, SeqCst);
+    e.used.iter().for_each(|n| n.store(0, SeqCst));
     t.unreaped_top.fetch_max(i + 1, SeqCst);
     Some(e)
 }
@@ -192,6 +202,16 @@ pub fn times_left(child: u32, virt: u32) -> Option<(u64, u64)> {
     Some((e.times[0].load(SeqCst), e.times[1].load(SeqCst)))
 }
 
+/// What a child that ended used, with the children it had waited for.
+pub fn used_in_life(child: u32, virt: u32) -> [u64; USED] {
+    let found = table().and_then(|t| Some((t, find_entry(t, child, virt)?)));
+    found.map_or([0; USED], |(t, e)| {
+        with_data(t, e, |data| {
+            std::array::from_fn(|i| data.used[i].load(SeqCst))
+        })
+    })
+}
+
 /// Before another process takes slot `i`: what /proc shows of the zombie that had it is kept.
 pub(super) fn leave_slot(t: &Table, i: usize) {
     for e in entries(t) {
@@ -254,6 +274,7 @@ fn with_data<R>(t: &Table, e: &Entry, f: impl Fn(&Entry) -> R) -> R {
             at: AtomicU32::new(0),
             pgid: AtomicU32::new(0),
             sid: AtomicU32::new(0),
+            used: [const { AtomicU64::new(0) }; USED],
             record: [const { AtomicU64::new(0) }; RECORD],
         };
         copy.keep(v);

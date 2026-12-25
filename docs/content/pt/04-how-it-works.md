@@ -125,10 +125,10 @@ Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nome
 O `procfs.rs` serve um `/proc` virtual:
 
 - `/proc/self` e `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
-- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
-- `maps`, `smaps`, `fd`, `fdinfo`, `io`, `status`, `auxv` e `ns` são perguntados ao próprio processo; um que está parado mostra só o que já tinha publicado. `smaps` e `smaps_rollup` são medidos página a página e não listam `Swap` nem `Referenced`, que o Windows não informa
+- `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` e `ns` são perguntados ao próprio processo, também quando um sinal o parou; em um contêiner pausado ele mostra só o que já tinha publicado. `smaps` e `smaps_rollup` são medidos página a página, e `VmRSS` é a soma deles, sem a memória do carregador. Uma página que o Windows tirou do working set é residente mas não `Referenced`, e entra em `Swap` quando só está no arquivo de paginação
 
 Alguns campos de `stat` são reportados como zero.
 

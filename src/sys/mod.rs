@@ -18,6 +18,7 @@ pub mod proc;
 
 /// What `uname` reports.
 pub const KERNEL_RELEASE: &str = "6.1.0-elfo";
+pub const KERNEL_VERSION: &str = "#1 elfo";
 mod random;
 pub(crate) mod wait;
 pub use proc::{clock, getpid};

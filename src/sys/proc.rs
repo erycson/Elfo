@@ -206,7 +206,7 @@ pub fn uname(buf: u64) -> i64 {
         "Linux",
         host.as_str(),
         super::KERNEL_RELEASE,
-        "#1 elfo",
+        super::KERNEL_VERSION,
         "x86_64",
         domain.as_str(),
     ];

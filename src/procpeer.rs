@@ -38,7 +38,10 @@ pub fn asked(rest: &[&str]) -> bool {
                 | "ns"
                 | "smaps"
                 | "smaps_rollup"
-                | "status")
+                | "stat"
+                | "statm"
+                | "status"
+                | "oom_score")
         )
     )
 }

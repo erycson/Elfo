@@ -443,7 +443,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["cwd"] => return Some(Entry::Link(files::seen_as(&o.cwd))),
         ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
         ["comm"] => format!("{}\n", o.comm),
-        ["statm"] => statm(vsize, rss),
+        ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
         ["cgroup"] => CGROUP_OF_PROCESS.into(),
         ["mountinfo"] => files::mounts::mountinfo_text(),
         ["mounts"] => files::mounts::mounts_text(),
@@ -636,15 +636,29 @@ pub fn lookup(guest: &str) -> Option<Entry> {
         ["uptime"] => Some(Entry::File(uptime().into_bytes())),
         ["mounts"] => Some(Entry::File(files::mounts::mounts_text().into_bytes())),
         ["sys", rest @ ..] => sysctl(rest),
+        ["version"] => Some(Entry::File(version().into_bytes())),
         ["1"] if crate::tree::has_init() => Some(Entry::Dir(
-            ["cmdline", "comm", "stat", "status"]
-                .iter()
-                .map(|n| ((*n).to_string(), DT_REG))
-                .collect(),
+            [
+                "cgroup",
+                "cmdline",
+                "comm",
+                "limits",
+                "mountinfo",
+                "mounts",
+                "stat",
+                "status",
+            ]
+            .iter()
+            .map(|n| ((*n).to_string(), DT_REG))
+            .collect(),
         )),
         ["1", f] if crate::tree::has_init() => {
             let text = match *f {
+                "cgroup" => CGROUP_OF_PROCESS.into(),
                 "cmdline" => crate::limits::get("init_cmd").unwrap_or_default(),
+                "limits" => crate::limits::first_limits_text(),
+                "mountinfo" => files::mounts::mountinfo_text(),
+                "mounts" => files::mounts::mounts_text(),
                 "comm" => "docker-init
 "
                 .into(),
@@ -734,6 +748,7 @@ fn root_entries() -> Vec<(String, u8)> {
         ("cpuinfo".into(), DT_REG),
         ("stat".into(), DT_REG),
         ("uptime".into(), DT_REG),
+        ("version".into(), DT_REG),
         ("mounts".into(), DT_LNK),
         ("net".into(), DT_DIR),
         ("sys".into(), DT_DIR),
@@ -812,8 +827,25 @@ fn oom_score(rss: u64, adj: i64) -> i64 {
     (1000 + badness.saturating_mul(1000) / total) * 2 / 3
 }
 
-fn statm(vsize: u64, rss: u64) -> String {
-    format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE)
+/// `/proc/version`: what `uname` says, and who built it (`linux_proc_banner`).
+fn version() -> String {
+    format!(
+        "Linux version {} (elfo@elfo) (rustc) {}\n",
+        crate::sys::KERNEL_RELEASE,
+        crate::sys::KERNEL_VERSION
+    )
+}
+
+/// `statm`: size, resident, what is not anonymous of it, code, 0, data with the stack, 0.
+fn statm(m: &smaps::Memory) -> String {
+    format!(
+        "{} {} {} {} 0 {} 0\n",
+        m.size / PAGE,
+        m.resident() / PAGE,
+        (m.file + m.shared) / PAGE,
+        m.text / PAGE,
+        (m.data + m.stack) / PAGE
+    )
 }
 
 /// Node inside /proc/self (or task/<pid>, without `task`).
@@ -870,13 +902,10 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["mounts"] => Entry::File(files::mounts::mounts_text().into_bytes()),
         ["limits"] => Entry::File(crate::limits::limits_text().into_bytes()),
         [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => {
-            let rss = memory().map_or(0, |(_, rss)| rss);
+            let rss = smaps::memory().resident();
             Entry::File(oom_text(std::process::id(), name, rss).into_bytes())
         }
-        ["statm"] => {
-            let (vsize, rss) = memory().unwrap_or_default();
-            Entry::File(statm(vsize, rss).into_bytes())
-        }
+        ["statm"] => Entry::File(statm(&smaps::memory()).into_bytes()),
         ["fd"] => Entry::Dir(
             files::fd_numbers()
                 .into_iter()
@@ -1196,12 +1225,6 @@ fn now_ft() -> i64 {
     ft_para_i64(ft)
 }
 
-/// Process memory: (virtual memory, resident memory) in bytes. None if the query fails.
-fn memory() -> Option<(u64, u64)> {
-    let vm = counters()?;
-    Some((vm.VirtualSize as u64, vm.WorkingSetSize as u64))
-}
-
 fn counters() -> Option<VM_COUNTERS_EX> {
     query::<VM_COUNTERS_EX>(CURRENT_PROCESS, ProcessVmCounters)
 }
@@ -1244,23 +1267,49 @@ fn cpu_list(mask: u64) -> String {
     out.join(",")
 }
 
+fn memory_lines(m: &smaps::Memory, peak_size: u64, peak_rss: u64) -> String {
+    [
+        ("VmPeak", peak_size),
+        ("VmSize", m.size),
+        ("VmHWM", peak_rss),
+        ("VmRSS", m.resident()),
+        ("RssAnon", m.anonymous),
+        ("RssFile", m.file),
+        ("RssShmem", m.shared),
+        ("VmData", m.data),
+        ("VmStk", m.stack),
+        ("VmExe", m.text),
+        ("VmLib", m.library),
+        ("VmSwap", m.swap),
+    ]
+    .iter()
+    .map(|(name, bytes)| format!("{name}:\t{:>8} kB\n", bytes / 1024))
+    .collect()
+}
+
 /// Contents of /proc/self/status (without CPU times, which are in stat).
 fn status(p: &Process) -> String {
     let pid = pid_text();
     let vm = counters();
-    let (vsize, rss, peak_vsize, peak_rss) = vm.map_or((0, 0, 0, 0), |v| {
+    let m = smaps::memory();
+    let rss = m.resident();
+    // The peaks Windows keeps are of the loader too: what is of it now was so then.
+    let (peak_vsize, peak_rss) = vm.map_or((m.size, rss), |v| {
+        let guest = |peak: usize, now: usize, guest: u64| {
+            guest.max((peak as u64).saturating_sub((now as u64).saturating_sub(guest)))
+        };
         (
-            v.VirtualSize as u64,
-            v.WorkingSetSize as u64,
-            v.PeakVirtualSize as u64,
-            v.PeakWorkingSetSize as u64,
+            guest(v.PeakVirtualSize, v.VirtualSize, m.size),
+            guest(v.PeakWorkingSetSize, v.WorkingSetSize, rss),
         )
     });
     let i = crate::cred::ids();
     let (state, cpus) = state_and_mask();
     format!(
-        "Name:\t{}\nState:\t{state}\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmPeak:\t{} kB\nVmSize:\t{} kB\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\nGroups:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
+        "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\n\
+         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{}Threads:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         comm(p),
+        files::ops::umask_now(),
         ppid(),
         i[0],
         i[1],
@@ -1270,12 +1319,9 @@ fn status(p: &Process) -> String {
         i[4],
         i[5],
         crate::cred::fsgid(),
-        peak_vsize / 1024,
-        vsize / 1024,
-        peak_rss / 1024,
-        rss / 1024,
-        tids().len(),
         crate::cred::group_list(),
+        memory_lines(&m, peak_vsize, peak_rss),
+        tids().len(),
         crate::caps::status_lines(),
         cpu_list(cpus)
     )
@@ -1300,8 +1346,11 @@ fn stat(p: &Process) -> String {
         6,
         crate::tree::session(self_pid).unwrap_or(0).to_string(),
     );
-    let (vsize, rss) = memory().unwrap_or((0, 0));
-    fill_usage(&mut f, times(), vsize, rss);
+    let m = smaps::memory();
+    fill_usage(&mut f, times(), m.size, m.resident());
+    let (user, kernel, _) = crate::iocount::children(&crate::iocount::own());
+    set(&mut f, 16, (user as i64 / USER_HZ_100NS).to_string());
+    set(&mut f, 17, (kernel as i64 / USER_HZ_100NS).to_string());
     set(&mut f, 20, tids().len().to_string());
     let mut s = f.join(" ");
     s.push('\n');

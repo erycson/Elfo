@@ -124,10 +124,10 @@ Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named sec
 `procfs.rs` serves a virtual `/proc`:
 
 - `/proc/self` and `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
-- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`
+- `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under those folders, also in the middle of a path and for the other processes of the container
 - `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
-- A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `status`, `auxv` and `ns`; one that is stopped shows only what it had published. `smaps` and `smaps_rollup` are measured page by page and list no `Swap` or `Referenced`, which Windows does not tell
+- A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` and `ns`, also while a signal has it stopped; in a paused container it shows only what it had published. `smaps` and `smaps_rollup` are measured page by page, and `VmRSS` is their sum, without the memory of the loader. A page Windows took from the working set is resident but not `Referenced`, and is in `Swap` once it is only in the page file
 
 Some `stat` fields are reported as zero.
 
