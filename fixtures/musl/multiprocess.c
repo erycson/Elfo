@@ -27,6 +27,7 @@ static void check(const char *name, int ok) {
     printf("%s %s%s%s\n", name, ok ? "ok" : "FAILED", ok ? "" : ": ", ok ? "" : strerror(errno));
     fflush(stdout);
     errors += !ok;
+    errno = 0; // the next failure tells its own error
 }
 
 // Only the lower half of the register of an int counts.
@@ -213,8 +214,11 @@ static void by_thread(void) {
     check("no_clock", clock_gettime((clockid_t)(~99999999u << 3 | 6), &(struct timespec){0}) == -1 && errno == EINVAL);
     getrusage(RUSAGE_SELF, &all);
     getrusage(RUSAGE_THREAD, &one);
-    check("thread_usage", all.ru_utime.tv_sec * 1000000 + all.ru_utime.tv_usec >
-                              one.ru_utime.tv_sec * 1000000 + one.ru_utime.tv_usec);
+    // Whole CPU time: how much of it is the user's is what the ticks found, maybe none.
+    check("thread_usage", (all.ru_utime.tv_sec + all.ru_stime.tv_sec) * 1000000 +
+                                  all.ru_utime.tv_usec + all.ru_stime.tv_usec >
+                              (one.ru_utime.tv_sec + one.ru_stime.tv_sec) * 1000000 +
+                                  one.ru_utime.tv_usec + one.ru_stime.tv_usec);
     check("thread_nice", getpriority(PRIO_PROCESS, 0) == 0);
     pthread_mutex_unlock(&locks[1]);
     pthread_join(t, 0);
