@@ -54,6 +54,9 @@ All notable changes to this project are written here. The format follows
   are now laid out in memory in the order Linux uses; in the reverse order npm, which writes over its
   arguments at the start, wiped the first variables: `exec app npm run build` ran without the `PATH`
   npm had made (`sh: 1: vite: not found`), while `exec app sh -c 'npm run build'` worked.
+- A write past the end of the stack ends the program with `SIGSEGV` instead of reaching what Windows
+  had put next to it, which could be a file in RAM shared by the whole container. npm did this at
+  every start. With `LOADER_TRACE`, a program ended by a fault says where it was and what is there.
 - `exec -e` wins over `--env-file`, as in Docker, and a variable given by name only is no longer
   there twice.
 - `Healthcheck` in `inspect` is what Docker gives: `StartInterval` is no longer missing from

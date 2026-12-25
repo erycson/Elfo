@@ -225,6 +225,73 @@ fn exec_cp_diff_and_export() {
     assert!(elfo(&home, &["rm", "-f", "x"]).status.success());
 }
 
+/// The environment a command gets, straight from `exec`, is a plain list: what the command
+/// changes in it reaches what it runs, also after it wrote a title over its arguments.
+#[test]
+fn exec_gives_a_plain_environment_and_a_stack_of_its_own() {
+    let (home, ctx) = (folder("home-eng-env"), folder("ctx-eng-env"));
+    if !fixture("alpine/busybox").is_file() {
+        return;
+    }
+    for f in ["alpine/busybox", "musl/environ"] {
+        let name = f.rsplit('/').next().expect("name");
+        std::fs::copy(fixture(f), ctx.join(name)).expect("copy");
+    }
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY environ /bin/environ\n\
+         ENV PATH=/of/the/image:/bin KEPT=1 GONE=1\nCMD [\"/bin/busybox\", \"sleep\", \"120\"]\n",
+    )
+    .expect("write");
+    let o = elfo(&home, &["build", "-t", "env", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let file = ctx.join("vars");
+    std::fs::write(&file, "FILE=file\nBOTH=file\n").expect("write");
+    let file = file.to_str().expect("utf8");
+
+    let check = |o: &Output, path: &str, gone: bool| {
+        assert_eq!(o.status.code(), Some(0), "{}", describe(o));
+        let all = text(o);
+        let list = all.rsplit("after:\n").next().expect("list");
+        let mut keys: Vec<_> = list.lines().filter_map(|l| l.split('=').next()).collect();
+        let count = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "a name twice: {all}");
+        let has = |line: &str| list.lines().any(|l| l == line);
+        assert!(has(&format!("PATH={path}")) && has("KEPT=1"), "{all}");
+        assert!(has("BOTH=flag") && has("FILE=file"), "{all}");
+        assert_eq!(has("GONE=1"), !gone, "{all}");
+    };
+    let flags = ["--env-file", file, "-e", "BOTH=flag"];
+    let with = |head: &[&str], tail: &[&str]| elfo(&home, &[head, &flags[..], tail].concat());
+    let run = |tail: &[&str]| with(&["run", "--rm"], &[&["env"][..], tail].concat());
+    let exec = |tail: &[&str]| with(&["exec"], &[&["v"][..], tail].concat());
+
+    let o = elfo(&home, &["run", "-d", "--name", "v", "env"]);
+    assert!(o.status.success(), "{}", describe(&o));
+    for way in [&run as &dyn Fn(&[&str]) -> Output, &exec] {
+        check(&way(&["environ"]), "/of/the/image:/bin", false);
+        check(&way(&["environ", "stretch"]), "/of/the/script:/bin", true);
+        // Under a shell too, where memory of the container came right after the stack.
+        for around in [
+            &["environ", "around"][..],
+            &["sh", "-c", "environ around; exit $?"],
+        ] {
+            let o = way(around);
+            assert_eq!(text(&o), "below 0 above 0 far 0\n", "{}", describe(&o));
+        }
+    }
+    // One that writes past its stack ends alone.
+    for _ in 0..5 {
+        let o = exec(&["environ", "past"]);
+        assert_eq!(o.status.code(), Some(139), "{}", describe(&o));
+    }
+    let up = text(&elfo(&home, &["inspect", "-f", "{{.State.Status}}", "v"]));
+    assert_eq!(up.trim(), "running");
+    assert!(elfo(&home, &["rm", "-f", "v"]).status.success());
+}
+
 #[test]
 fn cpu_limits_are_real() {
     let (home, ctx) = (folder("home-eng-cpu"), folder("ctx-eng-cpu"));

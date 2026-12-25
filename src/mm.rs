@@ -2572,6 +2572,29 @@ pub fn mapped(addr: u64) -> bool {
     }
 }
 
+/// What of the guest is at `addr`, for the trace of a fault that ends the process.
+pub fn describe(addr: u64) -> String {
+    let Some(g) = outside_lock() else {
+        return "the memory lock is taken".into();
+    };
+    let vma = g.as_ref().and_then(|st| {
+        let (&start, v) = st.vmas.range(..=addr).next_back()?;
+        (v.end > addr).then_some((start, v))
+    });
+    let Some((start, v)) = vma else {
+        return "nothing mapped".into();
+    };
+    let state = match (protection(addr), &v.obj) {
+        (0, Obj::Closed) if v.prot != 0 => ", its lazy commit failed",
+        (0, _) => ", not committed",
+        _ => "",
+    };
+    format!(
+        "0x{start:x}-0x{:x} {} (prot {}){state}",
+        v.end, v.name, v.prot
+    )
+}
+
 /// Is `addr` in memory the guest has mapped and Elfo only reserved?
 fn reserved_at(addr: u64) -> bool {
     let Some(g) = outside_lock() else {

@@ -190,6 +190,20 @@ fn keep(ctx: &CONTEXT) {
 pub fn fail(ctx: &mut CONTEXT, info: Info) {
     let action = super::action(info.signal);
     if action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0 {
+        crate::trace!(
+            "{} {} dies of signal {} at rip 0x{:x} rsp 0x{:x}, address 0x{:x}: {}",
+            if process::cloned() {
+                "process"
+            } else {
+                "the first process,"
+            },
+            std::process::id(),
+            info.signal,
+            ctx.Rip,
+            ctx.Rsp,
+            info.value,
+            crate::mm::describe(info.value)
+        );
         process::die_by_signal(info.signal);
     }
     FAIL.set(Some(info));

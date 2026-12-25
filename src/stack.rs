@@ -5,7 +5,7 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
 pub const STACK_SIZE: usize = 8 << 20;
@@ -26,7 +26,7 @@ pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
 pub const AT_EXECFN: u64 = 31;
 
-/// Stack of the current program.
+/// Reservation of the stack of the current program.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 /// execve: returns the old program's stack.
@@ -38,24 +38,36 @@ pub fn release() {
     }
 }
 
+/// Address space kept free on both sides of the stack. Windows would put there whatever is mapped
+/// next, and that can be the bytes of a file in RAM, which every process of the container has: a
+/// program that writes past its arguments must fault, and not change what the others read.
+const GUARD: usize = 64 << 10;
+
 /// Reserves the stack. Returns the base address and the slice covering it (valid until `release`).
 pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
-    // SAFETY: asks the system for a new region, with no overlap with anything existing.
-    let p = unsafe {
-        VirtualAlloc(
+    // SAFETY: asks the system for a new region, with no overlap with anything existing, and
+    // commits a part of it.
+    let (whole, p) = unsafe {
+        let whole = VirtualAlloc(
             ptr::null(),
-            STACK_SIZE,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE,
-        )
+            STACK_SIZE + 2 * GUARD,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+        );
+        let at = whole.wrapping_byte_add(GUARD);
+        let p = match whole.is_null() {
+            true => whole,
+            false => VirtualAlloc(at, STACK_SIZE, MEM_COMMIT, PAGE_READWRITE),
+        };
+        (whole, p)
     };
     if p.is_null() {
-        return Err(format!(
-            "no memory for the stack: {}",
-            std::io::Error::last_os_error()
-        ));
+        let e = std::io::Error::last_os_error();
+        // SAFETY: the reservation made above (or null, which only fails).
+        unsafe { VirtualFree(whole, 0, MEM_RELEASE) };
+        return Err(format!("no memory for the stack: {e}"));
     }
-    CURRENT.store(p as u64, Ordering::Relaxed);
+    CURRENT.store(whole as u64, Ordering::Relaxed);
     // SAFETY: the region was committed with STACK_SIZE bytes RW and only `release` gives it back.
     let region = unsafe { slice::from_raw_parts_mut(p.cast::<u8>(), STACK_SIZE) };
     Ok((p as u64, region))
@@ -202,5 +214,22 @@ mod tests {
         let pointers = [8, 16, 24, 40, 48, 56].map(|o| word(&region, BASE, sp + o));
         let texts = pointers.map(|p| cstr(&region, BASE, p));
         assert_eq!(texts, ["prog", "run", "x", "PATH=/bin", "A=", "B=2"]);
+    }
+
+    #[test]
+    fn nothing_is_put_next_to_the_stack() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let state = |at: u64| unsafe {
+            let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as *const _, &mut info, size_of_val(&info));
+            info.State
+        };
+        let (base, region) = alloc().unwrap();
+        let end = base + region.len() as u64;
+        assert_eq!([base, end - 1].map(state), [MEM_COMMIT; 2]);
+        let around = [base - GUARD as u64, base - 1, end, end + GUARD as u64 - 1];
+        assert_eq!(around.map(state), [MEM_RESERVE; 4]);
+        release();
+        assert_ne!(state(base), MEM_COMMIT);
     }
 }

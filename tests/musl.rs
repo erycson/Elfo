@@ -101,3 +101,27 @@ fn a_title_over_the_arguments_leaves_the_environment() {
     let path: Vec<_> = after.lines().filter(|l| l.starts_with("PATH=")).collect();
     assert_eq!(path, ["PATH=/of/the/script:/bin"], "{text}");
 }
+
+#[test]
+fn nothing_can_be_touched_next_to_the_stack() {
+    let out = run_loader(&fixture("musl/environ"), &["around"], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "below 0 above 0 far 0\n",
+        "{}",
+        describe(&out)
+    );
+    let out = run_loader(
+        &fixture("musl/environ"),
+        &["past"],
+        &[("LOADER_TRACE", "1")],
+    );
+    assert_eq!(out.status.code(), Some(139), "{}", describe(&out));
+    // Only the trace says where it died.
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let line = err.lines().find(|l| l.contains("dies of signal 11"));
+    let line = line.unwrap_or_else(|| panic!("{}", describe(&out)));
+    assert!(line.starts_with("[trace] the first process, "), "{line}");
+    assert!(line.contains(" at rip 0x"), "{line}");
+    assert!(line.ends_with(": nothing mapped"), "{line}");
+}

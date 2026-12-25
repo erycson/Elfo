@@ -280,6 +280,11 @@ fn settle(ctx: &mut CONTEXT) {
 /// Fault in the guest's own code: becomes a signal. A loader or Windows fault goes on.
 fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     if threads::in_module(ctx.Rip) {
+        crate::trace!(
+            "fault in the loader or in Windows at rip 0x{:x}, address 0x{address:x}: {}",
+            ctx.Rip,
+            crate::mm::describe(address)
+        );
         return CONTINUE_SEARCH;
     }
     settle(ctx);
