@@ -425,10 +425,13 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::layer::offer(id);
     }
     crate::layer::restore();
+    // After the saved layer: what it did to the folder and to /etc/passwd counts. The folder is
+    // made while still root, as the Docker daemon makes it.
+    let workdir = make_workdir(&m.workdir)?;
     crate::cred::define_user(&m.user)?;
     crate::cred::add_groups(&m.limits.list("group_add"))?;
     crate::caps::init();
-    files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
+    files::ops::chdir(&workdir).map_err(|e| format!("workdir {workdir}: errno {}", -e))?;
     let mut envp = base.clone();
     if m.tty {
         add_term(&mut envp);
@@ -459,10 +462,37 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         m.health.clone(),
         &base,
         m.restart != crate::health::Restart::Never,
-        &m.workdir,
+        &workdir,
         &m.user,
     );
     part_final(program)
+}
+
+/// Docker makes the working folder that the container does not have, with its parents, as
+/// `root:root` and 0755 (moby's `SetupWorkingDirectory`). Returns the path cleaned as it does.
+fn make_workdir(path: &str) -> Result<String, String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut at = String::new();
+    for part in parts {
+        at.push('/');
+        at.push_str(part);
+        match files::ops::stat_guest(&at) {
+            Ok(s) if s.is_dir() => {}
+            Ok(_) => return Err(format!("Cannot mkdir: {path} is not a directory")),
+            Err(_) => files::ops::mkdir(files::ops::AT_FDCWD, &at, 0o755)
+                .map_err(|e| format!("Cannot mkdir: {path}: errno {}", -e))?,
+        }
+    }
+    Ok(if at.is_empty() { "/".into() } else { at })
 }
 
 /// Program path inside the image: the given one if it has a slash, or the first match in PATH.

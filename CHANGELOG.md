@@ -12,6 +12,9 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A working folder that the container does not have (`-w`, `WORKDIR`, `working_dir`, `WorkingDir`)
+  is made, as `root:root` and 0755, instead of failing the start. `exec -w` of a missing folder
+  fails with runc's message and exit code 127.
 - The processes of a container get the environment Docker gives: `PATH`, `HOSTNAME`, the variables
   of the image and of the user, `TERM=xterm` only with `-t`, and `HOME` from the `/etc/passwd` of
   the user they run as (with `--user` it was still `/root`). `USER`, `LOGNAME` and `SHELL` are no

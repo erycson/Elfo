@@ -4,7 +4,7 @@
 //! up and answers in `.out`, `.err` and, last, `.exit`.
 
 use crate::files::{self, ops};
-use crate::sys::errno::EBUSY;
+use crate::sys::errno::{EACCES, EBUSY, ENOENT, ENOTDIR};
 use crate::{process, status, tar};
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -374,7 +374,7 @@ fn child(
 }
 
 /// Gives a forked process the user and the folder of a new process of the container; ends it,
-/// saying why, when it cannot have them.
+/// with the words and the code of Docker, when it cannot have them.
 fn become_process(workdir: &str, user: &str) {
     let say = |code: u64, m: String| -> ! {
         files::write(2, format!("{m}\n").as_bytes());
@@ -388,7 +388,20 @@ fn become_process(workdir: &str, user: &str) {
     if !workdir.is_empty()
         && let Err(e) = ops::chdir(workdir)
     {
-        say(126, format!("exec: workdir {workdir}: errno {}", -e));
+        // runc's words; the code is the one moby picks from them.
+        let (code, why) = match -e {
+            ENOENT => (127, "no such file or directory".to_string()),
+            ENOTDIR => (127, "not a directory".to_string()),
+            EACCES => (126, "permission denied".to_string()),
+            n => (126, format!("errno {n}")),
+        };
+        say(
+            code,
+            format!(
+                "OCI runtime exec failed: exec failed: unable to start container process: \
+                 chdir to cwd (\"{workdir}\") set in config.json failed: {why}: unknown"
+            ),
+        );
     }
 }
 

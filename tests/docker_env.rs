@@ -179,3 +179,85 @@ fn environment_of_run_exec_health_and_build() {
     ok(&home, &["rm", "-f", "elfogap-env"]);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn working_folder_is_made_and_exec_refuses_a_missing_one() {
+    let Some((root, home)) = image("workdir", "USER app\nWORKDIR /image/dir\n") else {
+        return;
+    };
+    let pwd = |flags: &[&str]| {
+        let mut all = vec!["run", "--rm"];
+        all.extend(flags);
+        all.extend(["env:1", "sh", "-c", "pwd"]);
+        ok(&home, &all).trim().to_string()
+    };
+    assert_eq!(pwd(&[]), "/image/dir");
+    assert_eq!(pwd(&["-w", "/a/b/../c"]), "/a/c");
+    assert_eq!(pwd(&["--read-only", "-w", "/new"]), "/new");
+    let o = elfo(&home, &["run", "--rm", "-w", "/etc/passwd", "env:1", "env"]);
+    assert!(!o.status.success(), "{}", describe(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("Cannot mkdir: /etc/passwd is not a directory"),
+        "{}",
+        describe(&o)
+    );
+    // Made by the daemon: `root:root` and 0755, whoever the container runs as.
+    ok(
+        &home,
+        &[
+            "run",
+            "-d",
+            "--name",
+            "elfogap-workdir",
+            "-w",
+            "/made/here",
+            "env:1",
+            "sleep",
+            "60",
+        ],
+    );
+    let stat = ok(
+        &home,
+        &[
+            "exec",
+            "elfogap-workdir",
+            "/bin/busybox",
+            "stat",
+            "-c",
+            "%u:%g %a",
+            "/made",
+            "/made/here",
+        ],
+    );
+    assert_eq!(vars(&stat), expected(&["0:0 755", "0:0 755"]));
+    for (dir, why, code) in [
+        ("/missing", "no such file or directory", 127),
+        ("/etc/passwd", "not a directory", 127),
+    ] {
+        let o = elfo(&home, &["exec", "-w", dir, "elfogap-workdir", "env"]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(code), "{dir}: {}", describe(&o));
+        assert!(
+            err.contains(&format!(
+                "chdir to cwd (\"{dir}\") set in config.json failed: {why}"
+            )),
+            "{dir}: {}",
+            describe(&o)
+        );
+    }
+    ok(&home, &["rm", "-f", "elfogap-workdir"]);
+
+    // `working_dir` of compose.
+    let file = root.join("compose.yaml");
+    std::fs::write(
+        &file,
+        "name: elfogap-wd\nservices:\n  a:\n    image: env:1\n    working_dir: /from/compose\n    \
+         command: [sh, -c, pwd]\n",
+    )
+    .expect("write");
+    let file = file.to_str().expect("utf8");
+    let out = ok(&home, &["compose", "-f", file, "run", "--rm", "a"]);
+    assert_eq!(out.trim(), "/from/compose");
+    let _ = elfo(&home, &["compose", "-f", file, "down"]);
+    let _ = std::fs::remove_dir_all(root);
+}

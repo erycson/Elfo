@@ -707,3 +707,42 @@ fn docker_build_with_buildkit() {
         describe(&history)
     );
 }
+
+/// `WorkingDir` that the image lacks is made; an exec into a missing one fails as Docker's does.
+#[test]
+fn working_folder_and_environment_over_the_api() {
+    let (home, ctx) = (folder("home-api-wd"), folder("ctx-api-wd"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let api = Server::start(&home);
+    let (status, v) = api.json(
+        "POST",
+        "/containers/create?name=w",
+        r#"{"Image":"bb","Cmd":["sleep","60"],"WorkingDir":"/api/dir","Env":["A=1"]}"#,
+    );
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(api.call("POST", "/containers/w/start", b"").0, 204);
+    let exec = |body: &str| {
+        let (status, v) = api.json("POST", "/containers/w/exec", body);
+        assert_eq!(status, 201, "{v}");
+        let id = v["Id"].as_str().expect("id").to_string();
+        let out = frames(&api.hijack(&format!("/exec/{id}/start"), "{}", b""));
+        let (_, v) = api.json("GET", &format!("/exec/{id}/json"), "");
+        (out.0, out.1, v["ExitCode"].as_i64().expect("code"))
+    };
+    // The image has no `/etc/passwd`: `HOME` is `/`.
+    let (out, err, code) = exec(
+        r#"{"AttachStdout":true,"AttachStderr":true,"Cmd":["/bin/busybox","sh","-c","pwd; echo $A $B $HOME ${TERM-none}"],"Env":["B=2"]}"#,
+    );
+    assert_eq!((out.as_str(), code), ("/api/dir\n1 2 / none\n", 0), "{err}");
+    let (_, err, code) = exec(
+        r#"{"AttachStdout":true,"AttachStderr":true,"Cmd":["/bin/busybox","pwd"],"WorkingDir":"/missing"}"#,
+    );
+    assert_eq!(code, 127, "{err}");
+    assert!(
+        err.contains("chdir to cwd (\"/missing\") set in config.json failed"),
+        "{err}"
+    );
+    assert_eq!(api.call("DELETE", "/containers/w?force=1", b"").0, 204);
+}
