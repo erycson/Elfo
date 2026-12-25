@@ -1,5 +1,6 @@
 // memhog BASE CHILDREN MB: touches BASE MiB, forks CHILDREN processes (which share those pages)
-// that each touch MB MiB of their own, and reports how they ended. A fourth argument fills with
+// that each touch MB MiB of their own and keep it until all have theirs or are gone, for the killer
+// to look at, and reports how they ended. A fourth argument fills with
 // zeros, which Windows forgets once it trims the page.
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,13 +24,23 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     touch(base);
     if (n == 0) sleep(1);
+    // Nobody writes: each end of file says that all the others closed it.
+    int busy[2], hold[2];
+    char c;
+    if (pipe(busy) || pipe(hold)) return 4;
     for (long i = 0; i < n; i++) {
         if (fork() == 0) {
+            close(hold[1]);
             touch(mb);
-            sleep(2);
+            close(busy[1]);
+            read(hold[0], &c, 1);
             _exit(0);
         }
     }
+    close(busy[1]);
+    read(busy[0], &c, 1);
+    if (n) sleep(2);
+    close(hold[1]);
     int status, ok = 0, killed = 0;
     while (wait(&status) > 0) {
         if (WIFSIGNALED(status) && WTERMSIG(status) == 9) killed++;

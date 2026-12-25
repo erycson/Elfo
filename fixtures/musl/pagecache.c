@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -34,7 +35,9 @@ int main(int argc, char **argv) {
             sum += p[i];
         }
     printf("%s touched %zu MB\n", kind, len >> 20);
-    /* The killer may take a moment to look. */
-    if (write && !(flags == MAP_SHARED && argc > 3)) sleep(5);
+    /* The killer may take a moment to look, and sees what is in use. */
+    if (write && !(flags == MAP_SHARED && argc > 3))
+        for (time_t end = time(NULL) + 20; time(NULL) < end; usleep(1000))
+            for (size_t i = 0; i < len; i += 4096) p[i]++;
     return sum == 0;
 }
