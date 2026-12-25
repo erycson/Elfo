@@ -68,6 +68,8 @@ All notable changes to this project are written here. The format follows
   or to it; some ended the process instead.
 - `SO_PASSCRED` and `SCM_CREDENTIALS` tell which process sent each message, also when several share
   one end of a socket, and check the credentials a message claims.
+- What a process sent through a socket arrives, and the end after it, also when the process is
+  killed or leaves something unread. The peer got `ECONNRESET` and lost the data.
 - A process that received by `SCM_RIGHTS` a file it had already, or the same file twice, lost the
   position of all of them when it closed one, and could end with a fault in the loader.
 - `/proc/self/fd/N` opens a file of its own, with the access asked for, also when the file has no

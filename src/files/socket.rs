@@ -6,6 +6,7 @@
 //! name is a socket node at its root; the host address comes from that node's identity.
 
 mod beside;
+pub mod closing;
 pub mod icmp;
 mod multihoming;
 pub mod sctp;
@@ -482,6 +483,10 @@ impl Drop for Socket {
             // SAFETY: this process's handle of the socket, not used again.
             unsafe { NtClose(self.s() as HANDLE) };
         } else {
+            // TCP over AF_UNIX is reset by what is left unread, as on Linux.
+            if self.kind != SOCK_DGRAM && self.domain == AF_UNIX {
+                closing::drain(self.s());
+            }
             // SAFETY: the sockets belong to this structure alone.
             unsafe { ws::closesocket(self.s()) };
         }

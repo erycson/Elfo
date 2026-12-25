@@ -29,9 +29,9 @@ use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SetEvent, TerminateProcess,
-    WaitForSingleObject,
+    CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -1062,7 +1062,15 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             crate::files::cache::take_from(pid);
             // SAFETY: process in the tree; handle closed right after.
             unsafe {
-                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                let h = OpenProcess(
+                    PROCESS_TERMINATE
+                        | PROCESS_SYNCHRONIZE
+                        | PROCESS_QUERY_INFORMATION
+                        | PROCESS_SUSPEND_RESUME
+                        | PROCESS_DUP_HANDLE,
+                    0,
+                    pid,
+                );
                 if h.is_null() {
                     // Another container's process: it ends itself.
                     return send_to(pid, info);
@@ -1075,6 +1083,7 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
                     send_to(pid, info);
                     WaitForSingleObject(h, 5000);
                 }
+                crate::files::socket::closing::close_of(h);
                 TerminateProcess(h, process::code_by_signal(SIGKILL, root));
                 CloseHandle(h);
             }

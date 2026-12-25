@@ -829,6 +829,7 @@ impl Monitor {
         // SAFETY: a handle with the right to terminate.
         unsafe {
             let code = crate::process::killed_code(crate::signals::SIGKILL);
+            crate::files::socket::closing::close_of(p.handle);
             if TerminateProcess(p.handle, code) == 0 {
                 return;
             }

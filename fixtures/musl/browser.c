@@ -314,6 +314,39 @@ static void other_process(void) {
     check("own_statm", !access("/proc/self/statm", R_OK));
 }
 
+/* A peer that ends, however it ends and whatever it left unread: what it sent arrives, then the end.
+ * (Linux says ECONNRESET once before the end when something was left unread.) */
+static void ended_peers(int type, const char *name) {
+    for (int unread = 0; unread < 2; unread++)
+        for (int how = 0; how < 3; how++) {
+            int s[2];
+            char b[16], what[64];
+            socketpair(AF_UNIX, type, 0, s);
+            pid_t child = fork();
+            if (!child) {
+                close(s[0]);
+                write(s[1], "abc", 3);
+                char go;
+                if (unread) recv(s[1], &go, 1, MSG_PEEK);
+                if (how == 0) _exit(0);
+                if (how == 1) kill(getpid(), SIGSEGV);
+                pause();
+            }
+            close(s[1]);
+            if (unread) write(s[0], "zz", 2);
+            struct pollfd p = {s[0], POLLIN, 0};
+            poll(&p, 1, 5000);
+            if (how == 2) kill(child, SIGKILL);
+            waitpid(child, 0, 0);
+            int first = read(s[0], b, sizeof b);
+            int then = read(s[0], b, sizeof b);
+            if (unread && then < 0 && errno == ECONNRESET) then = read(s[0], b, sizeof b);
+            snprintf(what, sizeof what, "ended_peer %s unread=%d how=%d", name, unread, how);
+            check(what, first == 3 && then == 0);
+            close(s[0]);
+        }
+}
+
 int main(void) {
     upper_halves();
     reopen();
@@ -326,6 +359,8 @@ int main(void) {
     credentials(SOCK_STREAM, "stream");
     credentials(SOCK_SEQPACKET, "seqpacket");
     credentials(SOCK_DGRAM, "dgram");
+    ended_peers(SOCK_STREAM, "stream");
+    ended_peers(SOCK_SEQPACKET, "seqpacket");
     printf("end %d\n", errors);
     return errors != 0;
 }
