@@ -6,6 +6,12 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `LOADER_TRACE` tells the Windows version, the account, the processor state and the volume Elfo
+  runs on, and why Windows refused to rename, link or name a file. A fault in Elfo itself is always
+  reported, with the place it happened in.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added
