@@ -171,9 +171,15 @@ static void orphan(const char *what, int kind) {
     int st = 0;
     pid_t got = waitpid(mid, &st, 0);
     printf("%s: child %d %s", what, got == mid, how(st));
-    /* The one between the two that were killed, too, if it was handed on in time. */
-    do got = waitpid(-1, &st, 0);
-    while (kind == BOTH_KILLED && got > 0 && got != *last);
+    got = waitpid(-1, &st, 0);
+    /* The one between the two that were killed, too: before the orphan or, when it was the first
+     * to end, after it. */
+    while (kind == BOTH_KILLED) {
+        int other;
+        pid_t next = waitpid(-1, &other, 0);
+        if (next <= 0) break;
+        if (next == *last) got = next, st = other;
+    }
     if (got == *last) printf(", orphan %s", how(st));
     else printf(", waitpid=%d %s", got, got < 0 ? strerror(errno) : "");
     got = waitpid(-1, &st, WNOHANG);
