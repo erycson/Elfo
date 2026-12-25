@@ -2135,6 +2135,11 @@ mod tests {
 
     #[test]
     fn pid_task_points_to_same_entries() {
+        // The status tells of the descriptors: there has to be a table.
+        let _one = crate::mm::tests::LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::files::init(".".into(), &["/".to_string()]);
         let p = process("ls");
         let t = pid_text();
         assert!(matches!(
