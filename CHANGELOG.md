@@ -13,6 +13,7 @@ All notable changes to this project are written here. The format follows
 - `LOADER_TRACE` tells the Windows version, the account, the processor state and the volume Elfo
   runs on, and why Windows refused to rename, link or name a file. A fault in Elfo itself is always
   reported, with the place it happened in.
+- `FDSize`, `SigQ` and `VmPin` in `/proc/<pid>/status`.
 
 ### Changed
 
@@ -40,10 +41,6 @@ All notable changes to this project are written here. The format follows
   `/proc`.
 - A directory is read when it is asked for, as on Linux: `readdir` after `opendir`, and again after
   `rewinddir`, shows the names made since. `/proc/self/fd` lists the descriptor it is read by.
-- `FDSize`, `SigQ` and `VmPin` in `/proc/<pid>/status`.
-
-### Fixed
-
 - A process killed while it looked at a `SOCK_SEQPACKET` message with `MSG_PEEK` still resets the connection of
   its peer (`ECONNRESET`).
 - A process started by `exec` has `PPid` 0 (`status`, `stat`, `getppid()`), as with Docker; it was 1.
