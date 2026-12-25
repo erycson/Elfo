@@ -3,11 +3,13 @@
 //! and the timer.
 //!
 //! Winsock waits on an event it keeps per thread, and a forked child starts with the very event of
-//! its parent: see [`ThreadEvent`].
+//! its parent: see [`ThreadEvent`]. The waits here and in `files::socket::accepting` have events of
+//! the loader; [`apart`] is for the calls left to Winsock.
 
 use crate::signals;
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -97,8 +99,8 @@ pub fn in_child(winsock: Option<ThreadEvent>) {
 
 /// Where Winsock keeps the event of this thread, and the type of that event.
 ///
-/// Winsock waits on it for whatever does not end at once: an `accept` whose connection another
-/// process took, a `send` with no room. A clone inherits the handle, so parent and child would wait
+/// Winsock waits on it for whatever does not end at once: a blocking `connect`, an `accept` whose
+/// connection another process took. A clone inherits the handle, so parent and child would wait
 /// on one event: the answer of one ends the wait of the other, whose own answer the kernel writes
 /// later, over whatever is on the stack by then.
 #[derive(Clone, Copy)]
@@ -107,8 +109,50 @@ pub struct ThreadEvent {
     kind: i32,
 }
 
-/// The event Winsock has for the calling thread, which is about to fork. `None`: it has none yet.
+/// This Windows keeps the event where [`find`] does not see it.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// The event Winsock has for the calling thread, which is about to fork. `None`: it has none yet,
+/// or it cannot be found (then [`apart`] keeps away from it).
 pub fn before_fork() -> Option<ThreadEvent> {
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    let found = find();
+    // The place is not documented. Finding nothing is only right before the first wait of Winsock
+    // in this thread, so once in each program that is told apart from having moved.
+    if found.is_none() && winsock().is_some() && !CHECKED.swap(true, Ordering::Relaxed) {
+        let found = std::thread::spawn(|| make_winsock_wait() && find().is_none());
+        HIDDEN.store(found.join().unwrap_or(true), Ordering::Relaxed);
+    }
+    found
+}
+
+/// Has Winsock use the event of this thread. False if it could not be done.
+fn make_winsock_wait() -> bool {
+    let Ok(socket) = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)) else {
+        return false;
+    };
+    let brief = Duration::from_millis(1);
+    socket.set_read_timeout(Some(brief)).is_ok() && socket.recv(&mut [0]).is_err()
+}
+
+/// Runs a Winsock call that waits. If the event of this thread may be the one of the process it
+/// was forked from, and could not be replaced, the call goes to a thread that has none yet.
+pub fn apart<T: Send>(call: impl FnOnce() -> T + Send) -> T {
+    if !HIDDEN.load(Ordering::Relaxed) {
+        return call();
+    }
+    std::thread::scope(|s| s.spawn(call).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// The module that has the event, once Winsock loaded it.
+fn winsock() -> Option<u64> {
+    let name: Vec<u16> = "mswsock.dll\0".encode_utf16().collect();
+    // SAFETY: NUL-terminated name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
+    (module != 0).then_some(module)
+}
+
+fn find() -> Option<ThreadEvent> {
     /// `TEB.TlsSlots`.
     const SLOTS: u64 = 0x1480;
     /// The handle is among the first fields of the block.
@@ -116,12 +160,7 @@ pub fn before_fork() -> Option<ThreadEvent> {
     /// Blocks are in a list whose head is in the module; one for each thread.
     const THREADS: usize = 1 << 16;
 
-    let name: Vec<u16> = "mswsock.dll\0".encode_utf16().collect();
-    // SAFETY: NUL-terminated name.
-    let module = unsafe { GetModuleHandleW(name.as_ptr()) } as u64;
-    if module == 0 {
-        return None;
-    }
+    let module = winsock()?;
     let teb: u64;
     // SAFETY: `TEB.Self`.
     unsafe {
@@ -288,7 +327,8 @@ impl Request {
     }
 }
 
-fn event() -> HANDLE {
+/// A manual-reset event of this thread, for one request at a time.
+pub fn event() -> HANDLE {
     EVENT.with(|e| {
         if e.get() == 0 {
             // SAFETY: anonymous manual-reset event, kept by the thread.
@@ -359,4 +399,25 @@ fn watch(watches: &[Watch], bells: &[HANDLE], how_much: Duration) -> bool {
     others[1..1 + n].copy_from_slice(&bells[..n]);
     signals::sleep_or(how_much, &others[..1 + n]);
     request.finish(event).next().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_event_of_winsock_is_where_it_is_looked_for() {
+        let found = std::thread::spawn(|| make_winsock_wait() && find().is_some());
+        assert!(found.join().unwrap());
+        before_fork();
+        assert!(!HIDDEN.load(Ordering::Relaxed));
+
+        // Were it not, a call kept apart would have another one.
+        make_winsock_wait();
+        let here = find().map(|e| e.at);
+        HIDDEN.store(true, Ordering::Relaxed);
+        let there = apart(|| (make_winsock_wait(), find().map(|e| e.at)).1);
+        HIDDEN.store(false, Ordering::Relaxed);
+        assert!(there.is_some() && there != here);
+    }
 }

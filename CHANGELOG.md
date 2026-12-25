@@ -80,7 +80,9 @@ All notable changes to this project are written here. The format follows
   kept waiting on the event of the parent in every child, so the answer of one process ended the
   wait of another and the kernel wrote over its memory later. `php -S` with
   `PHP_CLI_SERVER_WORKERS` (what `php artisan serve` starts) died of signal 11 within seconds of
-  concurrent requests, and took the container with it.
+  concurrent requests, and took the container with it. `accept` now waits on an event of Elfo's
+  own, and where Winsock keeps its event is checked when a program first forks: on a Windows that
+  moved it, the calls that need it run where nothing is inherited.
 - A thread or signal stack in memory that is only committed when touched (a mapping larger than a
   process may commit whole) no longer ends the process without a word: the stack is committed when
   the thread starts or `sigaltstack` is called.

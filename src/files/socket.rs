@@ -5,6 +5,7 @@
 //! on loopback; SEQPACKET is a stream with the size in front of each message. The guest's
 //! name is a socket node at its root; the host address comes from that node's identity.
 
+mod accepting;
 mod beside;
 pub mod closing;
 pub mod icmp;
@@ -293,15 +294,19 @@ fn host_connect(connection: &Connection, family: Option<i32>, h: &[u8]) -> i32 {
         let mut nb = 0u32;
         // SAFETY: FIONBIO argument; the descriptor lives as long as the guest has it.
         unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut nb) };
-        // SAFETY: sockaddr of the given size.
-        let r = unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) };
-        let e = match r {
+        let e = crate::afd::apart(|| {
+            // SAFETY: sockaddr of the given size.
+            match unsafe { ws::connect(s, h.as_ptr().cast(), h.len() as i32) } {
+                0 => 0,
+                // SAFETY: no preconditions.
+                _ => unsafe { ws::WSAGetLastError() },
+            }
+        });
+        let e = match e {
             // With nobody listening, the port Windows picks can be the destination's own, and
             // the socket then connects to itself: as unusable as a port in use.
             0 if family.is_some() && to_itself(s) => ws::WSAEADDRINUSE,
-            0 => 0,
-            // SAFETY: no preconditions.
-            _ => unsafe { ws::WSAGetLastError() },
+            e => e,
         };
         nb = 1;
         // SAFETY: same as above.
@@ -1378,11 +1383,7 @@ impl Socket {
             let r = a.connect_host(&end);
             a.set_blocking(false);
             r?;
-            // SAFETY: no output address.
-            let s = unsafe { ws::accept(listen.s(), std::ptr::null_mut(), std::ptr::null_mut()) };
-            if s == ws::INVALID_SOCKET {
-                return Err(error());
-            }
+            let (s, _) = accepting::accept(listen.s())?;
             Ok(Self::from(s, AF_UNIX, kind, 0))
         })();
         let _ = std::fs::remove_file(&file);
@@ -2101,30 +2102,18 @@ impl Socket {
         }
         let mut unix = false;
         let (s, h) = self.blocking(false, 0, || {
-            let mut h = vec![0u8; 128];
-            let mut n = h.len() as i32;
-            // SAFETY: buffer of `n` bytes.
-            let mut s = unsafe { ws::accept(self.s(), h.as_mut_ptr().cast(), &mut n) };
-            if s == ws::INVALID_SOCKET
-                && error() == -EAGAIN
+            let mut taken = accepting::accept(self.s());
+            if matches!(taken, Err(e) if e == -EAGAIN)
                 && let Some(o) = self.outer()
             {
-                n = h.len() as i32;
-                // SAFETY: as above.
-                s = unsafe { ws::accept(o, h.as_mut_ptr().cast(), &mut n) };
+                taken = accepting::accept(o);
             }
             let twin = self.twin.load(Ordering::Acquire) as ws::SOCKET;
-            if s == ws::INVALID_SOCKET && error() == -EAGAIN && twin != 0 {
-                n = h.len() as i32;
-                // SAFETY: as above.
-                s = unsafe { ws::accept(twin, h.as_mut_ptr().cast(), &mut n) };
-                unix = s != ws::INVALID_SOCKET;
+            if matches!(taken, Err(e) if e == -EAGAIN) && twin != 0 {
+                taken = accepting::accept(twin);
+                unix = taken.is_ok();
             }
-            if s == ws::INVALID_SOCKET {
-                return Err(error());
-            }
-            h.truncate(n as usize);
-            Ok((s, h))
+            taken
         })?;
         let new = Self::from(s, self.domain, self.kind, self.protocol);
         if unix {
