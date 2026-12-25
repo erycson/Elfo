@@ -1,7 +1,7 @@
 //! Container networks: addresses from the subnets, IPv6, the embedded DNS and /proc/net.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::io::Write;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -226,7 +226,7 @@ fn sctp_sockets() {
             .arg(fixture("musl/sctp"))
             .args(mode)
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader");
         assert!(o.status.success(), "{}", describe(&o));
         String::from_utf8_lossy(&o.stdout).to_string()

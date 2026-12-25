@@ -2,14 +2,14 @@
 //! `readlink` always returns the Linux text.
 
 mod common;
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 
 /// The reparse point tag: `0xa000000c` is the Windows symbolic link, `0xa000001d` the WSL one.
 fn native(p: &std::path::Path) -> bool {
     let o = std::process::Command::new("fsutil")
         .args(["reparsepoint", "query"])
         .arg(p)
-        .output()
+        .output_in_time()
         .unwrap();
     let t = String::from_utf8_lossy(&o.stdout).to_lowercase();
     assert!(t.contains("0xa000000c") || t.contains("0xa000001d"), "{t}");

@@ -1,7 +1,7 @@
 //! Guest file and system operations, on disk and on the RAM temp FS.
 
 mod common;
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::{Path, PathBuf};
 
 fn root_new(name: &str) -> PathBuf {
@@ -211,7 +211,7 @@ fn in_every_mount(program: &str, expected: &str) {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_in_time()
             .expect("could not run the loader")
     };
     let out = elfo(&["build", "-t", "program:1", ctx.to_str().expect("UTF-8")]);

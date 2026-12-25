@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -61,7 +61,7 @@ fn a_real_time_policy_needs_the_capability_or_the_limit() {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader")
     };
     let built = elfo(&["build", "-t", "rt:1", ctx.to_str().expect("utf8")]);

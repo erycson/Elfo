@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -32,7 +32,7 @@ fn a_controller_is_read_and_rumbled() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     std::fs::create_dir(tmp.join("pad")).unwrap();
@@ -53,7 +53,7 @@ fn a_controller_is_read_and_rumbled() {
                 "-c",
                 "/bin/gamepad; echo st=$? $SDL_JOYSTICK_DISABLE_UDEV",
             ])
-            .output()
+            .output_in_time()
             .unwrap()
     };
     let r = run("    devices: [/dev/input]\n    volumes: [./pad:/pad]\n");
@@ -107,7 +107,7 @@ fn a_controller_is_read_and_rumbled() {
         .args(["run", "-f"])
         .arg(&compose)
         .args(["sh", "-c", "/bin/gamepad stick"])
-        .output()
+        .output_in_time()
         .unwrap();
     let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
     let expected = "name [Elfo Stick] 1234:5678\n\
@@ -133,7 +133,7 @@ fn a_controller_is_read_and_rumbled() {
             .args(["run", "-f"])
             .arg(&compose)
             .args(["sh", "-c", "/bin/gamepad sony"])
-            .output()
+            .output_in_time()
             .unwrap();
         let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
         let battery = "ps-controller-battery-aa:bb:cc:dd:ee:ff";

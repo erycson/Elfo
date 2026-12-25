@@ -3,7 +3,7 @@
 
 #[allow(dead_code)]
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::fs;
 use std::process::Command;
 
@@ -37,7 +37,7 @@ fn container_pids_start_at_1() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let script = r#"B=/bin/busybox
@@ -56,7 +56,7 @@ echo missing=$?
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
         .args(["sh", "-c", script])
-        .output()
+        .output_in_time()
         .unwrap();
     let output = String::from_utf8_lossy(&r.stdout);
     let lines: Vec<&str> = output.lines().collect();

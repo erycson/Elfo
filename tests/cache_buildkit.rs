@@ -4,6 +4,7 @@
 
 #[allow(dead_code)]
 mod common;
+use common::InTime;
 #[path = "common/gha.rs"]
 mod gha;
 
@@ -32,7 +33,7 @@ fn docker(args: &[&str]) -> Output {
         .args(args)
         // Git's shell would rewrite the paths inside the container.
         .env("MSYS_NO_PATHCONV", "1")
-        .output()
+        .output_in_time()
         .expect("run docker")
 }
 
@@ -43,7 +44,7 @@ impl Daemon {
     fn start() -> Option<Daemon> {
         let there = docker_command()
             .args(["image", "inspect", BUILDKIT])
-            .output()
+            .output_in_time()
             .is_ok_and(|o| o.status.success());
         if !there {
             return None;
@@ -114,7 +115,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .env_remove("ELFO_CACHE_FRONTEND")
-        .output()
+        .output_in_time()
         .expect("run the loader");
     assert!(o.status.success(), "{}", describe(&o));
     o
@@ -319,7 +320,7 @@ fn git(dir: &Path, args: &[&str]) -> Output {
             "core.autocrlf=false",
         ])
         .args(args)
-        .output()
+        .output_in_time()
         .expect("run git");
     assert!(o.status.success(), "{}", describe(&o));
     o
@@ -369,7 +370,7 @@ fn serve(dir: &Path, stream: TcpStream) -> Option<()> {
             .arg(&repository)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
+            .spawn_in_time()
             .ok()?;
         child.stdin.take()?.write_all(input).ok()?;
         Some(child.wait_with_output().ok()?.stdout)

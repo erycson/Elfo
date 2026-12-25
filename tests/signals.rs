@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 
 const OUTPUT: &str = "faults ok\nsiginfo ok\nclocks ok\navx ok\ndescriptor ok\nwaits ok\nrestarts ok\nthreads ok\nprocesses ok\nsignals: all good\n";
 
@@ -152,7 +152,7 @@ fn signals_from_outside_the_container() {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader")
     };
     let ok = |args: &[&str]| {
@@ -263,7 +263,7 @@ fn signals_from_outside_are_queued() {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(std::process::Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader");
         assert!(o.status.success(), "{args:?}: {}", describe(&o));
         String::from_utf8_lossy(&o.stdout).to_string()
