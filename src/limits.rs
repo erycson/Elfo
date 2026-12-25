@@ -526,10 +526,25 @@ pub fn publish_to_oom_killer() {
     let memory = num("memory").is_some_and(|m| m > 0);
     crate::charge::enable(memory && num("memswap") != Some(-1));
     if memory && crate::charge::publish() {
-        let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
-        let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());
+        say_where_the_account_is();
     }
     publish_oom_score_adj(std::process::id());
+}
+
+fn say_where_the_account_is() {
+    let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
+    let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());
+}
+
+/// Makes sure the OOM killer can hear this process: without a limit nobody had told it before.
+/// False when there is none.
+pub fn reach_oom_killer() -> bool {
+    if std::env::var_os(crate::status::VAR_CTL).is_none() {
+        return false;
+    }
+    crate::charge::publish();
+    say_where_the_account_is();
+    true
 }
 
 fn publish_oom_score_adj(real: u32) {

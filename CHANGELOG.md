@@ -12,6 +12,10 @@ All notable changes to this project are written here. The format follows
   without execution because it may hold a `syscall` not proven, and at which pages.
 - Headless Chromium runs, alone and under Playwright, with `--no-sandbox` as in Docker.
 - A container could end with 101 when others were created or removed while it listed them.
+- Under a memory limit already reached, a process that needs memory gets it from those at rest. It
+  could only page itself out, and a new one stayed slow for as long as the others lived.
+- When Windows refuses memory a program had mapped, the OOM killer ends the guilty process with
+  `SIGKILL` and the others go on. The program hung on the page.
 - `/sys/fs/cgroup` has `memory.peak` (read-only, as before Linux 6.12), `memory.stat`, `memory.min`,
   `memory.events.local`, `memory.swap.events`, `memory.swap.high` and `memory.swap.peak`, and
   `memory.current` counts what `tmpfs` mounts hold.

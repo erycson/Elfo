@@ -76,6 +76,8 @@ pub struct Account {
     pub owner: AtomicU64,
     /// Handle, in that process, of the event the killer sets when it has moved `done`.
     pub ack: AtomicU64,
+    /// Times Windows refused memory to the process and it asked for the killer.
+    pub refused: AtomicU64,
     pub events: [Event; EVENTS],
 }
 
@@ -85,6 +87,7 @@ pub static ACCOUNT: Account = Account {
     done: AtomicU64::new(0),
     owner: AtomicU64::new(0),
     ack: AtomicU64::new(0),
+    refused: AtomicU64::new(0),
     events: [const {
         Event {
             addr: AtomicU64::new(0),
@@ -258,4 +261,36 @@ pub fn sync() {
         PENDING.store(0, SeqCst);
         wait(push(0, 0));
     }
+}
+
+/// Windows refused memory this process had mapped and now touches. Linux calls the OOM killer then,
+/// and who asked goes on once there is room, unless it was the one killed. Asks for that until
+/// `again` gets the memory. False: there was none in the time given, or nobody to ask.
+pub fn starved(again: impl Fn() -> bool) -> bool {
+    /// More than a kill takes, and the end of a wait that would have none.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    let until = Instant::now() + PATIENCE;
+    // A page file that grows gives room by itself.
+    std::thread::sleep(Duration::from_millis(20));
+    if again() {
+        return true;
+    }
+    if !crate::limits::reach_oom_killer() {
+        return false;
+    }
+    let wake = WAKE.load(SeqCst) as HANDLE;
+    let ack = ACCOUNT.ack.load(SeqCst) as HANDLE;
+    while Instant::now() < until {
+        ACCOUNT.refused.fetch_add(1, SeqCst);
+        // The answer comes after the kill; 200 ms if it is lost.
+        let timeout = -2_000_000i64;
+        // SAFETY: the inherited event and the one of this process; a bad handle fails the call.
+        if unsafe { NtSignalAndWaitForSingleObject(wake, ack, 0, &timeout) } < 0 {
+            return again();
+        }
+        if again() {
+            return true;
+        }
+    }
+    false
 }

@@ -420,6 +420,92 @@ fn memory_limit_is_of_the_container() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Out of memory, by the limit of the container or because Windows has no more to back what a
+/// program mapped: whoever asked for it gets SIGKILL, soon, and the others go on.
+#[test]
+fn the_oom_killer_takes_the_guilty_one_and_the_others_go_on() {
+    let starve = fixture("musl/starve");
+    if !starve.is_file() {
+        eprintln!("without the starve fixture: test skipped");
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("oomguilty");
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&starve, ctx.join("starve")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY starve /starve\nENTRYPOINT [\"/starve\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "starve:1", ctx.to_str().expect("utf8")],
+    );
+    let limit = ["-m", "64m", "--memory-swap", "64m"];
+    for (name, options, program) in [
+        ("limit", &limit[..], &["0", "400"][..]),
+        // More than one process may commit in any machine of today, with and without a limit.
+        ("commit", &[], &["2000"]),
+        ("both", &["-m", "512m"], &["2000"]),
+    ] {
+        let start = std::time::Instant::now();
+        let args = [&["run", "--name", name], options, &["starve:1"], program].concat();
+        assert_eq!(
+            ok(&home, &args).trim(),
+            "hog 0x9\nother answers x, status 0",
+            "{name}"
+        );
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{name}: {took:?}"
+        );
+        let state = "{{.State.OOMKilled}} {{.State.ExitCode}}";
+        let state = ok(&home, &["inspect", "-f", state, name]);
+        assert_eq!(state.trim(), "true 0", "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Under the limit, what a new process needs comes from the one that rests: it does not page
+/// itself out for ever.
+#[test]
+fn a_new_process_gets_memory_from_one_at_rest() {
+    let squeeze = fixture("musl/squeeze");
+    if !squeeze.is_file() {
+        eprintln!("without the squeeze fixture: test skipped");
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("squeeze");
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(&squeeze, ctx.join("squeeze")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY squeeze /squeeze\nENTRYPOINT [\"/squeeze\"]\n",
+    )
+    .expect("write");
+    ok(
+        &home,
+        &["build", "-t", "squeeze:1", ctx.to_str().expect("utf8")],
+    );
+    let limit = ["run", "--rm", "-m", "128m", "--memory-swap", "1g"];
+    // 600 passes over 64 MiB, half of what there is, with 400 MiB at rest: from RAM, some seconds
+    // at most; from the page file each time, minutes.
+    let start = std::time::Instant::now();
+    let said = ok(
+        &home,
+        &[&limit[..], &["squeeze:1", "400", "64", "600"]].concat(),
+    );
+    assert!(said.contains("status 0"), "{said}");
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?} {said}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// With `--memory`, what Windows notes about each page is per reservation, which it then does not
 /// split: a large executable (mapped from its file), pieces of a mapping replaced or freed, and
 /// the charge of both have to work all the same.

@@ -2331,16 +2331,15 @@ fn commit_rest(st: &mut State, k: u64, end: u64) -> Result<(), i64> {
     Ok(())
 }
 
-/// Commits the part of an open region that `page` is in, if it is only reserved.
-fn commit_used(st: &State, page: u64) -> bool {
+/// Commits the part of an open region that `page` is in, if it is only reserved (`None` if not).
+/// `Some(false)`: Windows has no memory to give.
+fn commit_used(st: &State, page: u64) -> Option<bool> {
     if !LAZILY.load(SeqCst) {
-        return false;
+        return None;
     }
-    let Some((&k, v)) = st.vmas.range(..=page).next_back() else {
-        return false;
-    };
+    let (&k, v) = st.vmas.range(..=page).next_back()?;
     if v.end <= page || v.prot == 0 || !matches!(v.obj, Obj::Closed) || protection(page) != 0 {
-        return false;
+        return None;
     }
     let step = page & !(LAZY_STEP - 1);
     let (a, b) = (step.max(k), (step + LAZY_STEP).min(v.end));
@@ -2350,7 +2349,21 @@ fn commit_used(st: &State, page: u64) -> bool {
         _ => commit_rw(a, n).map_err(|_| -ENOMEM),
     });
     OPENED.fetch_add(1, SeqCst);
-    ok.is_ok()
+    Some(ok.is_ok())
+}
+
+/// Windows refused the memory of `page`: as on Linux, whose `mmap` promises more than there is, the
+/// OOM killer makes room, or this process is the one that ends.
+fn starved(page: u64) {
+    let again = || {
+        outside_lock().is_none_or(|g| {
+            g.as_ref()
+                .is_none_or(|st| commit_used(st, page) != Some(false))
+        })
+    };
+    if !crate::charge::starved(again) {
+        crate::process::die_by_signal(crate::signals::SIGKILL);
+    }
 }
 
 /// A stack that ends at `top` and has up to `len` bytes. Windows writes the record of a fault on the
@@ -2612,8 +2625,15 @@ pub fn missing(addr: u64) -> bool {
     // time the views left. The same goes for anonymous memory whose reservation was cut.
     let vma = st.vmas.range(..=page).next_back();
     let vma = vma.filter(|(_, v)| v.end > page).map(|(_, v)| &v.obj);
-    if commit_used(st, page) {
-        return true;
+    match commit_used(st, page) {
+        Some(true) => return true,
+        Some(false) => {
+            // The other threads go on meanwhile.
+            drop(g);
+            starved(page);
+            return true;
+        }
+        None => {}
     }
     // Another thread may have committed it in between: the same.
     let cuts = section::CUTS.load(SeqCst) + OPENED.load(SeqCst);
@@ -2706,7 +2726,11 @@ pub fn touch(addr: u64, len: usize) {
     let (a, b) = (addr & !(PAGE - 1), addr.saturating_add(len as u64));
     // The kernel does not go through `fault`: the page becomes writable again beforehand.
     for p in (a..b).step_by(PAGE as usize) {
-        commit_used(st, p);
+        if commit_used(st, p) == Some(false) {
+            drop(g);
+            starved(p);
+            return touch(addr, len);
+        }
         if em_rwx(st, p) && matches!(protection(p), PAGE_EXECUTE_READ | PAGE_READONLY) {
             drop_gates(st, p, p + PAGE);
             let ok = restore_points(st, p, p + PAGE)

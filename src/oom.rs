@@ -29,8 +29,10 @@ use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 use windows_sys::Win32::System::JobObjects::{
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JobObjectAssociateCompletionPortInformation,
-    JobObjectBasicProcessIdList, QueryInformationJobObject, SetInformationJobObject,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQueryEx,
@@ -39,6 +41,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetMappedFileNameW, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS,
     PROCESS_MEMORY_COUNTERS_EX2, PSAPI_WORKING_SET_EX_INFORMATION,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
     INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
@@ -79,6 +82,12 @@ const WRITE_WATCH_FLAG_RESET: u32 = 1;
 /// The smallest working set Windows accepts, and the room a hard maximum needs above it.
 const MIN_WS: usize = 20 * PAGE;
 const MAX_ABOVE_MIN: usize = 64 * PAGE;
+
+/// Page faults between two looks that tell a process that needs memory from one at rest.
+const HUNGRY: u32 = 16;
+
+/// Time given to what a kill freed when Windows refused memory, before another one.
+const AFTER_A_KILL: Duration = Duration::from_millis(100);
 
 /// What the Job's per-process commit limit adds for the loader itself.
 pub const SLACK: usize = 1 << 30;
@@ -161,6 +170,10 @@ struct Process {
     commit: usize,
     shared_commit: usize,
     faults: u32,
+    /// Those since the look before.
+    new_faults: u32,
+    /// Its count of refused commits, as last heard.
+    refused: u64,
     /// Hard maximum in force, 0 for none.
     cap: usize,
     /// The minimum in force.
@@ -574,8 +587,50 @@ fn drain(
     Some(urgent)
 }
 
+/// The maximum of each process, given `(resident bytes, hungry)`: a hungry one fills its maximum
+/// and faults. The sum stays within `limit`.
+///
+/// Linux takes pages from whoever has not used them, whichever process has them. A maximum in
+/// proportion to what each one has would keep a small process small for ever once the limit is
+/// reached: it could only page itself out. So room for the hungry comes from those at rest and, when
+/// there are not enough of them, from the hungry that have more than an equal part.
+fn shares(limit: usize, all: &[(usize, bool)]) -> Vec<usize> {
+    let part = |of: usize, x: usize, y: usize| (of as u128 * x as u128 / y.max(1) as u128) as usize;
+    let sum: usize = all.iter().map(|p| p.0).sum();
+    let sizes: Vec<usize> = all
+        .iter()
+        .map(|p| part(p.0, limit, sum.max(limit)))
+        .collect();
+    let free = limit - sizes.iter().sum::<usize>().min(limit);
+    let n = all.len().max(1);
+    let give = limit / 16;
+    let even = || sizes.iter().map(|s| s + free / n).collect();
+    if free >= give || !all.iter().any(|p| p.1) {
+        return even();
+    }
+    let need = give - free;
+    let resting: usize = (0..all.len())
+        .filter(|&i| !all[i].1)
+        .map(|i| sizes[i])
+        .sum();
+    let gives = |i: usize| !all[i].1 || resting < 2 * need && sizes[i] > limit / n;
+    let from: usize = (0..all.len()).filter(|&i| gives(i)).map(|i| sizes[i]).sum();
+    let takers = (0..all.len()).filter(|&i| !gives(i)).count();
+    if takers == 0 || from < need {
+        return even();
+    }
+    (0..all.len())
+        .map(|i| match gives(i) {
+            true => sizes[i] - part(need, sizes[i], from),
+            false => sizes[i] + give / takers,
+        })
+        .collect()
+}
+
 struct Monitor {
     job: HANDLE,
+    /// The last kill of `rescue`.
+    rescued: Option<Instant>,
     port: HANDLE,
     group: Cgroup,
     processes: BTreeMap<u32, Process>,
@@ -646,6 +701,8 @@ impl Monitor {
                     commit: 0,
                     shared_commit: 0,
                     faults: 0,
+                    new_faults: 0,
+                    refused: 0,
                     cap: 0,
                     floor: MIN_WS,
                     trimmed: false,
@@ -669,6 +726,7 @@ impl Monitor {
             peak = peak.max(c.PeakWorkingSetSize);
             p.commit = c.PrivateUsage;
             p.shared_commit = c.SharedCommitUsage as usize;
+            p.new_faults = c.PageFaultCount.wrapping_sub(p.faults);
             p.faults = c.PageFaultCount;
         }
         let private: usize = self.processes.values().map(|p| p.private).sum();
@@ -706,16 +764,24 @@ impl Monitor {
             return;
         }
         self.rebalance = false;
+        let sizes: Vec<(usize, bool)> = self
+            .processes
+            .values()
+            .map(|p| {
+                let ws = p.private + p.shared;
+                let full = p.cap == 0 || ws + p.cap / 8 >= p.cap;
+                (ws, full && p.new_faults >= HUNGRY)
+            })
+            .collect();
+        let caps = match limit {
+            0 => vec![0; n],
+            _ => shares(limit, &sizes),
+        };
         let mut wanted: Vec<(u32, usize, usize)> = self
             .processes
-            .iter()
-            .map(|(&pid, p)| {
-                let ws = p.private + p.shared;
-                let cap = match limit {
-                    0 => 0,
-                    _ if all <= limit => ws + (limit - all) / n,
-                    _ => (ws as u128 * limit as u128 / all as u128) as usize,
-                };
+            .keys()
+            .zip(sizes.iter().zip(caps))
+            .map(|(&pid, (&(ws, _), cap))| {
                 let floor = match reserve {
                     0 => MIN_WS,
                     r => ((ws as u128 * r as u128 / all.max(1) as u128) as usize).max(MIN_WS),
@@ -913,10 +979,16 @@ impl Monitor {
             p.suspended = unsafe { NtSuspendProcess(p.handle) } >= 0;
             return;
         }
-        self.held = all
+        let held = all
             .iter()
             .find(|p| p.0 == pid)
             .map_or(used, |v| used - v.1.min(used));
+        self.held = held;
+        self.kill(pid, killed);
+    }
+
+    /// SIGKILL to one process.
+    fn kill(&mut self, pid: u32, killed: &mut impl FnMut()) {
         let Some(p) = self.processes.remove(&pid) else {
             return;
         };
@@ -933,6 +1005,50 @@ impl Monitor {
         self.now.kills += 1;
         self.rebalance = true;
         killed();
+    }
+
+    /// Windows refused memory to a process (`charge::starved`). One that reached what a single
+    /// process may commit is the one to end, since no other can give it room. Otherwise the machine
+    /// is out of memory, and as when Linux is, the process of highest badness goes.
+    fn rescue(&mut self, killed: &mut impl FnMut()) {
+        let mut asking = Vec::new();
+        for (&pid, p) in self.processes.iter_mut().filter(|p| p.1.account != 0) {
+            let at = p.account + offset_of!(Account, refused);
+            if let Some(n) = read_u64(p.handle, at).filter(|&n| n != p.refused) {
+                p.refused = n;
+                asking.push(pid);
+            }
+        }
+        // Who asked before the last kill was over asks again if that did not make room for it.
+        let just = self.rescued.is_some_and(|t| t.elapsed() < AFTER_A_KILL);
+        if asking.is_empty() || just {
+            return;
+        }
+        let most = most_of_one(self.job).saturating_sub(64 << 20);
+        let full = asking.iter().find(|p| self.processes[p].commit >= most);
+        let victim = full.copied().or_else(|| {
+            let machine = i128::from(machine_memory());
+            self.processes
+                .iter()
+                .filter_map(|(&pid, p)| {
+                    let adj = self.adj_of(pid);
+                    let badness = p.commit as i128 + i128::from(adj) * machine / 1000;
+                    (adj > -1000).then_some((badness, pid))
+                })
+                .max()
+                .map(|v| v.1)
+        });
+        self.now.ooms += 1;
+        if let Some(pid) = victim {
+            self.kill(pid, killed);
+            self.rescued = Some(Instant::now());
+        }
+        for p in asking.iter().filter_map(|p| self.processes.get(p)) {
+            if !p.ack.is_null() {
+                // SAFETY: our copy of its event.
+                unsafe { SetEvent(p.ack) };
+            }
+        }
     }
 
     fn resume(&mut self) {
@@ -1055,6 +1171,7 @@ pub fn wait(
     };
     let mut m = Monitor {
         job,
+        rescued: None,
         port,
         group,
         processes: BTreeMap::new(),
@@ -1080,6 +1197,7 @@ pub fn wait(
         )
     };
     let mut reloaded = Instant::now();
+    let mut woken = false;
     loop {
         if !m.group.idle() {
             m.look();
@@ -1090,6 +1208,13 @@ pub fn wait(
         } else {
             // `memory.peak` is there without a limit too.
             m.look();
+            if woken {
+                m.hear();
+                m.answer();
+            }
+        }
+        if woken {
+            m.rescue(&mut killed);
         }
         m.report();
         // A wait of a few milliseconds is only that short on a high resolution timer.
@@ -1103,7 +1228,7 @@ pub fn wait(
                 // A process that waits to be heard does not wait out the pause.
                 let all = [process, timer, wake_event()];
                 let count = if all[2].is_null() { 2 } else { 3 };
-                WaitForMultipleObjects(count, all.as_ptr(), 0, INFINITE);
+                woken = WaitForMultipleObjects(count, all.as_ptr(), 0, INFINITE) == 2;
             } else {
                 WaitForSingleObject(process, wait);
             }
@@ -1145,9 +1270,69 @@ pub fn wait(
     }
 }
 
+/// The most one process of the Job may commit.
+fn most_of_one(job: HANDLE) -> usize {
+    // SAFETY: plain data of the size passed, filled in by the call.
+    unsafe {
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        let ok = QueryInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw mut l).cast(),
+            size_of_val(&l) as u32,
+            std::ptr::null_mut(),
+        );
+        let bound = l.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0;
+        if ok != 0 && bound {
+            l.ProcessMemoryLimit
+        } else {
+            usize::MAX
+        }
+    }
+}
+
+fn machine_memory() -> u64 {
+    // SAFETY: the struct carries its size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of_val(&m) as u32;
+        GlobalMemoryStatusEx(&mut m);
+        m.ullTotalPhys
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_comes_from_who_rests() {
+        const M: usize = 1 << 20;
+        // Below the limit each one can grow.
+        assert_eq!(
+            shares(160 * M, &[(60 * M, true), (20 * M, false)]),
+            [100 * M, 60 * M]
+        );
+        // At the limit a new process grows, from the first look on, at the cost of the one at rest.
+        let mut all = [(159 * M, false), (M, true)];
+        for _ in 0..8 {
+            let caps = shares(160 * M, &all);
+            assert!(caps.iter().sum::<usize>() <= 160 * M);
+            assert!(caps[1] >= all[1].0 + 9 * M, "{caps:?}");
+            all = [(caps[0], false), (caps[1], true)];
+        }
+        // All of them hungry: towards equal parts, and no further.
+        let mut all = [(150 * M, true), (10 * M, true)];
+        for _ in 0..40 {
+            let caps = shares(160 * M, &all);
+            assert!(caps.iter().sum::<usize>() <= 160 * M);
+            all = [(caps[0], true), (caps[1], true)];
+        }
+        assert!(all[0].0.abs_diff(all[1].0) <= 20 * M, "{all:?}");
+        // More than the limit, as when it is lowered.
+        let caps = shares(100 * M, &[(300 * M, false), (100 * M, false)]);
+        assert_eq!(caps, [75 * M, 25 * M]);
+    }
 
     fn group(items: &[(&str, &str)]) -> Cgroup {
         Cgroup::parse(
