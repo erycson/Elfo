@@ -265,7 +265,8 @@ pub fn sync() {
 
 /// Windows refused memory this process had mapped and now touches. Linux calls the OOM killer then,
 /// and who asked goes on once there is room, unless it was the one killed. Asks for that until
-/// `again` gets the memory. False: there was none in the time given, or nobody to ask.
+/// `again` gets the memory. False: there was none in the time given, or nobody to ask. With
+/// `--oom-kill-disable` it waits for as long as it takes, as on Linux.
 pub fn starved(again: impl Fn() -> bool) -> bool {
     /// More than a kill takes, and the end of a wait that would have none.
     const PATIENCE: Duration = Duration::from_secs(5);
@@ -278,9 +279,10 @@ pub fn starved(again: impl Fn() -> bool) -> bool {
     if !crate::limits::reach_oom_killer() {
         return false;
     }
+    let waits = crate::limits::get("oom_kill_disable").is_some_and(|v| v == "true");
     let wake = WAKE.load(SeqCst) as HANDLE;
     let ack = ACCOUNT.ack.load(SeqCst) as HANDLE;
-    while Instant::now() < until {
+    while waits || Instant::now() < until {
         ACCOUNT.refused.fetch_add(1, SeqCst);
         // The answer comes after the kill; 200 ms if it is lost.
         let timeout = -2_000_000i64;

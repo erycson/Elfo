@@ -865,8 +865,9 @@ impl Monitor {
         }
     }
 
-    /// Resident plus swapped bytes of each process: `(pid, private, shared)`. `None` while the
-    /// committed memory alone cannot pass `bound`.
+    /// Resident plus swapped bytes of each process: `(pid, private, shared)`. `None` when
+    /// it is too soon to look again. What is resident is enough while the committed memory cannot pass
+    /// `bound`.
     fn charged(&mut self, bound: usize) -> Option<Vec<(u32, usize, usize)>> {
         let most_shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
         let committed: usize = self.processes.values().map(|p| p.commit).sum();
@@ -884,8 +885,8 @@ impl Monitor {
             .unwrap_or(0);
         let ceiling = committed.saturating_add(shared_commit.max(most_shared));
         if ceiling <= bound.min(self.group.memory) || (ceiling <= bound && !trimmed) {
-            self.now.swap = 0;
-            return None;
+            let resident = |(&pid, p): (&u32, &Process)| (pid, p.private, p.shared);
+            return Some(self.processes.iter().map(resident).collect());
         }
         if Instant::now() < self.scan_after {
             return None;
@@ -932,14 +933,11 @@ impl Monitor {
             .and_then(|f| std::fs::read_to_string(f.join("elfo-tmpfs")).ok())
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
-        let all = self
-            .charged(bound.saturating_sub(tmpfs))
-            .unwrap_or_else(|| {
-                self.processes
-                    .iter()
-                    .map(|(&pid, p)| (pid, p.private, p.shared))
-                    .collect()
-            });
+        // Not a time to look. What is resident says nothing of the sum, since the limit bounds it:
+        // taken for the sum, it would let those that wait go on.
+        let Some(all) = self.charged(bound.saturating_sub(tmpfs)) else {
+            return;
+        };
         let private: usize = all.iter().map(|p| p.1).sum();
         // What is mapped of the tmpfs files is already in the shared pages.
         let shared = all.iter().map(|p| p.2).max().unwrap_or(0).max(tmpfs);
@@ -1026,6 +1024,10 @@ impl Monitor {
         }
         let most = most_of_one(self.job).saturating_sub(64 << 20);
         let full = asking.iter().find(|p| self.processes[p].commit >= most);
+        // Nobody but the asker can make room: with the OOM killer disabled it waits for that.
+        if full.is_some() && self.group.no_kill {
+            return;
+        }
         let victim = full.copied().or_else(|| {
             let machine = i128::from(machine_memory());
             self.processes
@@ -1304,6 +1306,79 @@ fn machine_memory() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Between two looks at what is swapped out, the resident memory alone is always under the
+    /// limit: that must not let go on who waits at it.
+    #[test]
+    fn who_waits_at_the_limit_goes_on_only_with_room() {
+        use std::os::windows::{io::IntoRawHandle, process::CommandExt};
+        const NO_WINDOW: u32 = 0x0800_0000;
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "set /p x="])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .creation_flags(NO_WINDOW)
+            .spawn();
+        let mut child = child.expect("start a process");
+        let handle = std::os::windows::io::AsHandle::as_handle(&child)
+            .try_clone_to_owned()
+            .expect("copy the handle");
+        let pid = child.id();
+        let process = Process {
+            handle: handle.into_raw_handle(),
+            private: 40 << 20,
+            shared: 0,
+            commit: 120 << 20,
+            shared_commit: 0,
+            faults: 0,
+            new_faults: 0,
+            refused: 0,
+            cap: 50 << 20,
+            floor: MIN_WS,
+            trimmed: true,
+            seen: BTreeMap::new(),
+            account: 0,
+            ack: std::ptr::null_mut(),
+            read: 0,
+            answered: 0,
+            scanned: Some((0, 60 << 20, 0)),
+            suspended: false,
+        };
+        let limits = ["memory", "memswap"].map(|k| (k.to_string(), (50 << 20).to_string()));
+        let mut kv: BTreeMap<String, String> = limits.into();
+        kv.insert("oom_kill_disable".to_string(), "true".to_string());
+        let mut m = Monitor {
+            job: std::ptr::null_mut(),
+            rescued: None,
+            port: std::ptr::null_mut(),
+            group: Cgroup::parse(&kv),
+            processes: BTreeMap::from([(pid, process)]),
+            folder: None,
+            known: 0,
+            id: 0,
+            stamp: None,
+            rebalance: false,
+            scan_after: Instant::now(),
+            now: Report::default(),
+            held: 0,
+            reported: Report::default(),
+            calm: 0,
+            last: (0, 0, 0),
+        };
+        let mut killed = || panic!("the OOM killer is disabled");
+        m.check(&mut killed);
+        assert!(m.processes[&pid].suspended, "over the limit it waits");
+        m.scan_after = Instant::now() + Duration::from_secs(3600);
+        m.check(&mut killed);
+        assert!(m.processes[&pid].suspended, "it was not looked at again");
+        m.scan_after = Instant::now();
+        m.processes.get_mut(&pid).expect("listed").scanned = Some((0, 30 << 20, 0));
+        m.check(&mut killed);
+        // The resident memory is what counts then: 40 MB.
+        assert!(!m.processes[&pid].suspended, "there is room again");
+        child.kill().expect("end the process");
+        child.wait().expect("wait for its end");
+    }
 
     #[test]
     fn room_comes_from_who_rests() {
