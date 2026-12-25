@@ -81,3 +81,13 @@ fn zombies_and_a_users_threads_are_tasks() {
                     fork -1 11\nthread 11\nthread 0\n";
     assert_eq!(stdout, expected);
 }
+
+#[test]
+fn a_udev_monitor_opens_and_hears_nothing() {
+    let (out, _) = output("musl/uevent", &[], &[]);
+    assert_eq!(
+        out,
+        "filter=0\nbind=0\nname=0 family=16 pid=1\npasscred=0\nrcvbuf=0\nmember=0\npoll=0\n\
+         epoll=0\nrecv=-1 EAGAIN\n"
+    );
+}

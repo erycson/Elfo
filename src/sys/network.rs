@@ -1,6 +1,7 @@
 //! Socket syscalls: they read and write the guest's structures.
 
 use super::errno::*;
+use crate::files::netlink::AF_NETLINK;
 use crate::files::socket::{
     AF_UNIX, MSG_TRUNC, SOCK_DGRAM, SOCK_SEQPACKET, SOCK_STREAM, Socket, sctp,
 };
@@ -12,6 +13,7 @@ const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 const MAX_ADDRESS: u64 = 128;
 const UIO_MAXIOV: u64 = 1024;
+const NETLINK_KOBJECT_UEVENT: u32 = 15;
 const MAX_MESSAGE: u64 = 1 << 24;
 const SOL_SOCKET: u32 = 1;
 const SCM_RIGHTS: u32 = 1;
@@ -75,11 +77,17 @@ fn install(s: Socket, flags: u64) -> i64 {
 
 pub fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     let flags = kind & (SOCK_NONBLOCK | SOCK_CLOEXEC);
-    let s = Socket::new(
-        domain as u16,
-        (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC)) as u32,
-        protocol as u32,
-    );
+    let kind_only = (kind & !(SOCK_NONBLOCK | SOCK_CLOEXEC)) as u32;
+    let s = if domain as u16 == AF_NETLINK && protocol as u32 == NETLINK_KOBJECT_UEVENT {
+        // The udev monitor: a container may open it and hears nothing on it. It is a netlink
+        // socket that nothing is ever queued on.
+        Socket::new(AF_NETLINK, kind_only, 0).map(|mut s| {
+            s.protocol = NETLINK_KOBJECT_UEVENT;
+            s
+        })
+    } else {
+        Socket::new(domain as u16, kind_only, protocol as u32)
+    };
     ret(s, |s| install(s, flags))
 }
 
@@ -585,6 +593,14 @@ pub fn setsockopt(fd: u64, level: u64, name: u64, value: u64, len: u64) -> i64 {
         }
         if len != 0 && value == 0 {
             return Err(-EFAULT);
+        }
+        // SO_ATTACH_FILTER and SO_DETACH_FILTER of the udev monitor: there is nothing to filter.
+        if s.protocol == NETLINK_KOBJECT_UEVENT
+            && s.domain == AF_NETLINK
+            && level == u64::from(SOL_SOCKET)
+            && matches!(name, 26 | 27)
+        {
+            return Ok(());
         }
         // SAFETY: guest value.
         s.setsockopt(level as u32, name as u32, unsafe { bytes(value, len) })
