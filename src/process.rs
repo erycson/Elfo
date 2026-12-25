@@ -530,6 +530,7 @@ fn exit_code(f: &Child) -> Option<u32> {
     let mut code = 0;
     // SAFETY: terminated process.
     unsafe { GetExitCodeProcess(f.process as HANDLE, &mut code) };
+    crate::trace!("process {} was killed: 0x{code:x}", f.virt);
     Some(code)
 }
 

@@ -2721,6 +2721,26 @@ pub fn with_disk_loose<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T
     r
 }
 
+/// Where an address is, for the trace: the name of its region and the offset in the file.
+pub fn place(addr: u64) -> String {
+    let Some(g) = outside_lock() else {
+        return String::new();
+    };
+    let Some((start, r)) = g
+        .as_ref()
+        .and_then(|st| st.vmas.range(..=addr).next_back())
+        .filter(|(_, r)| addr < r.end)
+    else {
+        return "unmapped".into();
+    };
+    let off = match &r.obj {
+        Obj::File(m) => m.off,
+        Obj::Anon(Some(c)) => c.off,
+        Obj::Anon(None) | Obj::Closed => 0,
+    };
+    format!("{}+{:#x}", r.name, addr - start + off)
+}
+
 /// Text in the /proc/self/maps format.
 pub fn maps_text() -> String {
     let g = lock();

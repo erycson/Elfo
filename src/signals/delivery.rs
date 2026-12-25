@@ -189,6 +189,19 @@ fn keep(ctx: &CONTEXT) {
 /// blocked signal on a fault kills the process, as on Linux.
 pub fn fail(ctx: &mut CONTEXT, info: Info) {
     let action = super::action(info.signal);
+    crate::trace!(
+        "{}.{} fault: signal {} code {} at {:#x} ({}), rsp {:#x}, rbp {:#x}, value {:#x}, handler {:#x}",
+        crate::tree::my(),
+        threads::gettid(),
+        info.signal,
+        info.code,
+        ctx.Rip,
+        crate::mm::place(ctx.Rip),
+        ctx.Rsp,
+        ctx.Rbp,
+        info.value,
+        action[0]
+    );
     if action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0 {
         crate::trace!(
             "{} {} dies of signal {} at rip 0x{:x} rsp 0x{:x}, address 0x{:x}: {}",
