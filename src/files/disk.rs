@@ -668,7 +668,10 @@ fn create_link_native(path: &Path, target: &str, limit: &Path) -> io::Result<boo
         return Ok(false);
     }
     // Refused without Developer Mode or the link privilege: the LX format needs neither.
-    Ok(crate::hostfs::symlink_native(path, &win, crate::hostfs::is_dir(&real)).is_ok())
+    let dir = crate::hostfs::is_dir(&real);
+    let made = crate::hostfs::symlink_native(path, &win, dir);
+    crate::trace!("native link to {win} (a directory: {dir}): {made:?}");
+    Ok(made.is_ok())
 }
 
 /// Print name (the text) of a native link: Linux `readlink`.

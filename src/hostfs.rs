@@ -731,6 +731,9 @@ pub fn open_by_id(near: &File, id: i64) -> Option<File> {
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
         )
     };
+    if h == INVALID_HANDLE_VALUE {
+        crate::trace!("open by file id: {}", io::Error::last_os_error());
+    }
     // SAFETY: the handle just opened, owned by the File from here.
     (h != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(h.cast()) })
 }
@@ -747,7 +750,11 @@ fn final_name(file: &File) -> Option<String> {
             0,
         )
     } as usize;
-    (n != 0 && n < buf.len()).then(|| String::from_utf16_lossy(&buf[..n]))
+    if n == 0 || n >= buf.len() {
+        crate::trace!("no name for a handle: {}", io::Error::last_os_error());
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// Names of folders once resolved, `(folder, way of naming, name)`.
@@ -991,7 +998,12 @@ fn move_new(a: &Path, b: &Path) -> io::Result<()> {
 
 pub fn hard_link<A: AsRef<Path>, B: AsRef<Path>>(a: A, b: B) -> io::Result<()> {
     let (a, b) = (a.as_ref(), b.as_ref());
-    direct(reach(a) && reach(b), || std::fs::hard_link(a, b)).unwrap_or_else(|| two(OP_LINK, a, b))
+    let r = direct(reach(a) && reach(b), || std::fs::hard_link(a, b))
+        .unwrap_or_else(|| two(OP_LINK, a, b));
+    if let Err(e) = &r {
+        crate::trace!("second name for {}: {e}", a.display());
+    }
+    r
 }
 
 /// Native symbolic link (the target is Windows text, relative to the link).

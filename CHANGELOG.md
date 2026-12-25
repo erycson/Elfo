@@ -10,6 +10,9 @@ All notable changes to this project are written here. The format follows
 
 - `LOADER_TRACE=calls`: each process says at its end how many times it made each system call and how long
   they took, and the requests it made to the loader outside the sandbox.
+- `LOADER_TRACE` tells the Windows version, the account, the processor state and the volume Elfo
+  runs on, and why Windows refused to rename, link or name a file. A fault in Elfo itself is always
+  reported, with the place it happened in.
 
 ### Changed
 
