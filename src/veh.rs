@@ -9,11 +9,13 @@ use crate::sites::Sites;
 use crate::{fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
 use std::arch::asm;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, RwLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -288,9 +290,15 @@ fn settle(ctx: &mut CONTEXT) {
 fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     if threads::in_module(ctx.Rip) {
         crate::trace!(
-            "fault in the loader or in Windows at rip 0x{:x}, address 0x{address:x}: {}",
+            "fault in the loader or in Windows (process {}) at rip 0x{:x}, address 0x{address:x}: \
+             {}; copy of 0x{:x} bytes from 0x{:x} to 0x{:x}; {}",
+            std::process::id(),
             ctx.Rip,
-            crate::mm::describe(address)
+            crate::mm::describe(address),
+            ctx.R8,
+            ctx.Rdx,
+            ctx.Rcx,
+            callers(ctx)
         );
         return CONTINUE_SEARCH;
     }
@@ -300,6 +308,56 @@ fn fail(ctx: &mut CONTEXT, signal: u32, code: i32, address: u64) -> i32 {
     info.value = address;
     delivery::fail(ctx, info);
     CONTINUE_EXECUTION
+}
+
+/// The loader's functions the thread of `ctx` was in, innermost first, as offsets in its image.
+fn callers(ctx: &CONTEXT) -> String {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void) -> *mut c_void;
+        fn RtlVirtualUnwind(
+            kind: u32,
+            base: u64,
+            pc: u64,
+            entry: *mut c_void,
+            ctx: *mut CONTEXT,
+            data: *mut *mut c_void,
+            frame: *mut u64,
+            pointers: *mut c_void,
+        ) -> *mut c_void;
+    }
+    // The stack may be the broken part: a fault in here ends the walk of the next one.
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.swap(true, Ordering::Relaxed) {
+        return String::from("callers not known");
+    }
+    let mut at = *ctx;
+    // SAFETY: the base of the program itself.
+    let own = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
+    let mut text = String::from("callers");
+    for _ in 0..40 {
+        let mut base = 0;
+        // SAFETY: walks the thread's own live stack by the unwind tables of the modules on it; it
+        // stops where there are none (guest code, the end of the stack).
+        unsafe {
+            let entry = RtlLookupFunctionEntry(at.Rip, &mut base, std::ptr::null_mut());
+            if at.Rip == 0 || base == 0 || !threads::in_module(at.Rip) {
+                break;
+            }
+            if base == own {
+                text += &format!(" +0x{:x}", at.Rip - base);
+            }
+            if entry.is_null() {
+                at.Rip = *(at.Rsp as *const u64);
+                at.Rsp += 8;
+                continue;
+            }
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+            let null = std::ptr::null_mut();
+            RtlVirtualUnwind(0, base, at.Rip, entry, &mut at, &mut data, &mut frame, null);
+        }
+    }
+    text
 }
 
 /// Runs the effect of a rewritten site and positions Rip right after the original instruction.
