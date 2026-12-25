@@ -85,6 +85,8 @@ All notable changes to this project are written here. The format follows
 - What `exec` and the health check start leads a session and a process group of its own, as in
   Docker. It shared those of the container's program, so a signal to its own group (`kill 0`) also
   reached the program's processes.
+- A program that generates code no longer leaves memory behind each time it unmaps some: the copies
+  the loader runs in place of a page it cannot prove are used again instead of staying until `execve`.
 - Code is no longer patched by mistake after a `switch` whose index is moved before its table is read:
   the loader took entries of the next table as well, and with them bytes in the middle of
   instructions for instructions (found in `libLLVM`).

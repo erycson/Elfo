@@ -261,6 +261,14 @@ pub fn made(copy: Moved) {
     all.insert(first.at, copy.origins);
 }
 
+/// The copy that starts at `at` is not to be entered again.
+pub fn gone(at: u64) {
+    let mut all = COPIES.write().expect("copies poisoned");
+    for o in all.remove(&at).into_iter().flatten() {
+        crate::veh::remove_site(o.at);
+    }
+}
+
 /// execve: none is left.
 pub fn forget() {
     COPIES.write().expect("copies poisoned").clear();

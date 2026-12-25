@@ -16,3 +16,24 @@ fn generated_code() {
         );
     }
 }
+
+#[test]
+fn the_copy_of_code_goes_with_its_mapping() {
+    let trace = [("LOADER_TRACE", "1")];
+    let out = run_loader(&fixture("musl/jit"), &["unmapped"], &trace);
+    let text = String::from_utf8_lossy(&out.stderr);
+    // Two in each mapping: from its start, and from where its `syscall` returns to.
+    let copies: Vec<&str> = (text.lines())
+        .filter_map(|l| l.split_once("runs in a copy at ").map(|(_, at)| at))
+        .collect();
+    let mut places = copies.clone();
+    places.sort_unstable();
+    places.dedup();
+    assert!(
+        out.status.success() && copies.len() >= 300 && places.len() <= 2,
+        "{:?}, {} copies at {} places",
+        out.status.code(),
+        copies.len(),
+        places.len()
+    );
+}

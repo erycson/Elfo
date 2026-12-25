@@ -31,7 +31,22 @@ static void *other(void *p) {
     return 0;
 }
 
-int main(void) {
+// jmp +2; <0F 05, a constant>; mov eax, 39; syscall; ret: over and over, each time in new memory.
+static int unmapped(long pid) {
+    unsigned char c[] = {0xeb, 2, 0x0f, 0x05, 0xb8, 39, 0, 0, 0, 0x0f, 0x05, 0xc3};
+    int ok = 1;
+    for (int i = 0; i < 300; i++) {
+        unsigned char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        memcpy(m, c, sizeof c);
+        ok &= mprotect(m, 4096, PROT_READ | PROT_EXEC) == 0 && ((fn)m)() == pid;
+        ok &= m[2] == 0x0f && m[3] == 0x05;
+        munmap(m, 4096);
+    }
+    return check("unmapped", ok);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) return unmapped(getpid());
     int errors = 0;
     long pid = getpid(), uid = getuid();
 

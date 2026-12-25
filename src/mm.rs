@@ -270,6 +270,10 @@ struct State {
     gates: BTreeMap<u64, Gate>,
     /// What is left of the last block taken for copies of code.
     room: (u64, u64),
+    /// The copies made of the code of each page, start and length, and the ones of pages that are
+    /// gone, to be used again.
+    copied: BTreeMap<u64, Vec<(u64, u64)>>,
+    spare: Vec<(u64, u64)>,
     /// How many times something arrived at each page with a gate, while tracing.
     arrivals: BTreeMap<u64, u64>,
     /// Loaded images the next execve may take over, as long as nothing here touches them.
@@ -809,6 +813,12 @@ fn forget_points(st: &mut State, a: u64, b: u64) {
         veh::remove_site(p);
     }
     drop_gates(st, a, b);
+    // No thread may be in code that is unmapped, nor in a copy of it.
+    let gone: Vec<u64> = st.copied.range(a..b).map(|(&p, _)| p).collect();
+    for (at, len) in gone.iter().flat_map(|p| st.copied.remove(p)).flatten() {
+        arrive::gone(at);
+        st.spare.push((at, len));
+    }
 }
 
 /// Puts back the bytes the program wrote. The touched page becomes writable.
@@ -1134,9 +1144,15 @@ fn prove(st: &mut State, page: u64, rip: u64, rsp: u64, gate: &mut Gate) -> Opti
     (!found[&rip].site).then_some(Fault::Step(rip, rsp))
 }
 
-/// `len` writable bytes near `page`: of the last block taken for copies while it has room, or of a
-/// new one. They are taken once `room` moves past them.
+/// `len` writable bytes near `page`: those of a copy no longer needed, of the last block taken for
+/// copies while it has room, or of a new one. They are taken once `room` or `spare` leaves them out.
 fn room_for_copy(st: &mut State, page: u64, len: u64) -> Option<u64> {
+    let fits = |&(at, size): &(u64, u64)| size == len && rewrite::in_range(at, &[page]);
+    if let Some(k) = st.spare.iter().position(fits) {
+        let (at, _) = st.spare.swap_remove(k);
+        section::protect(at, len, PAGE_READWRITE).ok()?;
+        return Some(at);
+    }
     let (at, end) = st.room;
     if end - at >= len && rewrite::in_range(at, &[page]) {
         return Some(at);
@@ -1158,8 +1174,8 @@ fn room_for_copy(st: &mut State, page: u64, len: u64) -> Option<u64> {
 }
 
 /// Puts a copy of `found`, or of its instruction at `rip` alone, near `page`; returns where to
-/// enter it. The copies stay until the next execve: some thread may be in them, and the frames of
-/// its signals name their addresses.
+/// enter it. The copies stay until the page is unmapped: some thread may be in them, and the frames
+/// of its signals name their addresses.
 fn copy_code(
     st: &mut State,
     page: u64,
@@ -1174,11 +1190,19 @@ fn copy_code(
         let alone = BTreeMap::from([(rip, found[&rip])]);
         arrive::moved(&alone, rip, at)
     });
-    let copy = copy.filter(|c| c.code.len() as u64 <= len)?;
+    let Some(copy) = copy.filter(|c| c.code.len() as u64 <= len) else {
+        if at != st.room.0 {
+            st.spare.push((at, len));
+        }
+        return None;
+    };
     // SAFETY: the block just committed, long enough.
     unsafe { crate::mem::slice_mut(at, copy.code.len()) }.copy_from_slice(&copy.code);
     section::protect(at, len, PAGE_EXECUTE_READ).ok()?;
-    st.room = (at + len, st.room.1);
+    if at == st.room.0 {
+        st.room.0 += len;
+    }
+    st.copied.entry(page).or_default().push((at, len));
     let entry = copy.entry;
     veh::add_sites(copy.sites.clone());
     arrive::made(copy);
@@ -1277,6 +1301,8 @@ pub fn init() -> Result<(), String> {
         jit: BTreeSet::new(),
         gates: BTreeMap::new(),
         room: (0, 0),
+        copied: BTreeMap::new(),
+        spare: Vec::new(),
         arrivals: BTreeMap::new(),
         images: Vec::new(),
     };
@@ -1310,6 +1336,8 @@ pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
             gate.copies.clear();
         }
         st.room = (0, 0);
+        st.copied.clear();
+        st.spare.clear();
         arrive::forget();
         let base = st.heap_base;
         allocate_anon(st, base, HEAP_RESERVE)
