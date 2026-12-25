@@ -3,7 +3,7 @@
 
 #[allow(dead_code)]
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -32,7 +32,7 @@ fn prepare(name: &str, cache: &str) -> Environment {
         .arg(&build)
         .arg("-o")
         .arg(&img)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     fs::write(
@@ -63,7 +63,7 @@ impl Environment {
             .arg("-f")
             .arg(self.tmp.join("run.yml"))
             .args(args)
-            .output()
+            .output_in_time()
             .unwrap()
     }
 
@@ -228,7 +228,7 @@ fn processes_see_what_each_other_has_pending() {
             .arg(a.tmp.join("build.yml"))
             .arg("-o")
             .arg(&img)
-            .output()
+            .output_in_time()
             .unwrap();
         assert!(b.status.success(), "{}", describe(&b));
         fs::write(a.data().join("x.sh"), ACROSS_PROCESSES).unwrap();
@@ -243,7 +243,7 @@ fn processes_see_what_each_other_has_pending() {
             .arg("-f")
             .arg(a.tmp.join("run.yml"))
             .arg("/data/x.sh")
-            .output()
+            .output_in_time()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{}", describe(&o));
     }

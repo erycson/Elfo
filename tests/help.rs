@@ -1,9 +1,11 @@
+mod common;
+use common::InTime;
 use std::process::Command;
 
 fn elfo(args: &[&str]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(args)
-        .output()
+        .output_in_time()
         .expect("run elfo");
     (
         out.status.code().expect("exit code"),

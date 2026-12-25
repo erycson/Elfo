@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -74,7 +74,7 @@ fn cap_sys_ptrace_reaches_into_all() {
             .args(args)
             .env("ELFO_HOME", &home)
             .stdin(Stdio::null())
-            .output()
+            .output_in_time()
             .expect("run the loader")
     };
     let built = elfo(&["build", "-t", "a:1", ctx.to_str().expect("utf8")]);

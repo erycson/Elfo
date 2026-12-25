@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::io::{BufRead, Write};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -16,35 +16,22 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_TERMINATE, TerminateProcess,
 };
 
-/// Longer than any of these takes: what goes wrong here is a container that never ends.
+/// The longest wait for a line.
 const DEADLINE: Duration = Duration::from_secs(180);
 
 fn run(name: &str, args: &[&str], more: &[(&str, &str)]) -> Output {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("elfo-forkmany-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+    let out = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .arg(fixture("musl/forkmany"))
         .args(args)
         .env("ELFO_ROOT", &root)
         .env("ELFO_TMPFS", "/tmp")
         .env("ELFO_SANDBOX", "0")
         .envs(more.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output_in_time()
         .unwrap();
-    let pid = child.id().to_string();
-    let (tell, ended) = std::sync::mpsc::channel::<()>();
-    let watch = std::thread::spawn(move || {
-        if ended.recv_timeout(DEADLINE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let kill = ["/F", "/T", "/PID", &pid];
-            let _ = Command::new("taskkill").args(kill).output();
-        }
-    });
-    let out = child.wait_with_output().unwrap();
-    drop(tell);
-    watch.join().unwrap();
     std::fs::remove_dir_all(&root).ok();
     out
 }
@@ -147,7 +134,7 @@ fn handles_of_the_files(name: &str, more: &[(&str, &str)]) {
         .envs(more.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .unwrap();
     let out = child.stdout.take().unwrap();
     let (tell, told) = std::sync::mpsc::channel();
@@ -247,7 +234,7 @@ fn killed_holding(how: &str, who: &str, sandbox: &str) {
         .env("ELFO_COMMON_KB", "1024")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .unwrap();
     let out = child.stdout.take().unwrap();
     let mut told = child.stdin.take().unwrap();

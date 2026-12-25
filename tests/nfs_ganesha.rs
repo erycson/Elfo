@@ -2,6 +2,7 @@
 //! `fixtures/nfs-server` describes. Skipped without Docker.
 
 mod common;
+use common::InTime;
 #[path = "common/ganesha.rs"]
 mod ganesha;
 
@@ -266,7 +267,9 @@ fn kerberos_with_a_certificate() {
             "echo sealed > /n/pk/f && cat /n/pk/f",
         ];
         // Without the certificate the stale key is refused.
-        let o = command(&home, &args).output().expect("run the loader");
+        let o = command(&home, &args)
+            .output_in_time()
+            .expect("run the loader");
         assert!(!o.status.success(), "{kind}: mounted with a stale key");
         std::fs::write(
             home.join("krb5.conf"),
@@ -332,7 +335,9 @@ fn kerberos_volumes() {
                 server.sh("mkdir /export/udp");
                 sealed_volume(&home, name, &format!("{version},sec={sec}"));
                 let args = ["run", "--rm", "-v", "udp:/n", "bb:1", "true"];
-                let o = command(&home, &args).output().expect("run the loader");
+                let o = command(&home, &args)
+                    .output_in_time()
+                    .expect("run the loader");
                 let why = String::from_utf8_lossy(&o.stderr);
                 assert!(!o.status.success(), "{case}: mounted");
                 assert!(why.contains("failed to mount"), "{case}: {why}");
@@ -407,7 +412,9 @@ fn kerberos_volumes() {
         sealed_volume(&home, "plain", "vers=4.2,sec=sys");
         let script = "cat /n/v42/hello 2>/dev/null || echo refused";
         let args = ["run", "--rm", "-v", "plain:/n", "bb:1", "sh", "-c", script];
-        let o = command(&home, &args).output().expect("run the loader");
+        let o = command(&home, &args)
+            .output_in_time()
+            .expect("run the loader");
         assert_ne!(
             String::from_utf8_lossy(&o.stdout),
             "from-server\n",

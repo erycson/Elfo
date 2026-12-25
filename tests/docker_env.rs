@@ -1,7 +1,7 @@
 //! The environment and the working folder of the processes of a container, as Docker gives them.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -12,7 +12,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .args(args)
         .env("ELFO_HOME", home)
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 

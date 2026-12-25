@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -52,7 +52,7 @@ fn workers_of_a_helper_are_seen_at_once() {
         Command::new(env!("CARGO_BIN_EXE_elfo"))
             .args(args)
             .current_dir(&tmp)
-            .output()
+            .output_in_time()
             .unwrap()
     };
     let built = elfo(&["build", "rootfs", "build.yml", "-o", "app.tar"]);

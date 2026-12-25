@@ -3,7 +3,7 @@
 
 #[allow(dead_code)]
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -34,7 +34,7 @@ fn prepare(name: &str, cache: &str) -> Environment {
         .arg(&build)
         .arg("-o")
         .arg(&img)
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     fs::write(
@@ -61,7 +61,7 @@ impl Environment {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        self.command(args).output().unwrap()
+        self.command(args).output_in_time().unwrap()
     }
 
     fn start(&self, args: &[&str]) -> Child {
@@ -69,7 +69,7 @@ impl Environment {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_in_time()
             .unwrap()
     }
 

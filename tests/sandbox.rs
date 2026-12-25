@@ -1,7 +1,7 @@
 //! Sandbox mode (step 5): Job Object with `ELFO_SANDBOX=1`; AppContainer by default in `run`. Uses the dynamic busybox; if it does not exist, the test is skipped.
 
 mod common;
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
 use std::path::PathBuf;
 
 fn busybox() -> Option<PathBuf> {
@@ -77,7 +77,7 @@ fn image_run_uses_appcontainer_by_default() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     std::fs::write(
@@ -93,7 +93,7 @@ fn image_run_uses_appcontainer_by_default() {
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
         .args(["sh", "-c", "echo hello-ac; exit 3"])
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
@@ -109,7 +109,7 @@ fn image_run_uses_appcontainer_by_default() {
         .args(["run", "-f"])
         .arg(tmp.join("run.yml"))
         .args(["sh", "-c", "echo hello-ac; exit 3"])
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
@@ -158,7 +158,7 @@ fn network_inside_appcontainer() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let r = std::process::Command::new(loader)
@@ -169,7 +169,7 @@ fn network_inside_appcontainer() {
             "-c",
             "B=/bin/busybox; ($B echo server-ok | $B nc -l -p 18433 -w 5 >/dev/null &); $B sleep 1; $B nc -w 3 127.0.0.1 18433",
         ])
-        .output()
+        .output_in_time()
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&r.stdout),
@@ -216,7 +216,7 @@ fn files_moved_into_a_volume_are_accessible() {
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let run = |script: &str| {
@@ -224,7 +224,7 @@ fn files_moved_into_a_volume_are_accessible() {
             .args(["run", "-f"])
             .arg(tmp.join("run.yml"))
             .args(["sh", "-c", script])
-            .output()
+            .output_in_time()
             .unwrap()
     };
     // The first run puts the ACE on the volume; what arrives after it by a rename has none.
@@ -280,7 +280,7 @@ fn files_moved_into_a_volume_are_accessible() {
     // The broker added what was missing: the capability's ACE is now on the moved file.
     let acl = std::process::Command::new("icacls")
         .arg(tmp.join("vol").join("file"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(
         String::from_utf8_lossy(&acl.stdout).contains("S-1-15-3-1024-"),

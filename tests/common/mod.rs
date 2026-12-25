@@ -1,9 +1,15 @@
 //! Helpers shared by the integration tests.
 
+#[allow(dead_code)]
+mod in_time;
+#[allow(unused_imports)]
+pub use in_time::InTime;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// Path of a fixture inside `fixtures/` (e.g. "musl/hello").
+#[allow(dead_code)]
 pub fn fixture(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
@@ -17,11 +23,12 @@ pub fn run_loader(program: &PathBuf, args: &[&str], env: &[(&str, &str)]) -> Out
         .arg(program)
         .args(args)
         .envs(env.iter().copied())
-        .output()
+        .output_in_time()
         .expect("could not run the loader")
 }
 
 /// Text of stdout and stderr together, for failure messages.
+#[allow(dead_code)]
 pub fn describe(out: &Output) -> String {
     format!(
         "status={:?}\nstdout:\n{}\nstderr:\n{}",

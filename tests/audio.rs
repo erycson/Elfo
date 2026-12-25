@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -54,7 +54,7 @@ fn run_with(
         .arg(tmp.join("build.yml"))
         .arg("-o")
         .arg(tmp.join("app.tar"))
-        .output()
+        .output_in_time()
         .unwrap();
     assert!(b.status.success(), "{}", describe(&b));
     let compose = tmp.join("run.yml");
@@ -73,7 +73,7 @@ fn run_with(
         .arg(&compose)
         .args(["sh", "-c", &format!("/bin/{name} {arguments}")])
         .envs(env)
-        .output()
+        .output_in_time()
         .unwrap();
     let text = String::from_utf8_lossy(&r.stdout).replace('\r', "");
     let all = describe(&r);
@@ -199,17 +199,17 @@ fn a_device_sent_to_another_container() {
         &["build", "-t", "snd:1", ctx.to_str().unwrap()][..],
         &["volume", "create", "meet"],
     ] {
-        let o = elfo(args).output().unwrap();
+        let o = elfo(args).output_in_time().unwrap();
         assert!(o.status.success(), "{}", describe(&o));
     }
     let meet = "meet:/meet";
     let taker = elfo(&["run", "--rm", "-v", meet, "snd:1", "/alsa", "take", "/meet"])
-        .spawn()
+        .spawn_in_time()
         .unwrap();
     let gave = elfo(&[
         "run", "--rm", "--device", "/dev/snd", "-v", meet, "snd:1", "/alsa", "give", "/meet",
     ])
-    .output()
+    .output_in_time()
     .unwrap();
     let took = taker.wait_with_output().unwrap();
     assert_eq!(

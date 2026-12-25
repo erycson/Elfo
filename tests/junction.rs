@@ -6,7 +6,7 @@ use std::os::windows::process::CommandExt;
 /// Children that must never put a console window on the screen.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -17,7 +17,7 @@ fn junction(link: &Path, target: &Path) {
         .arg(link)
         .arg(target)
         .stdout(Stdio::null())
-        .status()
+        .status_in_time()
         .expect("mklink");
     assert!(status.success(), "junction {}", link.display());
 }
@@ -28,7 +28,7 @@ fn loader(home: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
         .env("ELFO_HOME", home)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 

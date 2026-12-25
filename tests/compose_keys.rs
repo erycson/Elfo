@@ -1,7 +1,7 @@
 //! Compose service keys: interpolation, `.env`, `env_file`, names, DNS and stop settings.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -19,7 +19,7 @@ fn elfo(home: &Path, args: &[&str]) -> Output {
         .env("ELFO_HOME", home)
         .env("ELFO_TEST_OUTSIDE", "from-host")
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 

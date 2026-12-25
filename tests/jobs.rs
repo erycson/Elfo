@@ -2,39 +2,22 @@
 
 mod common;
 
-use common::{describe, fixture};
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
-
-/// Far longer than any of these takes: what goes wrong here is a wait that never ends.
-const DEADLINE: Duration = Duration::from_secs(120);
+use common::{InTime, describe, fixture};
+use std::process::{Command, Output};
 
 fn run(name: &str, args: &[&str], more: &[(&str, &str)]) -> Output {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("elfo-jobs-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+    let out = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .arg(fixture("musl/jobs"))
         .args(args)
         .env("ELFO_ROOT", &root)
         .env("ELFO_TMPFS", "/tmp")
         .env("ELFO_SANDBOX", "0")
         .envs(more.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output_in_time()
         .unwrap();
-    let pid = child.id().to_string();
-    let (tell, ended) = std::sync::mpsc::channel::<()>();
-    let watch = std::thread::spawn(move || {
-        if ended.recv_timeout(DEADLINE) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
-            let kill = ["/F", "/T", "/PID", &pid];
-            let _ = Command::new("taskkill").args(kill).output();
-        }
-    });
-    let out = child.wait_with_output().unwrap();
-    drop(tell);
-    watch.join().unwrap();
     std::fs::remove_dir_all(&root).ok();
     out
 }

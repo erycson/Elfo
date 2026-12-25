@@ -1,7 +1,7 @@
 //! Published ports, several containers on the same port, and network modes.
 
 mod common;
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ fn elfo(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
         .env("ELFO_HOME", home)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
-        .output()
+        .output_in_time()
         .expect("run the loader")
 }
 
@@ -108,7 +108,7 @@ fn published_port_reaches_from_host() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .spawn()
+        .spawn_in_time()
         .expect("run");
     let end = Instant::now() + Duration::from_secs(8);
     let mut text = String::new();
@@ -238,7 +238,7 @@ fn udp_port_is_published_and_separate_from_tcp() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()
+        .spawn_in_time()
         .expect("run");
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let end = Instant::now() + Duration::from_secs(10);
@@ -288,7 +288,7 @@ fn host_ip_limits_the_published_address() {
         .env("ELFO_HOME", &home)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .spawn()
+        .spawn_in_time()
         .expect("run");
     let end = Instant::now() + Duration::from_secs(8);
     let mut text = String::new();

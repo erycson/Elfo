@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{describe, fixture};
+use common::{InTime, describe, fixture};
 use std::process::Command;
 
 /// Runs `rounds` of the races in /tmp.
@@ -20,7 +20,7 @@ fn run(name: &str, rounds: &str, more: &[(&str, &str)]) {
         .env("ELFO_ROOT", &root)
         .env("ELFO_SANDBOX", "0")
         .envs(more.iter().copied())
-        .output()
+        .output_in_time()
         .expect("run the loader");
     std::fs::remove_dir_all(&root).ok();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
