@@ -37,6 +37,13 @@ struct Channel {
     /// count themselves as running, and the first `sendmsg` with descriptors waits for them.
     rights: [AtomicU32; 2],
     running: [AtomicU32; 2],
+    /// What each end ended with `shutdown` (1 reading, 2 writing): the end of the stream that the
+    /// other one sees is then not a close.
+    shut: [AtomicU32; 2],
+    /// Whether each end was told that the other closed with something unread: once.
+    told: [AtomicU32; 2],
+    /// Whether each end holds a message it only looked at (`MSG_PEEK`), which counts as unread.
+    peeked: [AtomicU32; 2],
     /// Marks left by processes killed in the middle of a call.
     lost: [AtomicU32; 2],
     /// pids with the end open; 0 is an end in flight (accept or `SCM_RIGHTS`).
@@ -337,6 +344,51 @@ pub fn release(c: u64, side: usize) {
     drop(ends);
     remove(&mut channel(c).owners[side], self_pid());
     clear(c);
+}
+
+/// `shutdown(how)` of end `side`, which stays open.
+pub fn shut(c: u64, side: usize, how: u32) {
+    channel(c).shut[side].fetch_or(how + 1, SeqCst);
+}
+
+/// `n` bytes that end `side` was told it sent went nowhere: the other one had closed.
+pub fn not_sent(c: u64, side: usize, n: usize) {
+    channel(c).sent[1 - side].fetch_sub(n as u64, SeqCst);
+}
+
+/// Whether nobody has the end opposite to `side` any more.
+pub fn closed(c: u64, side: usize) -> bool {
+    let _t = lock();
+    common::abandoned(&channel(c).owners[1 - side])
+}
+
+/// Whether the end opposite to `side` closed with something unread and `side` was not told.
+/// `ended`: the stream has an end that `side` did not make.
+pub fn reset(c: u64, side: usize, ended: bool) -> bool {
+    let (k, other) = (channel(c), 1 - side);
+    k.told[side].load(SeqCst) == 0
+        && (k.sent[other].load(SeqCst) > k.nread_total[other].load(SeqCst)
+            || k.peeked[other].load(SeqCst) != 0)
+        && (ended && k.shut[other].load(SeqCst) & 2 == 0 || closed(c, side))
+}
+
+/// End `side` holds a message that it only looked at, or no longer does.
+pub fn peeked(c: u64, side: usize, holds: bool) {
+    channel(c).peeked[side].store(u32::from(holds), SeqCst);
+}
+
+/// Whether the end opposite to `side` only ended its writing.
+pub fn half_closed(c: u64, side: usize) -> bool {
+    channel(c).shut[1 - side].load(SeqCst) == 2 && !closed(c, side)
+}
+
+pub fn told(c: u64, side: usize) -> bool {
+    channel(c).told[side].load(SeqCst) != 0
+}
+
+/// Tells `side` of it: false if it was told already.
+pub fn tell(c: u64, side: usize) -> bool {
+    channel(c).told[side].swap(1, SeqCst) == 0
 }
 
 fn clear(c: u64) {

@@ -1420,8 +1420,35 @@ impl Socket {
         name_of(self.s())
     }
 
+    /// The channel of a connection over AF_UNIX.
+    fn connected_channel(&self) -> Option<(u64, usize)> {
+        self.channel()
+            .filter(|_| self.domain == AF_UNIX && self.kind != SOCK_DGRAM)
+    }
+
+    /// The other end closed with something it had not read, and nobody was told (`sk_err` of
+    /// Linux). `ended`: the host says that the stream is over.
+    fn reset_pending(&self, ended: bool) -> bool {
+        let ended = ended && !self.shut_read.load(Ordering::Relaxed);
+        self.connected_channel()
+            .is_some_and(|(c, side)| scm_rights::reset(c, side, ended))
+    }
+
+    /// The same, telling it now.
+    fn take_reset(&self, ended: bool) -> bool {
+        self.reset_pending(ended)
+            && self
+                .connected_channel()
+                .is_some_and(|(c, side)| scm_rights::tell(c, side))
+    }
+
     /// SO_ERROR translated (reads and clears).
     pub fn error_pending(&self) -> i64 {
+        if self.connected_channel().is_some()
+            && self.take_reset(self.probe(ws::POLLRDNORM, 0) & (ws::POLLHUP | ws::POLLERR) != 0)
+        {
+            return -ECONNRESET;
+        }
         let mut v = [0u8; 4];
         let mut n = 4;
         // SAFETY: output int.
@@ -1638,6 +1665,9 @@ impl Socket {
         if self.over_unix.load(Ordering::Relaxed) {
             return !self.shut_write.load(Ordering::Relaxed);
         }
+        if let Some((c, side)) = self.connected_channel() {
+            return !self.shut_write.load(Ordering::Relaxed) && scm_rights::half_closed(c, side);
+        }
         let version = 0u32;
         // `TCP_INFO_v0`, which starts with the state.
         let mut info = [0u32; 24];
@@ -1683,6 +1713,15 @@ impl Socket {
         }
         if self.shut_read.load(Ordering::Relaxed) {
             e |= POLLIN | 0x40 | POLLRDHUP;
+        }
+        if r & (ws::POLLERR | ws::POLLHUP) != 0 && self.reset_pending(true) {
+            e |= POLLIN | 0x40 | POLLOUT | 0x100 | POLLERR | POLLHUP | POLLRDHUP;
+        } else if e & POLLERR != 0
+            && let Some((c, side)) = self.connected_channel()
+            && scm_rights::told(c, side)
+        {
+            // The host never forgets its error.
+            e &= !POLLERR;
         }
         e
     }
@@ -2620,6 +2659,9 @@ impl Socket {
                         && ws::WSAGetLastError() != ws::WSAEWOULDBLOCK
                 };
                 if broken {
+                    if let Some((c, side)) = self.channel() {
+                        scm_rights::not_sent(c, side, r as usize);
+                    }
                     return Err(-EPIPE);
                 }
             }
@@ -2814,8 +2856,20 @@ impl Socket {
             return match translate(fail) {
                 // After shutdown(SHUT_RD), Linux returns end of file.
                 e if e == -EPIPE => Ok((0, Vec::new())),
+                // The host repeats it at every read, Linux says it once.
+                e if (e == -ECONNRESET || e == -ECONNABORTED)
+                    && let Some((c, side)) = self.connected_channel() =>
+                {
+                    match scm_rights::tell(c, side) {
+                        true => Err(-ECONNRESET),
+                        false => Ok((0, Vec::new())),
+                    }
+                }
                 e => Err(e),
             };
+        }
+        if r == 0 && n > 0 && self.take_reset(true) {
+            return Err(-ECONNRESET);
         }
         h.truncate(hn as usize);
         if self.kind == SOCK_DGRAM && self.domain == AF_UNIX {
@@ -2890,6 +2944,10 @@ impl Socket {
                 Ok((done, done, Vec::new()))
             }
             SOCK_SEQPACKET => {
+                // Unlike a stream, before the messages that wait.
+                if self.take_reset(false) {
+                    return Err(-ECONNRESET);
+                }
                 let mut retained = lock(&self.retained);
                 let msg = match retained.take() {
                     Some((m, who)) => {
@@ -2909,6 +2967,9 @@ impl Socket {
                 let n = msg.len().min(buf.len());
                 buf[..n].copy_from_slice(&msg[..n]);
                 let total = msg.len();
+                if let Some((c, side)) = self.connected_channel() {
+                    scm_rights::peeked(c, side, peek != 0);
+                }
                 if peek != 0 {
                     *retained = Some((msg, scm_rights::found_sender()));
                 }
@@ -2951,6 +3012,10 @@ impl Socket {
     pub fn shutdown(&self, como: u64) -> Result<(), i64> {
         if como > 2 {
             return Err(-EINVAL);
+        }
+        // Before the other end sees it.
+        if let Some((c, side)) = self.connected_channel() {
+            scm_rights::shut(c, side, como as u32);
         }
         // SAFETY: SD_RECEIVE, SD_SEND and SD_BOTH have the Linux values.
         if unsafe { ws::shutdown(self.s(), como as i32) } != 0 {

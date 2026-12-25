@@ -24,3 +24,37 @@ fn passes_descriptors_over_socket() {
         );
     }
 }
+
+#[test]
+fn an_end_closed_with_something_unread_resets_the_other() {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-sockreset-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("tmp")).expect("test root");
+    let env = [("ELFO_ROOT", root.to_str().expect("path in UTF-8"))];
+    let out = run_loader(&fixture("musl/sockreset"), &[], &env);
+    let _ = std::fs::remove_dir_all(&root);
+    // In brackets what `poll` says: in, out, Error, Hangup, Rdhup.
+    let expected = "\
+nothing unread: [ioHR] end end end [ioHR] send=EPIPE
+all read: [ioHR] end end end [ioHR] send=EPIPE
+unread: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+part read, data first: [ioEHR] data ECONNRESET end [ioHR] send=EPIPE
+SO_ERROR ECONNRESET
+then: [ioHR] end end end [ioHR] send=EPIPE
+half: [ioR] end end closed: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+both ended: [ioHR] end end end [ioHR] send=EPIPE
+seqpacket: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+fork: EAGAIN
+child ended: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+child killed: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+shared: ECONNRESET end
+accepted: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+never accepted: [ioEHR] ECONNRESET end end [ioHR] send=EPIPE
+";
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        expected,
+        "{}",
+        describe(&out)
+    );
+}

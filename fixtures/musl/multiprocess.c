@@ -320,7 +320,8 @@ static void other_process(void) {
 }
 
 /* A peer that ends, however it ends and whatever it left unread: what it sent arrives, then the end.
- * (Linux says ECONNRESET once before the end when something was left unread.) */
+ * When something was left unread ECONNRESET comes once: after what waits in a stream, before it in a
+ * seqpacket socket. */
 static void ended_peers(int type, const char *name) {
     for (int unread = 0; unread < 2; unread++)
         for (int how = 0; how < 3; how++) {
@@ -343,11 +344,19 @@ static void ended_peers(int type, const char *name) {
             poll(&p, 1, 5000);
             if (how == 2) kill(child, SIGKILL);
             waitpid(child, 0, 0);
+            int reset = 0;
             int first = read(s[0], b, sizeof b);
+            if (first < 0 && errno == ECONNRESET && type == SOCK_SEQPACKET) {
+                reset++;
+                first = read(s[0], b, sizeof b);
+            }
             int then = read(s[0], b, sizeof b);
-            if (unread && then < 0 && errno == ECONNRESET) then = read(s[0], b, sizeof b);
+            if (then < 0 && errno == ECONNRESET && type == SOCK_STREAM) {
+                reset++;
+                then = read(s[0], b, sizeof b);
+            }
             snprintf(what, sizeof what, "ended_peer %s unread=%d how=%d", name, unread, how);
-            check(what, first == 3 && then == 0);
+            check(what, first == 3 && then == 0 && reset == unread);
             close(s[0]);
         }
 }

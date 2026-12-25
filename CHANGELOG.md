@@ -130,6 +130,10 @@ All notable changes to this project are written here. The format follows
 - Files in a container's own root no longer count against `--memory`, as page cache does not on Linux:
   a program could be killed for writing a file larger than the limit. `tmpfs`, `/dev/shm`, memfds
   and shared anonymous memory count as before.
+- An AF_UNIX stream, seqpacket or `socketpair` end closed with something it had not read, also by a
+  process that ended or was killed, now gives the other end `ECONNRESET` once, and `POLLERR` until it
+  is told, before the end of the stream. An end whose other side only ended its writing with
+  `shutdown` no longer gets `POLLHUP`.
 - A container that takes long to save its files at `stop` or `kill` is waited for while it does.
 - A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
   never receives an event.
