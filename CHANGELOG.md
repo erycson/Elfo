@@ -84,6 +84,8 @@ All notable changes to this project are written here. The format follows
   `PR_SET_PTRACER`, which a child does not inherit.
 - With `SIGCHLD` ignored, `wait` said that there was no child left a moment before the last one was gone:
   `kill(pid, 0)` still found it.
+- A process stopped right after it was born stops: on a busy machine the `SIGSTOP` could be lost, and its
+  parent waited for ever.
 
 ## [0.2.3] - 2026-12-25
 

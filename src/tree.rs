@@ -587,12 +587,13 @@ pub fn my() -> u32 {
 /// Creates the process event and the thread that brings in signals from the others; hooks up the console.
 fn listen() {
     let Some(t) = table() else { return };
+    // It starts set: what was asked of this process before it was there, as to stop, is seen to.
     // SAFETY: NUL-terminated name; auto-reset event.
     let e = unsafe {
         CreateEventW(
             std::ptr::null(),
             0,
-            0,
+            1,
             name_event(t.root.load(SeqCst), self_pid()).as_ptr(),
         )
     };
@@ -1137,8 +1138,12 @@ pub fn tasks_of(root: u32) -> u64 {
     })
 }
 
-/// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid).
-pub fn reserve() -> Option<usize> {
+/// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid), with all that it
+/// has from its parent. `apart` is a process that comes from outside (`exec`, a health check): it
+/// leads a session of its own, as runc's `setsid` gives it, and a signal to its group does not
+/// reach the first process's. Its parent is outside the container: it has PPid 0 there and tells
+/// nobody in it of its stops.
+pub fn reserve(apart: bool) -> Option<usize> {
     let t = table()?;
     let free_slot = |v: &Slot| v.pid.compare_exchange(0, u32::MAX, SeqCst, SeqCst).is_ok();
     // Signals left for whoever used the slot before do not pass to the child.
@@ -1148,9 +1153,11 @@ pub fn reserve() -> Option<usize> {
         t.slots[i].extra.store(0, SeqCst);
         t.slots[i].warning_memory.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
-        t.slots[i].apart.store(0, SeqCst);
+        t.slots[i].apart.store(u32::from(apart), SeqCst);
         t.slots[i].queued.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
+        t.slots[i].stop.store(0, SeqCst);
+        t.slots[i].warning_mq.store(0, SeqCst);
         t.slots[i].used.iter().for_each(|n| n.store(0, SeqCst));
         // Until it publishes its own, /proc shows the copy of its parent that it is.
         let (mine, new) = (&t.slots[MY.load(SeqCst)].record, &t.slots[i].record);
@@ -1161,7 +1168,13 @@ pub fn reserve() -> Option<usize> {
         i
     };
     let number = |i: usize| {
-        t.slots[i].vpid.store(new_id(), SeqCst);
+        let (p, v, id) = (&t.slots[MY.load(SeqCst)], &t.slots[i], new_id());
+        v.vpid.store(id, SeqCst);
+        let own = |of_parent: u32| if apart { id } else { of_parent };
+        v.pgid.store(own(p.pgid.load(SeqCst)), SeqCst);
+        v.sid.store(own(p.sid.load(SeqCst)), SeqCst);
+        v.adj.store(p.adj.load(SeqCst), SeqCst);
+        v.uid.store(p.uid.load(SeqCst), SeqCst);
         t.taken.fetch_max(i + 1, SeqCst);
         i
     };
@@ -1177,32 +1190,18 @@ pub fn reserve() -> Option<usize> {
     t.slots.iter().position(free_slot).map(clear).map(number)
 }
 
-/// Fills the child's slot; parent and child call it, with the same values. `apart` is a process
-/// that comes from outside (`exec`, a health check): it leads a session of its own, as runc's
-/// `setsid` gives it, and a signal to its group does not reach the first process's. Its parent is
-/// outside the container: it has PPid 0 there and tells nobody in it of its stops.
-pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
-    let (Some(t), Some(p)) = (table(), slot(parent)) else {
-        return;
-    };
+/// The child of slot `i` exists. Both it and its parent say so. Nothing else is written here: one
+/// of the two may come late, when the child was already stopped or changed its group.
+pub fn was_born(i: usize, child: u32, parent: u32) {
+    let Some(t) = table() else { return };
     let v = &t.slots[i];
-    // The second of the two leaves the parent as it finds it: the first may have ended already, and
-    // the child been given to another.
-    let first = v.ppid.compare_exchange(0, parent, SeqCst, SeqCst).is_ok();
-    if first || v.pid.load(SeqCst) == u32::MAX {
-        let own = apart.then(|| v.vpid.load(SeqCst));
-        v.pgid
-            .store(own.unwrap_or_else(|| p.pgid.load(SeqCst)), SeqCst);
-        v.sid
-            .store(own.unwrap_or_else(|| p.sid.load(SeqCst)), SeqCst);
-        v.stop.store(0, SeqCst);
-        v.adj.store(p.adj.load(SeqCst), SeqCst);
-        v.warning_mq.store(0, SeqCst);
-        v.apart.store(u32::from(apart), SeqCst);
-        v.uid.store(p.uid.load(SeqCst), SeqCst);
-        v.pid.store(child, SeqCst);
+    // The second leaves the parent as it finds it: the first may have ended already, and the
+    // child been given to another.
+    let _ = v.ppid.compare_exchange(0, parent, SeqCst, SeqCst);
+    let first = (v.pid.compare_exchange(u32::MAX, child, SeqCst, SeqCst)).is_ok();
+    if first || v.pid.load(SeqCst) == child {
+        register(child, v.vpid.load(SeqCst));
     }
-    register(child, v.vpid.load(SeqCst));
 }
 
 pub fn give_up(i: usize) {
@@ -1745,9 +1744,9 @@ mod tests {
         assert!(ns < 80_000, "{ns} ns");
         // A process that is still there is translated however many came after it.
         let t = table().expect("table");
-        let i = reserve().expect("slot");
+        let i = reserve(false).expect("slot");
         let old = t.slots[i].vpid.load(SeqCst);
-        was_born(i, 99_999, self_pid(), false);
+        was_born(i, 99_999, self_pid());
         for k in 0..2 * HISTORY as u32 {
             register(200_000 + k, new_id());
         }
@@ -1756,13 +1755,13 @@ mod tests {
         t.slots[i].pid.store(0, SeqCst);
         assert_eq!((virt(99_999), real(old)), (0, None));
         // A child is somebody's to wait for even if its parent was killed before it knew of it.
-        let i = reserve().expect("slot");
+        let i = reserve(false).expect("slot");
         let v = t.slots[i].vpid.load(SeqCst);
         let e = expect_child(i).expect("entry");
         assert_eq!(zombies_of(99_998), []);
         has_child(e, 99_998, 99_997);
         assert_eq!(zombies_of(99_998), [], "it is being born");
-        was_born(i, 99_997, self_pid(), false);
+        was_born(i, 99_997, self_pid());
         assert_eq!(zombies_of(99_998), []);
         t.slots[i].pid.store(0, SeqCst);
         assert_eq!(zombies_of(99_998), [(99_997, v)]);

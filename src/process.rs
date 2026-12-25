@@ -285,7 +285,7 @@ fn clone_process(
     let temp_fs = crate::ram::common::lock();
     inherit_handles();
     let parent = std::process::id();
-    let slot = tree::reserve();
+    let slot = tree::reserve(hidden.is_some());
     let entry = (slot.filter(|_| hidden.is_none())).and_then(tree::expect_child);
     drop(charge);
     let done = inheritable_event();
@@ -338,7 +338,7 @@ fn clone_process(
             tree::has_child(e, parent, std::process::id());
         }
         if let Some(v) = slot {
-            tree::was_born(v, std::process::id(), parent, hidden.is_some());
+            tree::was_born(v, std::process::id(), parent);
         }
         // The lock belongs to the parent: there is nothing to release here.
         std::mem::forget(temp_fs);
@@ -400,7 +400,7 @@ fn clone_process(
             tree::has_child(e, parent, info.pid as u32);
         }
         if let Some(v) = slot {
-            tree::was_born(v, info.pid as u32, parent, hidden.is_some());
+            tree::was_born(v, info.pid as u32, parent);
         }
         crate::ram::to_child(info.pid as u32);
         crate::files::scm_rights::to_child(info.pid as u32);
