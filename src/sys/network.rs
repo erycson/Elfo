@@ -16,7 +16,6 @@ const MAX_MESSAGE: u64 = 1 << 24;
 const SOL_SOCKET: u32 = 1;
 const SCM_RIGHTS: u32 = 1;
 const SCM_CREDENTIALS: u32 = 2;
-const SO_PASSCRED: u32 = 16;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 const SCM_MAX_FD: usize = 253;
@@ -276,9 +275,23 @@ fn fields(msg: u64) -> Result<[u64; 6], i64> {
     })
 }
 
-/// The descriptors of an `SCM_RIGHTS` control message.
-fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
+/// Whether this process may send `[pid, uid, gid]` as its credentials: its own pid, and ids it
+/// has, unless it holds the capability over each.
+fn may_sign([pid, uid, gid]: [u32; 3]) -> bool {
+    const CAP_SETGID: usize = 6;
+    const CAP_SETUID: usize = 7;
+    const CAP_SYS_ADMIN: usize = 21;
+    let ids = crate::cred::ids();
+    (pid == crate::tree::my() || crate::caps::has(CAP_SYS_ADMIN))
+        && (ids[..3].contains(&uid) || crate::caps::has(CAP_SETUID))
+        && (ids[3..].contains(&gid) || crate::caps::has(CAP_SETGID))
+}
+
+/// The descriptors of the `SCM_RIGHTS` control messages, and the credentials of
+/// `SCM_CREDENTIALS`.
+fn descriptors(control: u64, len: u64) -> Result<(Vec<u64>, Option<[u32; 3]>), i64> {
     let mut fds = Vec::new();
+    let mut signature = None;
     let mut p = 0;
     while control != 0 && p + 16 <= len {
         // SAFETY: struct cmsghdr inside the guest's control buffer.
@@ -298,12 +311,23 @@ fn descriptors(control: u64, len: u64) -> Result<Vec<u64>, i64> {
                 fds.push(unsafe { mem::read(control + p + 16 + 4 * i, 4) });
             }
         }
+        if level == SOL_SOCKET && kind == SCM_CREDENTIALS {
+            if n != 28 {
+                return Err(-EINVAL);
+            }
+            // SAFETY: struct ucred, inside the cmsg.
+            let who = [0, 4, 8].map(|at| unsafe { mem::read(control + p + 16 + at, 4) as u32 });
+            if !may_sign(who) {
+                return Err(-EPERM);
+            }
+            signature = Some(who);
+        }
         p += n.next_multiple_of(8);
     }
     if fds.len() > SCM_MAX_FD {
         return Err(-EINVAL);
     }
-    Ok(fds)
+    Ok((fds, signature))
 }
 
 /// `sctp_sndrcvinfo` or `sctp_sndinfo` of a message being sent.
@@ -401,9 +425,9 @@ fn write_control(s: &Socket, control: u64, len: u64, flags: u64) -> (u64, u64) {
         *used = (*used + n.next_multiple_of(8)).min(len);
     };
     let space = if control == 0 { 0 } else { len };
-    if s.wants_credentials(SOL_SOCKET, SO_PASSCRED) {
+    if let Some(who) = s.sender_credentials() {
         if space >= 28 {
-            put(SCM_CREDENTIALS, &[s.pair_pid(), 0, 0], &mut used);
+            put(SCM_CREDENTIALS, &who, &mut used);
         } else {
             mark = u64::from(MSG_CTRUNC);
         }
@@ -437,7 +461,11 @@ fn write_control(s: &Socket, control: u64, len: u64, flags: u64) -> (u64, u64) {
 
 fn send_msg(s: &Socket, msg: u64, flags: u64) -> Result<usize, i64> {
     let [name, nlen, iov, cnt, control, clen] = fields(msg)?;
-    let fds = descriptors(control, clen)?;
+    let (fds, signature) = if s.domain == AF_UNIX {
+        descriptors(control, clen)?
+    } else {
+        Default::default()
+    };
     let destination = (name != 0 && nlen != 0)
         .then(|| read_address(name, nlen))
         .transpose()?;
@@ -445,14 +473,16 @@ fn send_msg(s: &Socket, msg: u64, flags: u64) -> Result<usize, i64> {
     if s.protocol == sctp::IPPROTO_SCTP {
         sctp::sending(sending(control, clen));
     }
-    if !fds.is_empty() && s.domain == AF_UNIX {
+    if !fds.is_empty() {
         // On a stream the descriptors are attached to one byte; with no data, nothing goes.
         if s.kind == SOCK_STREAM && data.is_empty() {
             return Ok(0);
         }
         files::attach_descriptors(&fds, s.peer_root(destination.as_deref()))?;
     }
+    files::scm_rights::sign(signature);
     let r = s.send(&data, flags as u32, destination.as_deref());
+    files::scm_rights::sign(None);
     files::scm_rights::leftover();
     r
 }
@@ -461,6 +491,7 @@ fn receive_msg(s: &Socket, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
     let [name, _, iov, cnt, control, clen] = fields(msg)?;
     let v = blocks(iov, cnt)?;
     let mut data = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
+    files::scm_rights::came_from(None);
     let (n, total, from) = s.recv(&mut data, flags as u32)?;
     spread(&v, &data[..n]);
     if name != 0 {

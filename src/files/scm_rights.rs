@@ -11,7 +11,7 @@ use super::{Dev, Fd, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
 use crate::sys::errno::*;
 use crate::tree;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{
@@ -47,6 +47,71 @@ struct Channel {
     roots: [AtomicU32; 2],
     /// `uid << 32 | gid` of whoever has each end, plus 1 (0 = not known yet).
     creds: [AtomicU64; 2],
+    /// Whether each end asked who sends to it (`SO_PASSCRED`).
+    asks: [AtomicU32; 2],
+    /// Who sent what each end is to read: a [`Turn`] for each change of sender.
+    turns: [Vector; 2],
+}
+
+/// The process behind a message, as it was when it sent it.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Sender {
+    /// Its container, by the pid of its root: another one does not know its pid.
+    root: u32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Sender {
+    /// Linux's answer for bytes nobody asked about when they were sent: no process, and the ids
+    /// that stand for an unknown user.
+    const UNKNOWN: Sender = Sender {
+        root: 0,
+        pid: 0,
+        uid: 65534,
+        gid: 65534,
+    };
+
+    fn me() -> Sender {
+        EXPLICIT.get().unwrap_or_else(|| {
+            let ids = crate::cred::ids();
+            Sender {
+                root: tree::root(),
+                pid: tree::my(),
+                uid: ids[0],
+                gid: ids[3],
+            }
+        })
+    }
+
+    /// `struct ucred`, as this container sees it.
+    pub fn ucred(self) -> [u32; 3] {
+        let pid = if self.root == tree::root() {
+            self.pid
+        } else {
+            0
+        };
+        [pid, self.uid, self.gid]
+    }
+}
+
+/// From position `start` of a stream on, the bytes are from `who`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Turn {
+    start: u64,
+    who: Sender,
+}
+
+/// The sender of a datagram on its way to a port that asked.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Signed {
+    key: u64,
+    mark: u64,
+    who: Sender,
 }
 
 #[repr(C)]
@@ -78,6 +143,10 @@ struct Root {
     ports: Vector,
     /// The channels: the address of a [`Vector`] (0 = none yet).
     channels: u64,
+    /// The datagram ports that asked who sends to them (u32).
+    asking: Vector,
+    /// The [`Signed`] datagrams on their way.
+    signed: Vector,
 }
 
 thread_local! {
@@ -85,6 +154,10 @@ thread_local! {
     static LEAVING: RefCell<u64> = const { RefCell::new(0) };
     /// Packets that the reads of this call reached.
     static ARRIVED: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Who sent what the reads of this call got, if the socket asks.
+    static FROM: Cell<Option<Sender>> = const { Cell::new(None) };
+    /// The credentials the `sendmsg` in progress carries itself (`SCM_CREDENTIALS`).
+    static EXPLICIT: Cell<Option<Sender>> = const { Cell::new(None) };
 }
 
 /// Ends this process has open: `(channel, side)`.
@@ -161,10 +234,9 @@ pub fn new_channel() -> Result<u64, i64> {
     identify(c, 0);
     let ended = |c| channel(c).owners.iter().all(common::abandoned);
     let free = |c| {
-        channel(c)
-            .owners
-            .iter_mut()
-            .for_each(|o| o.release::<u32>());
+        let k = channel(c);
+        k.owners.iter_mut().for_each(|o| o.release::<u32>());
+        k.turns.iter_mut().for_each(|t| t.release::<Turn>());
         clear(c);
     };
     if common::enlist(channels, c, ended, free).is_none() {
@@ -276,14 +348,113 @@ fn clear(c: u64) {
             discard_where(|p| {
                 p.key == c && p.side == side as u64 || port != 0 && p.key == DATAGRAM | port
             });
+            if port != 0 {
+                forget_port(port);
+            }
         }
     }
     if k.owners[0].len() == 0 && k.owners[1].len() == 0 {
         k.owners[0].release::<u32>();
         k.owners[1].release::<u32>();
+        k.turns[0].release::<Turn>();
+        k.turns[1].release::<Turn>();
         common::delist(channels(c), c);
         common::release(c, size_of::<Channel>());
     }
+}
+
+/// The port asks no more, and nothing is on its way to it.
+fn forget_port(port: u64) {
+    let r = root();
+    // SAFETY: the vector is of u32.
+    let asking = unsafe { r.asking.slice::<u32>() };
+    if let Some(i) = asking.iter().position(|&p| u64::from(p) == port) {
+        r.asking.remove::<u32>(i);
+    }
+    let mut i = r.signed.len();
+    while i > 0 {
+        i -= 1;
+        // SAFETY: the vector is of `Signed`, `i` within it.
+        if unsafe { r.signed.slice::<Signed>() }[i].key == DATAGRAM | port {
+            r.signed.remove::<Signed>(i);
+        }
+    }
+}
+
+/// `SO_PASSCRED` on end `side`: from now on its senders are noted.
+pub fn ask_senders(c: u64, side: usize, yes: bool) {
+    let _t = lock();
+    let k = channel(c);
+    k.asks[side].store(u32::from(yes), SeqCst);
+    if k.port != 0 {
+        let port = k.port as u32;
+        // SAFETY: the vector is of u32.
+        let at = unsafe { root().asking.slice::<u32>() }
+            .iter()
+            .position(|&p| p == port);
+        match (at, yes) {
+            (None, true) => {
+                common::sure(|| root().asking.push(port));
+            }
+            (Some(i), false) => {
+                root().asking.remove::<u32>(i);
+            }
+            _ => {}
+        }
+    } else if yes {
+        require_lock(k, side);
+    }
+}
+
+/// Whether end `side` asked who sends to it.
+pub fn asks_senders(c: u64, side: usize) -> bool {
+    channel(c).asks[side].load(SeqCst) != 0
+}
+
+/// The credentials of the next send of this thread: those it names, or its own.
+pub fn sign(who: Option<[u32; 3]>) {
+    EXPLICIT.set(who.map(|[pid, uid, gid]| Sender {
+        root: tree::root(),
+        pid,
+        uid,
+        gid,
+    }));
+}
+
+/// Who sent what the reads of this call got; asked once.
+pub fn sender() -> Sender {
+    FROM.take().unwrap_or(Sender::UNKNOWN)
+}
+
+/// Another read of a message already taken: `who` sent it.
+pub fn came_from(who: Option<Sender>) {
+    FROM.set(who);
+}
+
+/// What the reads of this call found so far, left for whoever asks next.
+pub fn found_sender() -> Option<Sender> {
+    FROM.get()
+}
+
+/// The turn that holds position `at`, and where the next one starts.
+fn turn_at(turns: &Vector, at: u64) -> (Sender, Option<u64>) {
+    // SAFETY: the vector is of `Turn`.
+    let v = unsafe { turns.slice::<Turn>() };
+    let next = v.partition_point(|t| t.start <= at);
+    let who = next.checked_sub(1).map_or(Sender::UNKNOWN, |i| v[i].who);
+    (who, v.get(next).map(|t| t.start))
+}
+
+/// Whether what comes next on the stream is from someone else than what this call has read:
+/// a single read does not join them.
+pub fn another_sender(c: u64, side: usize) -> bool {
+    let Some(who) = FROM.get().filter(|_| asks_senders(c, side)) else {
+        return false;
+    };
+    let _t = lock();
+    let k = channel(c);
+    let at = k.nread_total[side].load(SeqCst);
+    k.sent[side].load(SeqCst) > at && turn_at(&k.turns[side], at).0 != who
 }
 
 /// Channel of a datagram socket that has acquired a port.
@@ -937,6 +1108,14 @@ pub fn send(c: u64, side: usize, send_to: impl FnOnce() -> isize) -> isize {
     let r = send_to();
     if r > 0 {
         let start = k.sent[to].load(SeqCst);
+        if k.asks[to].load(SeqCst) != 0 {
+            let who = Sender::me();
+            let turns = &mut channel(c).turns[to];
+            // SAFETY: the vector is of `Turn`.
+            if unsafe { turns.slice::<Turn>() }.last().map(|t| t.who) != Some(who) {
+                common::sure(|| turns.push(Turn { start, who }));
+            }
+        }
         register(c, to as u64, start, start + r as u64);
         count(r);
     }
@@ -969,10 +1148,24 @@ pub fn receive(
         .map(|p| if p.mark > nread_total { p.mark } else { p.end } - nread_total)
         .min()
         .map_or(len, |t| len.min(t as usize));
+    let asks = k.asks[side].load(SeqCst) != 0;
+    let (who, next) = turn_at(&k.turns[side], nread_total);
+    let ceiling = match next {
+        Some(next) if asks => ceiling.min((next - nread_total) as usize),
+        _ => ceiling,
+    };
     let r = read(ceiling);
+    if r > 0 && asks && FROM.get().is_none() {
+        FROM.set(Some(who));
+    }
     if r > 0 && !peeking {
         let now = nread_total + r as u64;
         k.nread_total[side].store(now, SeqCst);
+        let turns = &mut channel(c).turns[side];
+        // SAFETY: the vector is of `Turn`.
+        while matches!(unsafe { turns.slice::<Turn>() }, [_, next, ..] if next.start <= now) {
+            turns.remove::<Turn>(0);
+        }
         let mut i = 0;
         while i < pending().len() {
             let p = pending()[i];
@@ -999,7 +1192,7 @@ fn summary(port: u16, data: &[u8]) -> u64 {
 
 /// Datagram from port `from` to port `to`.
 pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> isize) -> isize {
-    if !attached() {
+    if !attached() && !any(|r| &r.asking) {
         return send_to();
     }
     let _t = lock();
@@ -1007,33 +1200,67 @@ pub fn send_datagram(from: u16, to: u16, data: &[u8], send_to: impl FnOnce() -> 
     // Before it leaves: the other side may read right after.
     let key = DATAGRAM | u64::from(to);
     register(key, 0, mark, 0);
+    // SAFETY: the vector is of u32.
+    let asks = unsafe { root().asking.slice::<u32>() }.contains(&u32::from(to));
+    if asks {
+        let who = Sender::me();
+        common::sure(|| root().signed.push(Signed { key, mark, who }));
+    }
     let r = send_to();
     if r < 0 {
         discard_where(|p| p.key == key && p.mark == mark);
+        if asks {
+            unsign(key, mark);
+        }
     }
     r
 }
 
-fn any_pending() -> bool {
+/// Who sent the datagram, if it is noted.
+fn signed(key: u64, mark: u64) -> Option<Sender> {
+    // SAFETY: the vector is of `Signed`.
+    let v = unsafe { root().signed.slice::<Signed>() };
+    v.iter()
+        .find(|s| s.key == key && s.mark == mark)
+        .map(|s| s.who)
+}
+
+/// Drops the note about a datagram.
+fn unsign(key: u64, mark: u64) {
+    // SAFETY: the vector is of `Signed`.
+    let v = unsafe { root().signed.slice::<Signed>() };
+    if let Some(i) = v.iter().position(|s| s.key == key && s.mark == mark) {
+        root().signed.remove::<Signed>(i);
+    }
+}
+
+/// Whether a list of the root has anything, without the lock.
+fn any(list: impl Fn(&Root) -> &Vector) -> bool {
     // SAFETY: header field, then the length of the vector in the block it points to.
     unsafe {
         let root = std::ptr::read_volatile(passage());
-        root != 0 && std::ptr::read_volatile(root as *const Root).pending.len() != 0
+        root != 0 && list(&std::ptr::read_volatile(root as *const Root)).len() != 0
     }
 }
 
 /// A datagram arrived at `port`, coming from `from`.
-pub fn arrived_datagram(port: u16, from: u16, data: &[u8]) {
+pub fn arrived_datagram(peek: bool, port: u16, from: u16, data: &[u8]) {
     // A packet is registered before its datagram leaves: with none in the whole container,
     // there is nothing to look for.
-    if !any_pending() {
+    if !any(|r| &r.pending) && !any(|r| &r.signed) {
         return;
     }
     let _t = lock();
-    if root().pending.len() == 0 {
+    let (key, mark) = (DATAGRAM | u64::from(port), summary(from, data));
+    if let Some(who) = signed(key, mark) {
+        FROM.set(Some(who));
+        if !peek {
+            unsign(key, mark);
+        }
+    }
+    if peek {
         return;
     }
-    let (key, mark) = (DATAGRAM | u64::from(port), summary(from, data));
     if let Some(i) = pending()
         .iter()
         .position(|p| p.key == key && p.mark == mark)

@@ -443,7 +443,7 @@ pub struct Socket {
     /// Options Windows lacks; kept for getsockopt.
     stored: Mutex<BTreeMap<(u32, u32), Vec<u8>>>,
     /// SEQPACKET: message already taken from the host by a MSG_PEEK.
-    retained: Mutex<Option<Vec<u8>>>,
+    retained: Mutex<Option<(Vec<u8>, Option<scm_rights::Sender>)>>,
     sctp: sctp::State,
     icmp: icmp::State,
     pub ino: u64,
@@ -1181,6 +1181,16 @@ impl Socket {
     fn link_channel(&self, c: u64, side: usize) {
         self.side.store(side as u32, Ordering::Relaxed);
         self.channel.store(c, Ordering::Relaxed);
+        if self.stored_on(1, 16) {
+            scm_rights::ask_senders(c, side, true);
+        }
+    }
+
+    /// Whether an option kept in the loader is on.
+    fn stored_on(&self, level: u32, name: u32) -> bool {
+        lock(&self.stored)
+            .get(&(level, name))
+            .is_some_and(|v| v.iter().any(|&b| b != 0))
     }
 
     /// This socket's host port.
@@ -2594,7 +2604,7 @@ impl Socket {
         };
         let r = match self.channel() {
             Some((c, side)) if self.kind != SOCK_DGRAM => scm_rights::send(c, side, host),
-            _ if self.kind == SOCK_DGRAM && self.domain == AF_UNIX && scm_rights::attached() => {
+            _ if self.kind == SOCK_DGRAM && self.domain == AF_UNIX => {
                 let to = match destination {
                     Some(h) => port_of(h),
                     None => self.name_pair_host().map_or(0, |h| port_of(&h)),
@@ -2812,8 +2822,9 @@ impl Socket {
             };
         }
         h.truncate(hn as usize);
-        if self.kind == SOCK_DGRAM && self.domain == AF_UNIX && flags & ws::MSG_PEEK == 0 {
+        if self.kind == SOCK_DGRAM && self.domain == AF_UNIX {
             scm_rights::arrived_datagram(
+                flags & ws::MSG_PEEK != 0,
                 self.port(),
                 port_of(&h),
                 &buf[..(r as usize).min(buf.len())],
@@ -2873,6 +2884,9 @@ impl Socket {
                         || peek != 0
                         || done == buf.len()
                         || scm_rights::reached()
+                        || self
+                            .channel()
+                            .is_some_and(|(c, side)| scm_rights::another_sender(c, side))
                     {
                         break;
                     }
@@ -2882,7 +2896,10 @@ impl Socket {
             SOCK_SEQPACKET => {
                 let mut retained = lock(&self.retained);
                 let msg = match retained.take() {
-                    Some(m) => m,
+                    Some((m, who)) => {
+                        scm_rights::came_from(who);
+                        m
+                    }
                     None => {
                         let mut t = [0u8; 4];
                         if !self.exact(&mut t, flags)? {
@@ -2897,7 +2914,7 @@ impl Socket {
                 buf[..n].copy_from_slice(&msg[..n]);
                 let total = msg.len();
                 if peek != 0 {
-                    *retained = Some(msg);
+                    *retained = Some((msg, scm_rights::found_sender()));
                 }
                 Ok((n, total, Vec::new()))
             }
@@ -3041,12 +3058,18 @@ impl Socket {
         }
     }
 
-    /// `SO_PASSCRED` on.
-    pub fn wants_credentials(&self, level: u32, name: u32) -> bool {
-        self.domain == AF_UNIX
-            && lock(&self.stored)
-                .get(&(level, name))
-                .is_some_and(|v| v.iter().any(|&b| b != 0))
+    /// Whether a read gets the credentials of who sent it (`SO_PASSCRED`), and which:
+    /// pid, uid and gid.
+    pub fn sender_credentials(&self) -> Option<[u32; 3]> {
+        if self.domain != AF_UNIX {
+            return None;
+        }
+        match self.channel() {
+            Some((c, side)) => {
+                scm_rights::asks_senders(c, side).then(|| scm_rights::sender().ucred())
+            }
+            None => self.stored_on(1, 16).then(|| [self.pair_pid(), 0, 0]),
+        }
     }
 
     /// Pid of the other side of an AF_UNIX stream (SO_PEERCRED): 0 if it is in a container
@@ -3104,7 +3127,7 @@ impl Socket {
         if self.domain == AF_NETLINK {
             return Ok(lock(&self.queue_nl).front().map_or(0, |m| m.len() as u32));
         }
-        if let Some(m) = lock(&self.retained).as_ref() {
+        if let Some((m, _)) = lock(&self.retained).as_ref() {
             return Ok(m.len() as u32);
         }
         let mut n = 0u32;
@@ -3161,6 +3184,12 @@ impl Socket {
         }
         if so_stored(level, name) {
             lock(&self.stored).insert((level, name), value.to_vec());
+            // SO_PASSCRED: the end is what asks, whoever else has it open.
+            if (level, name) == (1, 16)
+                && let Some((c, side)) = self.channel()
+            {
+                scm_rights::ask_senders(c, side, self.stored_on(1, 16));
+            }
             return Ok(());
         }
         let (n, o) = option(level, name).ok_or(-ENOPROTOOPT)?;
@@ -3198,6 +3227,9 @@ impl Socket {
             (1, 30) => return int(u32::from(self.listening.load(Ordering::Relaxed))),
             (1, 38) => return int(self.protocol),
             (1, 39) => return int(u32::from(self.domain)),
+            (1, 16) if let Some((c, side)) = self.channel() => {
+                return int(u32::from(scm_rights::asks_senders(c, side)));
+            }
             // SO_PEERCRED: pid, uid, gid.
             (1, 17) if self.domain == AF_UNIX => {
                 let (uid, gid) = self
