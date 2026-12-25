@@ -1,6 +1,7 @@
 //! What a descriptor sent to another container (`SCM_RIGHTS`) needs from the process that has it,
 //! such as a file of a mounted volume or a stream of sound: the other one's requests about it go
-//! there, over a named pipe that only the user's processes outside an `AppContainer` open.
+//! there, over a named pipe between the user's processes outside an `AppContainer`. The processes
+//! of the containers have theirs among themselves (`vmaccess`, `procpeer`).
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -20,7 +21,8 @@ static SERVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 const LIMIT: usize = 4 << 20;
 
 fn path(name: &str) -> String {
-    format!(r"\\.\pipe\elfo-peer-{name}")
+    // In an `AppContainer` no pipe can be made but below `LOCAL`.
+    format!(r"\\.\pipe\LOCAL\elfo-peer-{name}")
 }
 
 fn send(pipe: &mut File, data: &[u8]) -> io::Result<()> {
