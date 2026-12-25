@@ -127,6 +127,7 @@ Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named sec
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - The name of a process and of each thread (`prctl(PR_SET_NAME)`, `pthread_setname_np`) is in `comm`, `Name` and `stat`, also for the other processes. The threads of a process write each other's `task/<tid>/comm`; `execve` gives the name of the new program
 - In `task/<tid>`, `Pid` and field 1 of `stat` are the thread and `Tgid` is its process. `/proc/<tid>` of a thread that is not the first opens, though `/proc` does not list it
+- A process started by `exec` has its parent outside the container: `PPid` and `getppid()` are 0, as with Docker
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under those folders, also in the middle of a path and for the other processes of the container
 - `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
 - A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` and `ns`, also while a signal has it stopped; in a paused container it shows only what it had published. `smaps` and `smaps_rollup` are measured page by page, and `VmRSS` is their sum, without the memory of the loader. A page Windows took from the working set is resident but not `Referenced`, and is in `Swap` once it is only in the page file

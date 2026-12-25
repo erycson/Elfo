@@ -89,6 +89,44 @@ fn logged(home: &Path, name: &str, text: &str) {
     panic!("{name} never said {text:?}");
 }
 
+/// One that comes with `exec` has its parent outside the container: PPid 0, while its children are
+/// its own and their orphans go to the first process. The same as the first process of a program.
+#[test]
+fn what_exec_starts_has_no_parent_in_the_container() {
+    let seen = "parent 0 0 0\norphan 1\n";
+    let direct = run_loader(&fixture("musl/procexec"), &["parent"], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&direct.stdout),
+        seen,
+        "{}",
+        describe(&direct)
+    );
+
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-execppid-{}", std::process::id()));
+    let (home, ctx) = (root.join("home"), root.join("ctx"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::copy(fixture("musl/procexec"), ctx.join("procexec")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY procexec /procexec\nENTRYPOINT [\"/procexec\"]\n",
+    )
+    .expect("write");
+    let built = elfo(&home, &["build", "-t", "p:1", ctx.to_str().expect("utf8")]);
+    assert!(built.status.success(), "{}", describe(&built));
+    elfo(&home, &["run", "-d", "--name", "elfopn-exec", "p:1"]);
+    logged(&home, "elfopn-exec", "ready");
+    let out = elfo(&home, &["exec", "elfopn-exec", "/procexec", "parent"]);
+    let _ = elfo(&home, &["rm", "-f", "elfopn-exec"]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        seen,
+        "{}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn the_first_process_of_the_namespace_waits_for_the_orphans_of_other_containers() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

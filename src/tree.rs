@@ -89,6 +89,8 @@ struct Slot {
     extra: AtomicU32,
     /// `PR_SET_CHILD_SUBREAPER`: the orphans below this process are given to it.
     subreaper: AtomicU32,
+    /// It came from outside the container (see [`was_born`]): it has no parent in it.
+    apart: AtomicU32,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     /// What it used of its own and of the children it waited for (see `iocount`).
@@ -881,9 +883,13 @@ pub fn is_subreaper() -> bool {
 
 /// The nearest ancestor of this process that is a child subreaper.
 pub fn subreaper_above() -> Option<u32> {
-    let mut pid = ppid_real(self_pid());
+    let mut at = self_pid();
     // Bounded: a pid taken again could make a ring of the chain.
     for _ in 0..SLOTS {
+        if apart(at) {
+            break;
+        }
+        let pid = ppid_real(at);
         // The first process of another container is the reaper itself.
         if pid == 1 || find_slot(table()?, pid).is_none() {
             break;
@@ -891,7 +897,7 @@ pub fn subreaper_above() -> Option<u32> {
         if slot(pid)?.subreaper.load(SeqCst) != 0 {
             return Some(pid);
         }
-        pid = ppid_real(pid);
+        at = pid;
     }
     None
 }
@@ -1121,6 +1127,7 @@ pub fn reserve() -> Option<usize> {
         t.slots[i].extra.store(0, SeqCst);
         t.slots[i].warning_memory.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
+        t.slots[i].apart.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].used.iter().for_each(|n| n.store(0, SeqCst));
         // Until it publishes its own, /proc shows the copy of its parent that it is.
@@ -1150,7 +1157,8 @@ pub fn reserve() -> Option<usize> {
 
 /// Fills the child's slot; parent and child call it, with the same values. `apart` is a process
 /// that comes from outside (`exec`, a health check): it leads a session of its own, as runc's
-/// `setsid` gives it, and a signal to its group does not reach the first process's.
+/// `setsid` gives it, and a signal to its group does not reach the first process's. Its parent is
+/// outside the container: it has PPid 0 there and tells nobody in it of its stops.
 pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
     let (Some(t), Some(p)) = (table(), slot(parent)) else {
         return;
@@ -1168,6 +1176,7 @@ pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
         v.stop.store(0, SeqCst);
         v.adj.store(p.adj.load(SeqCst), SeqCst);
         v.warning_mq.store(0, SeqCst);
+        v.apart.store(u32::from(apart), SeqCst);
         v.uid.store(p.uid.load(SeqCst), SeqCst);
         v.pid.store(child, SeqCst);
     }
@@ -1380,10 +1389,14 @@ pub fn orphans() -> Vec<u32> {
         .collect()
 }
 
-/// Parent of the process (real); 1 if it already ended.
+/// Whether the parent of `pid` is outside the container (see [`was_born`]).
+fn apart(pid: u32) -> bool {
+    slot(pid).is_some_and(|v| v.apart.load(SeqCst) != 0)
+}
+
 /// The Windows pid of the parent, while it is a process of the container.
 pub fn parent(pid: u32) -> Option<u32> {
-    Some(ppid_real(pid)).filter(|&p| p != 1)
+    Some(ppid_real(pid)).filter(|&p| p != 1 && !apart(pid))
 }
 
 /// Whether process `pid` is `above` or descends from it (`task_is_descendant` of Yama).
@@ -1393,6 +1406,9 @@ pub fn descends(pid: u32, above: u32) -> bool {
     for _ in 0..SLOTS {
         if at == above {
             return true;
+        }
+        if apart(at) {
+            return false;
         }
         match ppid_real(at) {
             0 | 1 => return false,
@@ -1416,12 +1432,15 @@ fn ppid_real(pid: u32) -> u32 {
     }
 }
 
-/// Parent of the process, as a guest pid: 0 for the first process (which has no parent inside the
-/// container) and 1 when the parent already ended.
+/// Parent of the process, as a guest pid: 0 for the first process and for one that came with
+/// `exec` (they have no parent inside the container) and 1 when the parent already ended.
 pub fn ppid(pid: u32) -> u32 {
     if pid == root() {
         // The first process of a joiner has its parent outside the namespace.
         return u32::from(has_init() && my() < BASE);
+    }
+    if apart(pid) {
+        return 0;
     }
     if find(pid).is_some_and(|(t, _)| t.root.load(SeqCst) == pid) {
         return 0;
@@ -1517,7 +1536,8 @@ fn halt_or_go_on() {
         if s & ASKED != 0 {
             threads::halt();
             let done = s & !ASKED;
-            if (v.stop.compare_exchange(s, done, SeqCst, SeqCst)).is_ok() {
+            let took = (v.stop.compare_exchange(s, done, SeqCst, SeqCst)).is_ok();
+            if took && v.apart.load(SeqCst) == 0 {
                 send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 5, self_pid()));
             }
         } else if !stops && threads::stopped() {
@@ -1540,7 +1560,7 @@ fn proceed(pid: u32) {
     });
     let Some(before) = before else { return };
     ring(t, pid);
-    if before & ASKED == 0 {
+    if before & ASKED == 0 && v.apart.load(SeqCst) == 0 {
         send_to(v.ppid.load(SeqCst), Info::new(SIGCHLD, 6, pid));
     }
 }

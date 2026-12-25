@@ -128,6 +128,7 @@ O `procfs.rs` serve um `/proc` virtual:
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - O nome de um processo e de cada thread (`prctl(PR_SET_NAME)`, `pthread_setname_np`) está em `comm`, `Name` e `stat`, também para os outros processos. As threads de um processo escrevem o `task/<tid>/comm` umas das outras; o `execve` dá o nome do novo programa
 - Em `task/<tid>`, `Pid` e o campo 1 de `stat` são a thread e `Tgid` é o seu processo. `/proc/<tid>` de uma thread que não é a primeira abre, embora `/proc` não a liste
+- Um processo iniciado por `exec` tem o pai fora do contêiner: `PPid` e `getppid()` são 0, como no Docker
 - `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
 - `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` e `ns` são perguntados ao próprio processo, também quando um sinal o parou; em um contêiner pausado ele mostra só o que já tinha publicado. `smaps` e `smaps_rollup` são medidos página a página, e `VmRSS` é a soma deles, sem a memória do carregador. Uma página que o Windows tirou do working set é residente mas não `Referenced`, e entra em `Swap` quando só está no arquivo de paginação

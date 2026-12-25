@@ -36,6 +36,7 @@ All notable changes to this project are written here. The format follows
   `rewinddir`, shows the names made since. `/proc/self/fd` lists the descriptor it is read by.
 ### Fixed
 
+- A process started by `exec` has `PPid` 0 (`status`, `stat`, `getppid()`), as with Docker; it was 1.
 - `task/<tid>/status` gives the thread in `Pid` and the process in `Tgid` (and `stat` the thread in field 1), and
   `/proc/<tid>` of a thread opens without being listed.
 - The names given with `prctl(PR_SET_NAME)` and `pthread_setname_np` show in `/proc` (`comm`, `Name` of `status`,
