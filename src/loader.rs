@@ -470,7 +470,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
 
 /// Docker makes the working folder that the container does not have, with its parents, as
 /// `root:root` and 0755 (moby's `SetupWorkingDirectory`). Returns the path cleaned as it does.
-fn make_workdir(path: &str) -> Result<String, String> {
+pub fn make_workdir(path: &str) -> Result<String, String> {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {

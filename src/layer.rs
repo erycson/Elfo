@@ -154,6 +154,17 @@ pub fn restore() {
     let _ = std::fs::remove_file(c);
 }
 
+/// `working_dir` of the container's service, when it sets one.
+fn workdir_of(name: &str) -> Option<String> {
+    let spec = containers::spec(name);
+    let text = std::fs::read_to_string(spec.get("file")?).ok()?;
+    let manifest = match spec.get("service").filter(|s| !s.is_empty()) {
+        Some(service) => crate::compose::parse_service(&text, spec.get("project")?, service),
+        None => crate::compose::parse(&text),
+    };
+    Some(manifest.ok()?.workdir).filter(|w| !w.is_empty())
+}
+
 /// Answers a request about the files of a container that is not running: the image and the saved
 /// layer are put in RAM in this very process and the same code that serves a running container
 /// runs over them. Returns the exit code, the standard output and the error text.
@@ -173,6 +184,12 @@ pub fn serve_stopped(
     let (layer, list_file) = (dir.join("layer.tar"), dir.join("layer.changes"));
     if let Some((list, nodes)) = read(&layer, &list_file) {
         files::import_changes(&list, &nodes);
+    } else if !state.contains_key("started") {
+        // Docker makes the working folder as it creates the container; here it is made when the
+        // files of one that never ran are first asked for, and by its start.
+        let workdir = workdir_of(name).unwrap_or_else(|| img.config.workdir.clone());
+        // One that is a file is told by the start.
+        let _ = crate::loader::make_workdir(&workdir);
     }
     let base = dir.join(format!("elfo-op-offline-{}", std::process::id()));
     if let Some(d) = input {

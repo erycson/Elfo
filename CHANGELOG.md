@@ -118,6 +118,7 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A container that was created and never started has its working folder, as with Docker: `diff`,\n  `cp`, `export` and `commit` see it.
 - `pids.current` and `--pids-limit` count a child that ended until it is reaped. `--ulimit nproc` counts the\n  tasks of the real user, threads included, and does not hold root (nor `CAP_SYS_ADMIN` or\n  `CAP_SYS_RESOURCE`), as on Linux. A program run without a container keeps the limits it sets.
 - `process_vm_writev` wrote into read-only and executable memory, past the check of the code for
   system calls. It now honours the page protections of the target, as on Linux, moves what comes

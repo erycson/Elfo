@@ -2284,3 +2284,19 @@ fn what_exec_starts_dies_alone() {
     assert!(text(&o).contains("sleep"), "{}", describe(&o));
     assert!(elfo(&home, &["rm", "-f", "m"]).status.success());
 }
+
+#[test]
+fn create_makes_the_working_folder() {
+    let (home, ctx) = (folder("home-engwd"), folder("ctx-engwd"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &["create", "--name", "w", "-w", "/made/here", "bb", "true"],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let o = elfo(&home, &["diff", "w"]);
+    assert!(text(&o).contains("A /made/here"), "{}", describe(&o));
+    let _ = elfo(&home, &["rm", "-f", "w"]);
+}
