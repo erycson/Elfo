@@ -375,8 +375,9 @@ static void alone(int i, int rounds) {
         BAD(in < 0);
         close(in);
         BAD(unlink("inside"));
-        if ((r + i) % 3 == 0) unlink("lock");
+        // Without the name, another can make the file again and have it at once.
         atomic_store(&seen->stop, 0);
+        if ((r + i) % 3 == 0) unlink("lock");
         if (r & 1) take(fd, 0);
         close(fd);
     }
