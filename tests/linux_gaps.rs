@@ -91,3 +91,25 @@ fn a_udev_monitor_opens_and_hears_nothing() {
          epoll=0\nrecv=-1 EAGAIN\n"
     );
 }
+
+#[test]
+fn a_child_subreaper_waits_for_the_orphans_below_it() {
+    let (out, _) = output("musl/subreaper", &[], &[]);
+    // Without a subreaper the orphan goes to pid 1, and the wait for it fails here.
+    let expected = "\
+flag=0
+set=0
+flag=1
+inherited=0
+running: child 1 code 7
+running: waited the orphan, code 41
+zombie: child 1 code 7
+zombie: waited the orphan, code 43
+signals=1
+daemon: reaped 2, then ECHILD
+unset=0
+off: child 1 code 7
+off: waitpid=-1 No child process
+";
+    assert_eq!(out, expected);
+}

@@ -28,8 +28,9 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent,
-    TerminateProcess, TlsAlloc, WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_DUP_HANDLE,
+    PROCESS_SYNCHRONIZE, SetEvent, TerminateProcess, TlsAlloc, WaitForMultipleObjects,
+    WaitForSingleObject, WakeByAddressAll,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -676,6 +677,75 @@ fn watch_orphans() {
     }
 }
 
+/// Takes the orphans given to this process as a child subreaper: from then on they are its
+/// children, which it hears of and waits for.
+pub fn adopt_given() {
+    // Held throughout, so that a wait never sees a child neither given nor listed.
+    let mut list = children();
+    let mut any = false;
+    while let Some((pid, virt, process, done)) = tree::take_given() {
+        watch(process as HANDLE, done as HANDLE, pid, virt);
+        list.push(Child {
+            pid,
+            virt,
+            process: process as usize,
+            done: done as usize,
+        });
+        any = true;
+    }
+    drop(list);
+    if any {
+        threads::wake_all();
+    }
+}
+
+/// This process is ending: what it leaves, running or not yet waited for, goes to the nearest
+/// child subreaper above it. Without one, it goes to pid 1.
+fn give_children_away() {
+    adopt_given();
+    let Some(to) = tree::subreaper_above() else {
+        return;
+    };
+    // SAFETY: opens only to duplicate handles into it; closed below.
+    let reaper = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, to) };
+    if reaper.is_null() {
+        trace!("the subreaper {to} cannot be opened: its orphans go to pid 1");
+        return;
+    }
+    let give = |h: usize| {
+        let mut theirs: HANDLE = ptr::null_mut();
+        // SAFETY: duplicates a live handle of this process into the subreaper.
+        let ok = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                h as HANDLE,
+                reaper,
+                &mut theirs,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        (ok != 0).then_some(theirs as u64)
+    };
+    let list = std::mem::take(&mut *children());
+    let mut given = false;
+    for f in list {
+        if let (Some(process), Some(done)) = (give(f.process), give(f.done)) {
+            if tree::give_to(to, f.pid, f.virt, process, done) {
+                given = true;
+            } else {
+                trace!("no room to give child {} to the subreaper", f.virt);
+            }
+        }
+    }
+    // SAFETY: opened above.
+    unsafe { CloseHandle(reaper) };
+    if given {
+        tree::ring_for_memory(to);
+    }
+}
+
 /// Removes from the list, without counting them for anyone, the children that already ended.
 fn collect_finished() {
     let mut list = children();
@@ -819,6 +889,8 @@ impl Console {
 /// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
     crate::veh::tolerate_invalid_handle_from_now_on();
+    // Before anyone can learn of this end: a subreaper that waits for it looks for them next.
+    give_children_away();
     if !CLONED.load(Ordering::Relaxed) {
         crate::tty::restore();
         // Before anything of the container is written back or saved: the others could still write.
@@ -1006,6 +1078,7 @@ struct Wants {
 /// Child that `serve` accepts and whose state changed. `None` with WNOHANG.
 fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
     loop {
+        adopt_given();
         if signals::collect_alone() {
             collect_finished();
         }
@@ -1129,6 +1202,7 @@ fn write_rusage(end: u64, times: (u64, u64)) {
 
 /// wait4(pid, status, options, rusage).
 pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
+    adopt_given();
     let target = pid as i32;
     let self_pid = std::process::id();
     let serve = |f: &Child| match target {

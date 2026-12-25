@@ -83,6 +83,8 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_SET_CHILD_SUBREAPER: u64 = 36;
+    const PR_GET_CHILD_SUBREAPER: u64 = 37;
     const PR_SET_TIMERSLACK: u64 = 29;
     const PR_GET_TIMERSLACK: u64 = 30;
     const PR_SET_VMA: u64 = 0x5356_4d41;
@@ -111,6 +113,15 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
             0
         }
         PR_GET_TIMERSLACK => SLACK.get() as i64,
+        PR_SET_CHILD_SUBREAPER => {
+            crate::tree::set_subreaper(arg != 0);
+            0
+        }
+        PR_GET_CHILD_SUBREAPER => {
+            // SAFETY: the guest's int.
+            unsafe { mem::write(arg, 4, u64::from(crate::tree::is_subreaper())) };
+            0
+        }
         PR_SET_PDEATHSIG => set_pdeath_signal(arg),
         PR_GET_PDEATHSIG => {
             // SAFETY: the guest's int.

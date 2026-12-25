@@ -8,6 +8,7 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `prctl(PR_SET_CHILD_SUBREAPER)` and `PR_GET_CHILD_SUBREAPER`: the orphans below a subreaper become its\n  children, running or already ended, and it waits for them.
 - `/proc/<pid>` of itself and of the other processes of a container: `maps`, `smaps`, `smaps_rollup`, `limits`,
   `fd/`, `fdinfo/`, `cgroup`, `auxv`, `io` (counted), `ns/` and a fuller `status`; `oom_score` is computed as
   Linux does.

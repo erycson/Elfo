@@ -76,6 +76,10 @@ struct Slot {
     warning_memory: AtomicU32,
     /// Threads of the process besides its first: what `pids.max` counts is threads.
     extra: AtomicU32,
+    /// `PR_SET_CHILD_SUBREAPER`: the orphans below this process are given to it.
+    subreaper: AtomicU32,
+    /// Its parent ended and it was given to a subreaper: `was_born`, late, leaves it so.
+    moved: AtomicU32,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     pending: AtomicU64,
@@ -84,6 +88,20 @@ struct Slot {
     value: [AtomicU64; 65],
     /// What the other processes read in /proc: length, then the bytes (see `procfs::publish`).
     record: [AtomicU64; RECORD_WORDS],
+}
+
+const ADOPTIONS: usize = 256;
+
+#[repr(C)]
+struct Adoption {
+    /// The subreaper's real pid; 0 is a free entry and `u32::MAX` one being filled or emptied.
+    to: AtomicU32,
+    /// Real and guest pid of the child, and the handles of its process and of its end event,
+    /// already in the subreaper's own table.
+    pid: AtomicU32,
+    virt: AtomicU32,
+    process: AtomicU64,
+    done: AtomicU64,
 }
 
 #[repr(C)]
@@ -132,6 +150,8 @@ struct Table {
     unreaped: [AtomicU64; SLOTS],
     unreaped_uid: [AtomicU32; SLOTS],
     unreaped_top: AtomicUsize,
+    /// Children on their way to a subreaper, whose parent is ending.
+    adoptions: [Adoption; ADOPTIONS],
     slots: [Slot; SLOTS],
 }
 
@@ -555,6 +575,9 @@ fn listen() {
                 }
                 let _p = threads::port_host();
                 receive();
+                // Orphans given to a subreaper ring the same bell. Not in `receive`, which
+                // `wait` calls holding the list of children.
+                crate::process::adopt_given();
             }
         });
     if r.is_err() {
@@ -789,6 +812,81 @@ pub fn reaped(child: u32) {
     }
 }
 
+pub fn set_subreaper(on: bool) {
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)]
+            .subreaper
+            .store(u32::from(on), SeqCst);
+    }
+}
+
+pub fn is_subreaper() -> bool {
+    table().is_some_and(|t| t.slots[MY.load(SeqCst)].subreaper.load(SeqCst) != 0)
+}
+
+/// The nearest ancestor of this process that is a child subreaper.
+pub fn subreaper_above() -> Option<u32> {
+    let mut pid = ppid_real(self_pid());
+    // Bounded: a pid taken again could make a ring of the chain.
+    for _ in 0..SLOTS {
+        if pid == 1 {
+            break;
+        }
+        if slot(pid)?.subreaper.load(SeqCst) != 0 {
+            return Some(pid);
+        }
+        pid = ppid_real(pid);
+    }
+    None
+}
+
+/// Gives a child of this process, running or a zombie, to `to`, in whose handle table `process`
+/// and `done` already are. False when too many are on their way.
+pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
+    let Some(t) = table() else { return false };
+    let free = |a: &Adoption| {
+        let old = a.to.load(SeqCst);
+        let unused = old == 0 || (old != u32::MAX && slot(old).is_none());
+        unused && a.to.compare_exchange(old, u32::MAX, SeqCst, SeqCst).is_ok()
+    };
+    let Some(a) = t.adoptions.iter().find(|a| free(a)) else {
+        return false;
+    };
+    a.pid.store(pid, SeqCst);
+    a.virt.store(virt, SeqCst);
+    a.process.store(process, SeqCst);
+    a.done.store(done, SeqCst);
+    if let Some(v) = slot(pid) {
+        v.moved.store(1, SeqCst);
+        v.ppid.store(to, SeqCst);
+    }
+    let (from, into) = (u64::from(self_pid()) << 32, u64::from(to) << 32);
+    for e in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
+        let child = u64::from(pid);
+        let _ = e.compare_exchange(from | child, into | child, SeqCst, SeqCst);
+    }
+    a.to.store(to, SeqCst);
+    true
+}
+
+/// A child given to this process: (real pid, guest pid, process handle, end event).
+pub fn take_given() -> Option<(u32, u32, u64, u64)> {
+    let t = table()?;
+    let me = self_pid();
+    let a = t
+        .adoptions
+        .iter()
+        .find(|a| a.to.compare_exchange(me, u32::MAX, SeqCst, SeqCst).is_ok())?;
+    let got = (
+        a.pid.load(SeqCst),
+        a.virt.load(SeqCst),
+        a.process.load(SeqCst),
+        a.done.load(SeqCst),
+    );
+    a.to.store(0, SeqCst);
+    Some(got)
+}
+
 fn find_slot(t: &Table, pid: u32) -> Option<&Slot> {
     t.taken().iter().find(|v| v.pid.load(SeqCst) == pid)
 }
@@ -898,6 +996,8 @@ pub fn reserve() -> Option<usize> {
     let clear = |i: usize| {
         t.slots[i].pending.store(0, SeqCst);
         t.slots[i].extra.store(0, SeqCst);
+        t.slots[i].subreaper.store(0, SeqCst);
+        t.slots[i].moved.store(0, SeqCst);
         i
     };
     let number = |i: usize| {
@@ -925,7 +1025,9 @@ pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
         return;
     };
     let v = &t.slots[i];
-    if v.ppid.swap(parent, SeqCst) != parent || v.pid.load(SeqCst) == u32::MAX {
+    if v.moved.load(SeqCst) == 0 && v.ppid.swap(parent, SeqCst) != parent
+        || v.pid.load(SeqCst) == u32::MAX
+    {
         let own = apart.then(|| v.vpid.load(SeqCst));
         v.pgid
             .store(own.unwrap_or_else(|| p.pgid.load(SeqCst)), SeqCst);
