@@ -862,16 +862,40 @@ fn cut(base: u64, top: u64, a: u64, b: u64) -> Result<(), i64> {
             reserve(at, len, true)?;
         }
     }
-    for ((r, n, prot), pages) in committed.into_iter().zip(saved) {
-        commit(r, n)?;
-        for (at, data) in pages {
-            // SAFETY: just committed as read-write, with the lock of the memory map held.
-            unsafe { crate::mem::slice_mut(at, data.len()) }.copy_from_slice(&data);
-        }
-        protect(r, n, prot)?;
-    }
+    put_back(&committed, &saved)?;
     CUTS.fetch_add(1, SeqCst);
     Ok(())
+}
+
+/// Commits each region of `committed` again, with the pages of `saved`. Once committed it can be
+/// written, and reads as zeros until it has its contents: no other thread may run in between, or
+/// what it writes there is lost.
+fn put_back(committed: &[(u64, u64, u32)], saved: &[Vec<(u64, Vec<u8>)>]) -> Result<(), i64> {
+    if committed.is_empty() {
+        return Ok(());
+    }
+    let _turn = crate::others::turn();
+    let stopped = crate::others::stop();
+    // Nothing here allocates or takes a lock: a stopped thread may have it.
+    let mut result = Ok(());
+    for (&(r, n, prot), pages) in committed.iter().zip(saved) {
+        result = commit(r, n).and_then(|()| {
+            for (at, data) in pages {
+                // SAFETY: just committed as read-write, with the lock of the memory map held.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), *at as *mut u8, data.len());
+                }
+            }
+            protect(r, n, prot)
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+    if stopped {
+        crate::others::go_on();
+    }
+    result
 }
 
 /// Turns the private reservation [addr, addr+len), whole, back into a placeholder.

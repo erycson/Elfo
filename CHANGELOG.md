@@ -69,6 +69,8 @@ All notable changes to this project are written here. The format follows
   a container waiting.
 - Thousands of threads with large stacks no longer take all the memory that Windows can promise: when
   little is left, memory is committed as it is used.
+- With `--memory`, a write of one thread was lost, or it read zeros, when another thread replaced or
+  freed a piece of the same mapping at that moment.
 
 ## [0.2.3] - 2026-12-25
 
