@@ -57,6 +57,8 @@ All notable changes to this project are written here. The format follows
   state, which `XRSTOR` does not take, is cleared.
 - A program that steps through its own code gets the step also when the processor tells of it together
   with a stop of the loader at the next instruction.
+- When Elfo may create native links (an administrator, or Developer Mode), those in its own folders are
+  of the kind that Windows does not follow, as nothing looks for native ones there.
 
 ## [0.2.3] - 2026-12-25
 

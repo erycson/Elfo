@@ -1814,6 +1814,10 @@ impl Broker {
                 let (link, target_p) = (l.path(), l.path());
                 self.check_real(&link)?;
                 self.guard(&link, false)?;
+                // Links are not looked for in there.
+                if own(&link) {
+                    return Err(denied());
+                }
                 // The link's target (relative to its parent) must stay inside a root.
                 let parent = link.parent().ok_or_else(denied)?;
                 let real = std::fs::canonicalize(parent.join(&target_p))?;
