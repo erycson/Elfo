@@ -139,6 +139,7 @@ const SYS_LSEEK: u64 = 8;
 const SYS_FCNTL: u64 = 72;
 const SYS_GETCWD: u64 = 79;
 const SYS_OPENAT: u64 = 257;
+const SYS_OPENAT2: u64 = 437;
 const SYS_NEWFSTATAT: u64 = 262;
 const SYS_IOCTL: u64 = 16;
 const SYS_WRITEV: u64 = 20;
@@ -424,11 +425,14 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     }
     crate::iocount::count(nr, &a, r);
     // A file that shrinks takes its views with it (what grows is mapped on the access fault).
-    if matches!(
-        nr,
-        SYS_FALLOCATE | SYS_FTRUNCATE | SYS_TRUNCATE | SYS_OPEN | SYS_OPENAT | SYS_CREAT
-    ) {
-        crate::mm::follow();
+    const O_TRUNC: u64 = 0o1000;
+    match nr {
+        SYS_FALLOCATE | SYS_FTRUNCATE | SYS_TRUNCATE | SYS_CREAT => crate::mm::follow(),
+        SYS_OPEN if a[1] & O_TRUNC != 0 => crate::mm::follow(),
+        SYS_OPENAT if a[2] & O_TRUNC != 0 => crate::mm::follow(),
+        SYS_OPENAT2 => crate::mm::follow(),
+        SYS_OPEN | SYS_OPENAT => crate::mm::follow_others(),
+        _ => {}
     }
     r
 }
@@ -585,7 +589,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         434 => misc::pidfd_open(a[0], a[1]),
         424 => misc::pidfd_send_signal(a[0], a[1]),
         436 => misc::close_range(a[0], a[1], a[2]),
-        437 => misc::openat2(a[0], a[1], a[2], a[3]),
+        SYS_OPENAT2 => misc::openat2(a[0], a[1], a[2], a[3]),
         332 => misc::statx(a[0], a[1], a[2], a[4]),
         275 => misc::splice(a),
         310 => misc::process_vm(a, false),

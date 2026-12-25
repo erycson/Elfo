@@ -23,6 +23,9 @@ All notable changes to this project are written here. The format follows
 - A `syscall` with no room for a jump before it, such as the one in the `read` of glibc, takes along the
   comparison that follows it. Each `read` took an exception. What was found in the code of an image
   is looked for again once.
+- `open` no longer goes through every mapping of the process: only when it cuts a file, or another process
+  cut one in memory. `php artisan --version`, with its `vendor` in a named volume inside a bind
+  mount, went from 3.0 s to 1.0 with this and the changes above.
 
 ## [0.2.3] - 2026-12-25
 

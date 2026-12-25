@@ -3198,13 +3198,40 @@ fn ready(addr: u64, len: usize, write: bool) {
     }
 }
 
-/// After a syscall that may have shrunk a file: the views come to show what is there.
+/// The views come to show what other processes cut from files in memory. On disk, whoever shrinks a
+/// mapped file asks the others first (see [`lend`]).
+pub fn follow_others() {
+    if CUTS_SEEN.load(SeqCst) != crate::ram::cuts() {
+        follow();
+    }
+}
+
+/// [`crate::ram::cuts`] when the views were last looked at.
+static CUTS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// After a syscall that may have shrunk a file: the views come to show what is there. What is mapped
+/// from the image stays as it was, and is most of a program.
 pub fn follow() {
+    let cuts = crate::ram::cuts();
     let mut g = lock();
     let Some(st) = g.as_mut() else { return };
-    if let Err(e) = update(st, 0, u64::MAX >> 1) {
-        eprintln!("[loader] could not adjust the mappings to the files (errno {e})");
+    for (from, to) in may_change(st) {
+        if let Err(e) = update(st, from, to) {
+            eprintln!("[loader] could not adjust the mappings to the files (errno {e})");
+        }
     }
+    // Another thread that asks before this was done does it too.
+    CUTS_SEEN.store(cuts, SeqCst);
+}
+
+/// The mappings of files that a guest can write to.
+fn may_change(st: &State) -> Vec<(u64, u64)> {
+    let file = |v: &Vma| match &v.obj {
+        Obj::File(m) => matches!(*m.origin, Origin::Disk { .. } | Origin::Ram(_)),
+        _ => false,
+    };
+    let list = st.vmas.iter().filter(|(_, v)| file(v));
+    list.map(|(&from, v)| (from, v.end)).collect()
 }
 
 /// Removes all the disk file views; returns their private pages.

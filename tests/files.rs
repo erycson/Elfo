@@ -199,6 +199,12 @@ fn the_way_up_is_from_where_a_name_led() {
     in_every_mount("wayup", "wayup ok\n");
 }
 
+/// What another process cuts from a mapped file, and writes again, is seen in the mapping.
+#[test]
+fn a_mapping_shows_what_others_cut() {
+    in_every_mount("cutmap", "cutmap ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

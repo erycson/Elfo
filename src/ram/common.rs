@@ -29,7 +29,7 @@ const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
 /// Part of the name of what containers share, changed with the layout of what is in there: the
 /// containers of two versions of Elfo that run at the same time do not see each other's.
-const LAYOUT: u32 = 6;
+const LAYOUT: u32 = 7;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -89,6 +89,8 @@ pub struct Bus {
     pub moves: AtomicU64,
     /// Renames of directories on disk only.
     pub folders: AtomicU64,
+    /// Times a file in memory lost bytes that somebody may have mapped (see `mm::follow`).
+    pub cuts: AtomicU64,
     /// Who has each [`turn`] (see [`me`]; 0 is free).
     turns: [AtomicU64; TURNS],
     /// Odd while names on disk are on their way to another place (see `files::follow`).

@@ -837,6 +837,22 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
     Ok(())
 }
 
+/// How many times a file in memory lost bytes, in every container: they may share it.
+pub fn cuts() -> u64 {
+    // SAFETY: a field of the bus, only touched atomically.
+    unsafe { (*common::bus()).cuts.load(Ordering::Acquire) }
+}
+
+/// Counts one of those when dropped: after it was done, or left halfway by an error.
+struct Cut;
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { (*common::bus()).cuts.fetch_add(1, Ordering::Release) };
+    }
+}
+
 /// Keeps only the first `stay` bytes of segment `i`. A section's commit only comes back when it
 /// is closed: if there is something to give back, the beginning is copied to a new segment.
 fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -> Result<(), i64> {
@@ -1542,6 +1558,7 @@ impl RamNode {
                 Self::own(n, l)?;
             }
             if new_len < n.len {
+                let _cut = Cut;
                 for i in (new_len / n.step) as usize..n.segs.len() {
                     // SAFETY: vector of Seg.
                     if unsafe { n.segs.slice::<Seg>() }[i].id == 0 {
@@ -1585,6 +1602,7 @@ impl RamNode {
             if off >= end {
                 return Ok(());
             }
+            let _cut = Cut;
             for i in (off / no.step) as usize..no.segs.len() {
                 let begin = i as u64 * no.step;
                 if begin >= end {
