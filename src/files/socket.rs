@@ -2960,6 +2960,13 @@ impl Socket {
                             return Ok((0, 0, Vec::new()));
                         }
                         let mut m = vec![0u8; u32::from_le_bytes(t) as usize];
+                        // Said before the message leaves the host: a process killed in between
+                        // still holds it unread for its peer.
+                        if peek != 0
+                            && let Some((c, side)) = self.connected_channel()
+                        {
+                            scm_rights::peeked(c, side, true);
+                        }
                         self.exact(&mut m, 0)?;
                         m
                     }
