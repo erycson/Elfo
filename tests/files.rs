@@ -192,6 +192,13 @@ fn f_getfl_reports_o_largefile() {
     in_every_mount("largefile", "largefile ok\n");
 }
 
+/// `..` leaves the directory that the name before it led to, through a link or not, and directories
+/// open and list as such.
+#[test]
+fn the_way_up_is_from_where_a_name_led() {
+    in_every_mount("wayup", "wayup ok\n");
+}
+
 /// Runs the fixture `program DIR` with DIR in each kind of mount of a container.
 fn in_every_mount(program: &str, expected: &str) {
     let root = root_new(&format!("{program}-mounts"));

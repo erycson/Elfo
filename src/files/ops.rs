@@ -8,6 +8,7 @@ use super::{
     Fd, RamEntry, Table, disk, io_errno, is_proc, ram_key, resolve, volume_of, volume_ro, with,
 };
 use crate::files::permissions;
+use crate::hostfs::Way;
 use crate::nfs::client as nfs;
 use crate::procfs;
 use crate::ram::RamNode;
@@ -30,10 +31,7 @@ fn link_target(t: &Table, guest: &str) -> Option<String> {
         return None;
     }
     if let Some(key) = ram_key(t, guest) {
-        return match t.ram.get(&key) {
-            Some(RamEntry::Link(_, target)) => Some(target),
-            _ => None,
-        };
+        return t.ram.link(&key);
     }
     if super::overlay::from(guest).is_some() {
         return None;
@@ -43,7 +41,8 @@ fn link_target(t: &Table, guest: &str) -> Option<String> {
 }
 
 /// Absolute guest path, resolving "..", and the symbolic links of the components. On
-/// disk each component costs a query, so it is only looked at with `everything` (or when there is "..").
+/// disk each component costs a query, so it is only looked at with `everything`, or when one query says
+/// that there is a link before a "..".
 fn walk(
     t: &Table,
     base: &str,
@@ -58,12 +57,7 @@ fn walk(
     }
     // Inside a `chroot` the root is the jail directory: ".." does not go past it, and an absolute path
     // or link restarts there.
-    let jail: Vec<String> = t
-        .jail
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .map(str::to_string)
-        .collect();
+    let jail = t.jail.trim_end_matches('/');
     let together = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -71,47 +65,70 @@ fn walk(
     };
     // A link in the middle of the way (or at its end) is one the host would follow on its own,
     // out of the root or the volume: then each component is looked at.
+    let climbs = together.split('/').any(|c| c == "..");
     let mut look_disk = everything
-        || together.split('/').any(|c| c == "..")
-        || (!is_proc(&together) && super::crosses_link(&t.root, &together, follow_last));
+        || (!climbs && !is_proc(&together) && super::crosses_link(&t.root, &together, follow_last));
+    // The last name was a "..": the way up to here was looked at.
+    let mut climbing = false;
     let mut queue: Vec<String> = together.split('/').rev().map(str::to_string).collect();
-    let mut done: Vec<String> = if path.starts_with('/') {
-        jail.clone()
+    // The names gone through, each after a "/": "" is the root.
+    let mut done = if path.starts_with('/') {
+        jail.to_string()
     } else {
-        Vec::new()
+        String::new()
     };
+    let whole = |done: &str| if done.is_empty() { "/" } else { done }.to_string();
     let mut links = 0;
     while let Some(c) = queue.pop() {
+        let was_climbing = climbing && matches!(c.as_str(), "" | "." | "..");
+        climbing = was_climbing || c == "..";
         match c.as_str() {
             "" => {}
             // What a "." ends at, or a ".." leaves, has to be a directory: the caller looks,
             // out of the lock.
             "." => {
                 if queue.iter().all(|c| c.is_empty() || c == ".") {
-                    directories.push(format!("/{}", done.join("/")));
+                    directories.push(whole(&done));
                 }
             }
             ".." => {
                 if done != jail {
-                    directories.push(format!("/{}", done.join("/")));
-                    done.pop();
+                    let above = whole(&done);
+                    // Above what a ".." left there are only directories.
+                    let way = match (look_disk, was_climbing) {
+                        (true, _) => Way::Clear,
+                        (_, true) => Way::Directory,
+                        _ => super::way_up(t, &above),
+                    };
+                    match way {
+                        Way::Unsure => {
+                            directories.clear();
+                            followed.clear();
+                            return walk(t, base, path, follow_last, true, directories, followed);
+                        }
+                        Way::Clear => directories.push(above),
+                        Way::Directory => {}
+                    }
+                    done.truncate(done.rfind('/').unwrap_or(0));
                 }
             }
             _ => {
-                done.push(c);
+                let before = done.len();
+                done.push('/');
+                done.push_str(&c);
                 let last = queue.iter().all(|c| c.is_empty() || c == ".");
                 if last && !follow_last {
                     continue;
                 }
-                let current = format!("/{}", done.join("/"));
-                if is_proc(&current) && procfs::link_denied(&current) {
+                let current = done.as_str();
+                if is_proc(current) && procfs::link_denied(current) {
                     return Err(-EACCES);
                 }
                 // /proc/self/fd/N, /proc/<pid>/cwd and root lead to what they hold, whose
                 // name is already the whole one. A descriptor at the end of the way is left to
                 // the operation: it may hold what no name reaches any more.
-                if is_proc(&current)
-                    && let Some(link) = procfs::held_link(&current)
+                if is_proc(current)
+                    && let Some(link) = procfs::held_link(current)
                     && (!last || !matches!(link, procfs::Held::Fd(_)))
                     && let Some(target) = held(t, link)
                 {
@@ -120,28 +137,36 @@ fn walk(
                     look_disk = true;
                     continue;
                 }
-                if !look_disk && ram_key(t, &current).is_none() {
+                if !look_disk && ram_key(t, current).is_none() {
                     continue;
                 }
-                if let Some(target) = link_target(t, &current) {
+                if let Some(target) = link_target(t, current) {
                     links += 1;
                     if links > MAX_LINKS {
                         return Err(-ELOOP);
                     }
-                    done.pop();
                     // The last one of the way is judged by the caller, out of the lock.
                     if last {
-                        followed.push(current);
+                        followed.push(current.to_string());
                     }
                     if target.starts_with('/') {
-                        done.clone_from(&jail);
+                        done.clear();
+                        done.push_str(jail);
+                    } else {
+                        done.truncate(before);
                     }
                     queue.extend(target.split('/').rev().map(str::to_string));
                 }
             }
         }
     }
-    Ok(format!("/{}", done.join("/")))
+    let name = whole(&done);
+    if climbs && !look_disk && !is_proc(&name) && super::crosses_link(&t.root, &name, follow_last) {
+        directories.clear();
+        followed.clear();
+        return walk(t, base, path, follow_last, true, directories, followed);
+    }
+    Ok(name)
 }
 
 /// The name of what `link`, one of /proc, holds.

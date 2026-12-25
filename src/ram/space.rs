@@ -222,6 +222,19 @@ impl Space {
         Some(RamNode::peek(space.name(i).no))
     }
 
+    /// The target of the symbolic link `path`; None if it is none. What it is not is not opened: every
+    /// name of every path is asked.
+    pub fn link(&self, path: &str) -> Option<String> {
+        crate::nfs::client::refresh(path);
+        let _t = common::lock();
+        let (space, path) = self.of(path);
+        let no = space.name(space.search(path.as_bytes()).ok()?).no;
+        if RamNode::peek(no).1 & S_IFMT != S_IFLNK {
+            return None;
+        }
+        Some(RamNode::open(no).target())
+    }
+
     /// Whether there is anything in the directory `path`, without asking a server.
     pub fn occupied(&self, path: &str) -> bool {
         let _t = common::lock();

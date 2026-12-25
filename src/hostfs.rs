@@ -789,8 +789,8 @@ fn dos_root(root: &Path) -> Option<String> {
     Some(key(Path::new(&String::from_utf16_lossy(&name))))
 }
 
-/// One `NtQueryAttributesFile` that refuses to go through links: the status and the attributes
-/// of the last name asked about. `None`: there is no name to ask about, or the folder is unknown.
+/// One query that refuses to go through links: the status and the attributes of the last name
+/// asked about. `None`: there is no name to ask about, or the folder is unknown.
 fn query_links(root: &Path, rest: &Path, follow: bool) -> Option<(i32, u32)> {
     let mut parts: Vec<_> = rest.components().map(|c| c.as_os_str()).collect();
     if !follow {
@@ -821,11 +821,17 @@ fn query_links(root: &Path, rest: &Path, follow: bool) -> Option<(i32, u32)> {
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
     };
-    let mut info = BasicInformation::default();
-    // SAFETY: the name, the attributes and the output live across the call.
-    let status = unsafe { NtQueryAttributesFile(&object, &mut info) };
+    let (status, attributes) =
+        crate::files::disk::attributes_by_name(&object).unwrap_or_else(|| {
+            // A share does not know that query. On a local disk this one costs more: with a filter
+            // over the disk it becomes a whole open.
+            let mut info = BasicInformation::default();
+            // SAFETY: the name, the attributes and the output live across the call.
+            let status = unsafe { NtQueryAttributesFile(&object, &mut info) };
+            (status, info.attributes)
+        });
     ABSENT.set(status == STATUS_OBJECT_NAME_NOT_FOUND);
-    Some((status, info.attributes))
+    Some((status, attributes))
 }
 
 fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
@@ -836,35 +842,62 @@ fn query_crosses(root: &Path, rest: &Path, follow: bool) -> bool {
     })
 }
 
-/// Whether it is certain that no name of `rest` inside `root` is a link (with `follow`, the last
-/// one counts). `false` also when this process cannot tell. Unlike [`crosses_link`] it looks at
-/// the loader's own folders too, where the guest makes links.
-pub fn link_free(root: &Path, rest: &Path, follow: bool) -> bool {
+/// What one query tells of the names that lead to something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// One of them is a link, or this process cannot tell.
+    Unsure,
+    /// None of them is a link.
+    Clear,
+    /// The same, and the last one is a directory.
+    Directory,
+}
+
+/// Whether a name of `rest` inside `root` is a link (with `follow`, the last one counts). Unlike
+/// [`crosses_link`] it looks at the loader's own folders too, where the guest makes links.
+pub fn way(root: &Path, rest: &Path, follow: bool) -> Way {
     if rest.components().count() < if follow { 1 } else { 2 } {
-        return true;
+        return Way::Clear;
     }
     if !reach(root) {
-        return false;
+        return Way::Unsure;
     }
-    query_links(root, rest, follow).is_some_and(|(status, attributes)| {
-        matches!(
-            status,
-            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
-        ) || (status >= 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-    })
+    match query_links(root, rest, follow) {
+        Some((STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND, _)) => Way::Clear,
+        Some((0.., attributes)) if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+            if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                Way::Directory
+            } else {
+                Way::Clear
+            }
+        }
+        _ => Way::Unsure,
+    }
 }
 
 /// Folders only the loader and the guest fill (images, containers, named volumes): no link
 /// made on the Windows side can be in them, so they are not looked at.
 pub fn own(root: &Path) -> bool {
+    static KNOWN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
     static HOME: OnceLock<Option<String>> = OnceLock::new();
-    HOME.get_or_init(|| {
-        std::path::absolute(crate::store::home())
-            .ok()
-            .map(|h| key(&h))
-    })
-    .as_deref()
-    .is_some_and(|home| inside(&key(root), home))
+    // Another thread may have had it when this process was forked: then nobody lets go of it.
+    let mut known = KNOWN.try_lock().ok();
+    if let Some((_, own)) = known.iter().flat_map(|k| k.iter()).find(|(r, _)| r == root) {
+        return *own;
+    }
+    let own = HOME
+        .get_or_init(|| {
+            std::path::absolute(crate::store::home())
+                .ok()
+                .map(|h| key(&h))
+        })
+        .as_deref()
+        .is_some_and(|home| inside(&key(root), home));
+    // Asked with each path, of the few folders there are.
+    if let Some(known) = known.as_mut().filter(|k| k.len() < 64) {
+        known.push((root.to_path_buf(), own));
+    }
+    own
 }
 
 thread_local! {

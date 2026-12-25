@@ -16,6 +16,10 @@ All notable changes to this project are written here. The format follows
 - Opening and listing a folder of a volume or bind mount no longer goes through the loader outside the
   sandbox: `scandir` of a folder in a named volume went from 1.05 ms to 0.21, and reading the
   6,000 files of a tree of folders from 1.64 ms per file to 0.44, with the changes below.
+- A path with `..`, or in a volume mounted inside another one, no longer opens each folder on its way:
+  a query says whether there is a link. In the same volume a `stat` that took 344 us takes 58, and
+  one of a missing name in a nested volume went from 747 us to 68. Names in a container's own
+  root cost about half too.
 
 ## [0.2.3] - 2026-12-25
 

@@ -30,7 +30,7 @@ pub use meta::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, Time};
 pub use objects::Object;
 pub use pipe::{adopt, create_pipe};
 
-use crate::hostfs::Open as OpenOptions;
+use crate::hostfs::{Open as OpenOptions, Way};
 use crate::maps::Behind;
 use crate::procfs;
 pub use crate::ram::RamEntry;
@@ -39,6 +39,7 @@ use crate::sys::errno::ENXIO;
 use crate::sys::errno::*;
 use crate::{bell, signals, threads};
 use meta::{S_IFCHR, S_IFIFO};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -478,7 +479,16 @@ pub fn tmpfs_from_env() -> Vec<String> {
 /// Normalized guest path ("/a/b"), without "." and repeated slashes.
 /// Returns None if there is ".." (`ops` resolves "..").
 fn norm(guest: &str) -> Option<String> {
-    let mut out = String::new();
+    clean(guest).map(Cow::into_owned)
+}
+
+/// The same, without a copy of what is already so: every call on a name asks several times.
+fn clean(guest: &str) -> Option<Cow<'_, str>> {
+    let mut names = guest.split('/');
+    if names.next() == Some("") && names.all(|n| !matches!(n, "" | "." | "..")) {
+        return Some(Cow::Borrowed(guest));
+    }
+    let mut out = String::with_capacity(guest.len() + 1);
     for comp in guest.split('/') {
         match comp {
             "" | "." => {}
@@ -492,7 +502,7 @@ fn norm(guest: &str) -> Option<String> {
     if out.is_empty() {
         out.push('/');
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 impl Table {
@@ -567,12 +577,12 @@ pub fn mount_volumes(volumes: Vec<Volume>) -> Result<(), String> {
 
 /// The volume containing `guest` (the one with the longest path) and the rest of the path inside it.
 fn volume_of(guest: &str) -> Option<(&'static Volume, String)> {
-    let key = norm(guest)?;
+    let key = clean(guest)?;
     VOLUMES
         .get()?
         .iter()
         .filter(|v| {
-            key == v.guest
+            key == v.guest.as_str()
                 || (key.starts_with(v.guest.as_str())
                     && key.as_bytes().get(v.guest.len()) == Some(&b'/'))
         })
@@ -630,16 +640,13 @@ fn volume_ro(guest: &str) -> bool {
 
 /// RAM key if `guest` is under a configured prefix; None if it is on disk.
 fn ram_key(t: &Table, guest: &str) -> Option<String> {
-    let key = norm(guest)?;
-    if volume_of(&key).is_some() {
-        return None;
-    }
+    let key = clean(guest)?;
     let inside = t.tmpfs.iter().any(|pre| {
         pre == "/"
-            || key == *pre
+            || key == pre.as_str()
             || (key.starts_with(pre.as_str()) && key.as_bytes().get(pre.len()) == Some(&b'/'))
     });
-    inside.then_some(key)
+    (inside && volume_of(&key).is_none()).then(|| key.into_owned())
 }
 
 #[cfg(test)]
@@ -729,6 +736,10 @@ const TRAILING: &[char] = &['.', ' '];
 fn name_host(name: &str) -> String {
     // "." and ".." are not names: they come in the targets of relative links.
     if matches!(name, "." | "..") {
+        return name.to_string();
+    }
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    if name.bytes().all(plain) && !name.ends_with('.') {
         return name.to_string();
     }
     let last = name.char_indices().next_back().map(|(i, _)| i);
@@ -855,25 +866,40 @@ pub fn crosses_link(root: &Path, guest: &str, follow: bool) -> bool {
 /// looking for one name at a time would end at the same path. `false` also when only that walk
 /// can tell.
 fn link_free(t: &Table, guest: &str, follow: bool) -> bool {
+    way(t, guest, follow) != Way::Unsure
+}
+
+fn way(t: &Table, guest: &str, follow: bool) -> Way {
     if is_proc(guest) || ram_key(t, guest).is_some() {
-        return false;
+        return Way::Unsure;
     }
     let Some(clean) = norm(guest) else {
-        return false;
+        return Way::Unsure;
     };
     let ask = |base: &Path, rest: &str, follow| {
-        join(PathBuf::new(), rest).is_ok_and(|r| crate::hostfs::link_free(base, &r, follow))
+        join(PathBuf::new(), rest).map_or(Way::Unsure, |r| crate::hostfs::way(base, &r, follow))
     };
     match volume_of(&clean) {
-        // The names above the mount point are in the container's layer (or in an outer volume,
-        // which only the walk sorts out).
+        // The names above the mount point are in the container's layer, or in an outer volume.
         Some((v, rest)) => {
             let above = v.guest.rsplit_once('/').map_or("", |(d, _)| d);
-            volume_of(above).is_none()
-                && ram_link_free(t, above).unwrap_or_else(|| ask(&t.root, above, true))
-                && ask(&v.host, &rest, follow)
+            if ram_link_free(t, above).unwrap_or_else(|| link_free(t, above, true)) {
+                ask(&v.host, &rest, follow)
+            } else {
+                Way::Unsure
+            }
         }
         None => ask(&t.root, &clean, follow),
+    }
+}
+
+/// Whether a ".." may leave the directory `dir`, already without the links of /proc and of the RAM
+/// layer, for the name above it: no link on disk leads to it.
+fn way_up(t: &Table, dir: &str) -> Way {
+    if is_proc(dir) || ram_key(t, dir).is_some() {
+        Way::Clear
+    } else {
+        way(t, dir, true)
     }
 }
 
@@ -883,7 +909,7 @@ fn ram_link_free(t: &Table, dir: &str) -> Option<bool> {
     let ends = dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]);
     for end in ends.filter(|&end| end != 0) {
         let key = ram_key(t, &dir[..end])?;
-        if matches!(t.ram.get(&key), Some(RamEntry::Link(..))) {
+        if t.ram.link(&key).is_some() {
             return Some(false);
         }
     }
@@ -1293,6 +1319,10 @@ fn io_errno(e: &io::Error) -> i64 {
 
 /// true if the guest path is in /proc (virtual).
 fn is_proc(guest: &str) -> bool {
+    // Asked of every name of every path.
+    if !guest.starts_with("/proc") && !guest.starts_with("/sys/") {
+        return false;
+    }
     guest == "/proc"
         || guest.starts_with("/proc/")
         || guest == "/sys/devices/system/cpu"

@@ -113,6 +113,11 @@ const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034_u32 as i32;
 const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003A_u32 as i32;
 /// The file is being removed: on Linux its name is gone by now.
 const STATUS_DELETE_PENDING: NTSTATUS = 0xC000_0056_u32 as i32;
+const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002_u32 as i32;
+const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003_u32 as i32;
+const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000D_u32 as i32;
+const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = 0xC000_0010_u32 as i32;
+const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BB_u32 as i32;
 
 fn handle(f: &File) -> HANDLE {
     f.as_raw_handle() as HANDLE
@@ -267,6 +272,33 @@ fn stat_by_name(path: &Path) -> Option<io::Result<Stat>> {
         0.. if s.attributes & ATTR_REPARSE == 0 => Some(Ok(to_stat(&s, || 0).0)),
         _ => None,
     }
+}
+
+/// The status and the attributes of a name, asked without opening it. `None`: the file system does
+/// not answer that.
+pub(crate) fn attributes_by_name(object: &OBJECT_ATTRIBUTES) -> Option<(i32, u32)> {
+    let mut s = StatLx::default();
+    // SAFETY: the structure is only integers.
+    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: the caller's object and the buffers live across the call.
+    let status = unsafe {
+        NtQueryInformationByName(
+            object,
+            &mut io,
+            (&raw mut s).cast(),
+            size_of::<StatLx>() as u32,
+            FILE_STAT_LX_INFORMATION,
+        )
+    };
+    let unknown = matches!(
+        status,
+        STATUS_INVALID_PARAMETER
+            | STATUS_NOT_SUPPORTED
+            | STATUS_INVALID_INFO_CLASS
+            | STATUS_NOT_IMPLEMENTED
+            | STATUS_INVALID_DEVICE_REQUEST
+    );
+    (!unknown).then_some((status, s.attributes))
 }
 
 /// The name is certainly not there (asked in one cheap call).
