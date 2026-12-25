@@ -23,7 +23,7 @@ impl Walk<'_> {
     /// Takes as code each `syscall` made again when a signal cut it short, and what it leads to.
     pub fn retried(&mut self) {
         let mut at = 0;
-        while let Some(site) = self.suspect(at) {
+        while let Some(site) = self.suspect(at, self.code.len()) {
             at = site + 1;
             if let Some(from) = self.retries(site) {
                 // Nothing tells where its function starts, nor what else leads into it.
@@ -78,7 +78,7 @@ impl Walk<'_> {
     /// seems to start, and jumps in it that agree with each other.
     pub fn islands(&mut self) {
         let mut at = 0;
-        while let Some(place) = self.suspect(at) {
+        while let Some(place) = self.suspect(at, self.code.len()) {
             at = place + 1;
             if self.out.inside.has(place) && self.out.inside.has(place + 1) {
                 continue;
@@ -155,8 +155,11 @@ impl Walk<'_> {
     /// The bytes of the instructions `found` are inside them.
     pub fn settle(&mut self, found: &[(u32, u8)]) {
         for &(at, len) in found {
-            // A `syscall` seen this way is not proven to be one.
-            if self.decode(at as usize).code() != Code::Syscall {
+            // A `syscall` seen this way is not proven to be one. It ends in its two bytes.
+            let end = at as usize + usize::from(len);
+            if !self.code[..end].ends_with(&[0x0F, 0x05])
+                || self.decode(at as usize).code() != Code::Syscall
+            {
                 self.out.inside.set_run(at as usize, len.into());
             }
         }

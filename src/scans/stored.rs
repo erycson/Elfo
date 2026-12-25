@@ -11,9 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 
-const MAGIC: [u8; 8] = *b"ELFOSCN2";
+/// Which code finds the places. To be raised with every change to it that finds other ones: what is
+/// kept by an Elfo with another number is not used, and with the same one it is. The test
+/// `the_number_changes_with_the_code` fails until that was thought about.
+const FINDER: u64 = 1;
+const MAGIC: [u8; 8] = *b"ELFOSCN3";
 /// What the name of the file ends in, in place of the `flat` of the image.
-const EXTENSION: &str = "scans2";
+const EXTENSION: &str = "scans3";
 /// Most places kept for one image.
 const MOST: usize = 4096;
 /// The longest run of code a container may name.
@@ -44,8 +48,9 @@ pub(super) fn find(hash: [u64; 2], len: usize) -> Option<Vec<Found>> {
 /// The file of one image, in the loader outside the sandbox.
 pub struct Store {
     path: PathBuf,
-    /// Of the loader and of the image: another of either makes what is kept worthless.
-    identity: [u64; 4],
+    /// Of what finds the places, and the length and date of the image: another of either makes what
+    /// is kept worthless.
+    identity: [u64; 3],
     image: File,
     table: Table,
 }
@@ -57,15 +62,13 @@ impl Store {
         if path.extension()? != "flat" {
             return None;
         }
-        let loader = std::env::current_exe().ok()?.metadata().ok()?;
         let meta = image.metadata().ok()?;
         let identity = [
-            loader.len() << 1 | u64::from(crate::fsemu::native()),
-            loader.last_write_time(),
+            FINDER << 1 | u64::from(crate::fsemu::native()),
             meta.len(),
             meta.last_write_time(),
         ];
-        // Its own name: the versions before this one kept another set of places in `.scans`.
+        // Its own name: older versions keep theirs, in another form, in `.scans` and `.scans2`.
         let path = path.with_extension(EXTENSION);
         let table = std::fs::read(&path)
             .ok()
@@ -115,7 +118,7 @@ impl Store {
     fn add(&mut self, at: u64, len: u64, file_at: u64) -> bool {
         let inside = at
             .checked_add(len)
-            .is_some_and(|end| end <= self.identity[2]);
+            .is_some_and(|end| end <= self.identity[1]);
         if self.table.len() >= MOST
             || len == 0
             || len > LONGEST
@@ -161,7 +164,7 @@ impl Store {
     }
 }
 
-fn encode(identity: [u64; 4], table: &Table) -> Vec<u8> {
+fn encode(identity: [u64; 3], table: &Table) -> Vec<u8> {
     let mut out = MAGIC.to_vec();
     let mut put = |v: u64| out.extend_from_slice(&v.to_le_bytes());
     identity.into_iter().for_each(&mut put);
@@ -177,14 +180,14 @@ fn encode(identity: [u64; 4], table: &Table) -> Vec<u8> {
 }
 
 /// `None` for a file that is not one of these; what is cut short at its end is left out.
-fn decode(bytes: &[u8]) -> Option<([u64; 4], Table)> {
+fn decode(bytes: &[u8]) -> Option<([u64; 3], Table)> {
     let mut words = bytes
         .strip_prefix(&MAGIC)?
         .as_chunks::<8>()
         .0
         .iter()
         .map(|w| u64::from_le_bytes(*w));
-    let identity = [words.next()?, words.next()?, words.next()?, words.next()?];
+    let identity = [words.next()?, words.next()?, words.next()?];
     let mut table = Table::new();
     while let (Some(at), Some(len), Some(count)) = (words.next(), words.next(), words.next()) {
         let count = usize::try_from(count).ok()?;
@@ -208,14 +211,58 @@ fn decode(bytes: &[u8]) -> Option<([u64; 4], Table)> {
 mod tests {
     use super::*;
 
+    /// The code that decides which places are found, without comments, blank lines nor tests, and
+    /// the version of the decoder.
+    fn finder() -> String {
+        const FILES: [&str; 7] = [
+            include_str!("../rewrite.rs"),
+            include_str!("../rewrite/reach.rs"),
+            include_str!("../rewrite/reach/ahead.rs"),
+            include_str!("../rewrite/reach/islands.rs"),
+            include_str!("../elf/layout.rs"),
+            include_str!("../elf.rs"),
+            include_str!("../scans.rs"),
+        ];
+        let mut code = String::new();
+        for file in FILES {
+            let tests = file.lines().position(|l| l == "mod tests {");
+            for line in file.lines().take(tests.unwrap_or(usize::MAX)) {
+                let line = line.trim();
+                if !line.is_empty() && !line.starts_with("//") {
+                    code.push_str(line);
+                    code.push('\n');
+                }
+            }
+        }
+        let mut lock = include_str!("../../Cargo.lock").lines();
+        lock.find(|l| *l == "name = \"iced-x86\"");
+        code.push_str(lock.next().expect("the version of the decoder"));
+        crate::sha256::hex(code.as_bytes())
+    }
+
+    #[test]
+    fn the_number_changes_with_the_code() {
+        // `rewrite/arrive.rs` and `rewrite/built.rs` use what was found, and find nothing.
+        const OF: (u64, &str) = (
+            1,
+            "970c78e5b7c4a5b11b6e2e8eea8a6d17fc9f3b1ba6cf796476e6720ae35ddce1",
+        );
+        let now = (FINDER, finder());
+        assert!(
+            (now.0, now.1.as_str()) == OF,
+            "the code that finds the places changed. If it finds other ones, raise `FINDER`: what \
+             is kept beside the images would hide the change. Then write here {now:?}"
+        );
+    }
+
     #[test]
     fn what_is_kept_comes_back() {
         let mut table = Table::new();
         table.insert((4096, 100), vec![Found { at: 3, begin: 1 }]);
         table.insert((8192, 50), Vec::new());
-        let bytes = encode([1, 2, 3, 4], &table);
+        let bytes = encode([1, 2, 3], &table);
         let (identity, back) = decode(&bytes).expect("one of these");
-        assert_eq!(identity, [1, 2, 3, 4]);
+        assert_eq!(identity, [1, 2, 3]);
         assert_eq!(back.len(), 2);
         assert_eq!(back[&(4096, 100)][0].begin, 1);
         // Cut short, the last one is left out and the rest stands.

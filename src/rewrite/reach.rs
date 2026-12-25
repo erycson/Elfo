@@ -7,8 +7,10 @@
 //! another one or to what a symbol says is data was not code, back to the last call: that one did
 //! not return.
 
+mod ahead;
 mod islands;
 
+use ahead::{Ahead, Flow, Step};
 use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
     OpAccess, OpKind, Register,
@@ -86,6 +88,22 @@ impl Bits {
         self.0[word + 1] |= (bits >> 64) as u64;
     }
 
+    /// Sets the bits of `from..to`, any number of them.
+    fn set_range(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let (first, last) = (from / 64, (to - 1) / 64);
+        let (low, high) = (u64::MAX << (from % 64), u64::MAX >> (63 - (to - 1) % 64));
+        if first == last {
+            self.0[first] |= low & high;
+            return;
+        }
+        self.0[first] |= low;
+        self.0[first + 1..last].fill(u64::MAX);
+        self.0[last] |= high;
+    }
+
     /// The first bit from `at` on, before `end`, that is `set` or is not.
     fn first(&self, at: usize, end: usize, set: bool) -> Option<usize> {
         let flip = if set { 0 } else { u64::MAX };
@@ -161,7 +179,11 @@ impl Reached {
 
 /// Follows `code`, loaded at `ip0`, from what is `known`.
 pub fn reach(code: &[u8], ip0: u64, known: &Known) -> Reached {
-    let mut walk = Walk::new(code, ip0, known);
+    walk(code, ip0, known, Ahead::of(code))
+}
+
+fn walk(code: &[u8], ip0: u64, known: &Known, ahead: Ahead) -> Reached {
+    let mut walk = Walk::new(code, ip0, known, ahead);
     for &(from, _) in &known.functions {
         walk.from(from as usize);
     }
@@ -186,6 +208,7 @@ struct Walk<'a> {
     bare: bool,
     ip0: u64,
     decoder: Decoder<'a>,
+    ahead: Ahead,
     out: Reached,
     /// The places known beforehand, and where functions end.
     roots: Bits,
@@ -244,13 +267,14 @@ struct Later {
 }
 
 impl<'a> Walk<'a> {
-    fn new(code: &'a [u8], ip0: u64, known: &Known) -> Walk<'a> {
+    fn new(code: &'a [u8], ip0: u64, known: &Known, ahead: Ahead) -> Walk<'a> {
         let bits = || Bits::new(code.len());
         let mut walk = Walk {
             code,
             bare: known.bare,
             ip0,
             decoder: Decoder::with_ip(64, code, ip0, DecoderOptions::NONE),
+            ahead,
             out: Reached {
                 starts: bits(),
                 covered: bits(),
@@ -290,15 +314,12 @@ impl<'a> Walk<'a> {
             walk.out.targets.set(at.min(len) as usize);
         }
         for &(from, to) in &known.objects {
-            for at in from.min(len)..to.min(len) {
-                walk.data.set(at as usize);
-            }
+            (walk.data).set_range(from.min(len) as usize, to.min(len) as usize);
         }
         for &(from, to) in &known.holes {
-            for at in from.min(len)..to.min(len) {
-                walk.data.set(at as usize);
-                walk.holes.set(at as usize);
-            }
+            let (from, to) = (from.min(len) as usize, to.min(len) as usize);
+            walk.data.set_range(from, to);
+            walk.holes.set_range(from, to);
         }
         walk
     }
@@ -416,16 +437,17 @@ impl<'a> Walk<'a> {
         let inside = if any {
             covered.first(at, end, false)?
         } else {
-            self.suspect(at).filter(|&at| at < end)?
+            self.suspect(at, end)?
         };
         let from = covered.last(at, inside).map_or(at, |p| p + 1);
         Some((from, covered.first(inside, end, true).unwrap_or(end)))
     }
 
-    /// The next bytes of a `syscall` from `at` on that no instruction found covers.
-    fn suspect(&self, mut at: usize) -> Option<usize> {
+    /// The next bytes of a `syscall` from `at` on, starting before `end`, that no instruction found
+    /// covers.
+    fn suspect(&self, mut at: usize, end: usize) -> Option<usize> {
         loop {
-            at += syscall_bytes(self.code.get(at..)?)?;
+            at += syscall_bytes(self.code.get(at..self.code.len().min(end + 1))?)?;
             if !self.out.covered.has(at) && !self.out.covered.has(at + 1) {
                 return Some(at);
             }
@@ -690,9 +712,6 @@ impl<'a> Walk<'a> {
             return;
         }
         self.drop_run();
-        self.decoder.set_position(at).expect("inside the code");
-        self.decoder.set_ip(self.ip0 + at as u64);
-        let mut ins = Instruction::default();
         loop {
             if at >= self.code.len() {
                 // The code goes on where it cannot be seen.
@@ -701,83 +720,81 @@ impl<'a> Walk<'a> {
             if self.out.starts.has(at) {
                 return self.keep_run();
             }
-            self.decoder.decode_out(&mut ins);
-            if ins.is_invalid() || !self.fits(at, ins.len()) {
+            let step = self.step(at);
+            let Some(step) = step.filter(|s| self.fits(at, s.len)) else {
                 if let Some(attempt) = &mut self.attempt {
                     attempt.failed = true;
                 }
                 return self.drop_run();
-            }
-            let site = ins.code() == Code::Syscall || ins.segment_prefix() == Register::FS;
-            self.run.push((at as u32, ins.len() as u8, site));
-            let end = at + ins.len();
-            let alone = self.attempt.as_ref().is_some_and(|a| a.alone);
-            match ins.flow_control() {
-                FlowControl::Next => {
-                    if ins.mnemonic() == Mnemonic::Hlt {
-                        return self.keep_run();
-                    }
-                    if ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand() {
-                        let target = ins.ip_rel_memory_address().wrapping_sub(self.ip0);
-                        if target < self.code.len() as u64 {
-                            self.run_leads.push(target as u32);
-                        }
-                    }
-                }
-                FlowControl::UnconditionalBranch => {
-                    self.jump(&ins);
+            };
+            self.run.push((at as u32, step.len as u8, step.site));
+            let end = at + step.len;
+            match step.flow {
+                Flow::Next => {}
+                Flow::Address => self.run_leads.extend(step.to.map(|to| to as u32)),
+                Flow::Jump => {
+                    self.run_targets.extend(step.to.map(|to| to as u32));
                     return self.keep_run();
                 }
-                FlowControl::ConditionalBranch | FlowControl::XbeginXabortXend => self.jump(&ins),
-                FlowControl::Call => {
-                    if ins.code() != Code::Syscall && !alone {
-                        self.jump(&ins);
-                        // One that takes its return address starts no function.
-                        self.run_call = self.target(&ins).filter(|_| !self.takes_return(&ins));
+                Flow::Branch => self.run_targets.extend(step.to.map(|to| to as u32)),
+                Flow::Call => {
+                    // One that takes its return address starts no function.
+                    let takes_return = step.to.is_some_and(|to| self.takes_return(to, end));
+                    if !self.attempt.as_ref().is_some_and(|a| a.alone) {
+                        self.run_targets.extend(step.to.map(|to| to as u32));
+                        self.run_call = step.to.filter(|_| !takes_return);
                     }
                     self.keep_run();
-                    if self.ends.has(end) || self.takes_return(&ins) {
+                    if self.ends.has(end) || takes_return {
                         return;
                     }
                 }
-                FlowControl::IndirectCall => {
+                Flow::CallThrough => {
                     self.keep_run();
                     if self.ends.has(end) {
                         return;
                     }
                 }
-                FlowControl::IndirectBranch => {
+                Flow::JumpThrough => {
                     self.keep_run();
-                    // One through a pointer at a fixed place, as those of the PLT, leads elsewhere.
-                    if ins.op0_kind() == OpKind::Register || ins.memory_index() != Register::None {
-                        self.out.indirect.push(at as u32);
-                    }
+                    self.out.indirect.push(at as u32);
                     return;
                 }
-                FlowControl::Return | FlowControl::Exception => return self.keep_run(),
-                FlowControl::Interrupt => {
-                    if ins.mnemonic() == Mnemonic::Int3 {
-                        return self.keep_run();
-                    }
-                }
+                Flow::JumpPointer | Flow::End => return self.keep_run(),
             }
             at = end;
         }
     }
 
-    /// Does `call` lead to a `pop`? What follows it is then what the function takes the address
-    /// of, constants as a rule, and not where it returns.
-    fn takes_return(&self, call: &Instruction) -> bool {
-        let Some(at) = self.target(call) else {
-            return false;
-        };
+    /// The instruction at `at`, or `None` if there is none.
+    fn step(&mut self, at: usize) -> Option<Step> {
+        if let Some(len) = self.ahead.plain(at) {
+            return Some(Step {
+                len,
+                flow: Flow::Next,
+                site: false,
+                to: None,
+            });
+        }
+        if let Some(step) = Step::short(self.code, at) {
+            return Some(step);
+        }
+        self.decoder.set_position(at).expect("inside the code");
+        self.decoder.set_ip(self.ip0 + at as u64);
+        let i = self.decoder.decode();
+        (!i.is_invalid()).then(|| Step::of(&i, self.ip0, self.code.len()))
+    }
+
+    /// Does a call to `at`, followed by `next`, lead to a `pop`? What follows it is then what the
+    /// function takes the address of, constants as a rule, and not where it returns.
+    fn takes_return(&self, at: usize, next: usize) -> bool {
         // `pop r64`, for r8 to r15 too, and to memory.
         let pops = match self.code[at..] {
             [0x40..=0x4F, 0x58..=0x5F | 0x8F, ..] => true,
             [first, ..] => matches!(first, 0x58..=0x5F | 0x8F),
             [] => false,
         };
-        pops && at != (call.next_ip() - self.ip0) as usize
+        pops && at != next
     }
 
     /// Is an instruction of `len` bytes at `at`, where none starts, free of others and of data?
@@ -813,21 +830,6 @@ impl<'a> Walk<'a> {
         self.out.covered.some(at + 1, len - 1) == 0
     }
 
-    fn target(&self, i: &Instruction) -> Option<usize> {
-        let near = matches!(
-            i.op0_kind(),
-            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-        );
-        let at = i.near_branch_target().wrapping_sub(self.ip0);
-        (near && at < self.code.len() as u64).then_some(at as usize)
-    }
-
-    fn jump(&mut self, i: &Instruction) {
-        if let Some(at) = self.target(i) {
-            self.run_targets.push(at as u32);
-        }
-    }
-
     fn keep_run(&mut self) {
         let known = |at: usize| self.roots.has(at) || self.called.has(at);
         if let Some(attempt) = &mut self.attempt {
@@ -847,9 +849,13 @@ impl<'a> Walk<'a> {
         } else if let Some(at) = self.run_call {
             self.called.set(at);
         }
-        for &(at, len, site) in &self.run {
+        // They are in a row.
+        if let (Some(first), Some(last)) = (self.run.first(), self.run.last()) {
+            let to = last.0 as usize + usize::from(last.1);
+            self.out.covered.set_range(first.0 as usize, to);
+        }
+        for &(at, _, site) in &self.run {
             self.out.starts.set(at as usize);
-            self.out.covered.set_run(at as usize, len.into());
             if site {
                 self.out.sites.push(at);
             }
@@ -1150,6 +1156,20 @@ mod tests {
         assert_eq!(bits.last(0, 64), Some(63));
         assert_eq!(bits.last(70, 200), None);
         bits.clear_run(61, 8);
+        for (from, to) in [
+            (3, 3),
+            (3, 9),
+            (0, 64),
+            (63, 65),
+            (5, 192),
+            (64, 128),
+            (10, 199),
+        ] {
+            let (mut one, mut all) = (Bits::new(200), Bits::new(200));
+            one.set_range(from, to);
+            (from..to).for_each(|at| all.set(at));
+            assert!(one.0 == all.0, "{from}..{to}");
+        }
         assert_eq!(bits.first(61, 200, true), Some(69));
         assert_eq!(bits.last(0, 69), Some(60));
     }

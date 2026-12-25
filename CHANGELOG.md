@@ -30,6 +30,11 @@ All notable changes to this project are written here. The format follows
 - A page that may hold a `syscall` not proven, and that a program keeps coming back to, runs at full
   speed: the processor's debug registers stop it only if it gets to those bytes. Each call into such
   a page took a fault, some 9 us.
+- An Elfo of another version uses what an older one found in the code of an image, unless the part
+  that finds it changed (`.scans3` beside the image, in place of `.scans2`): the first run after an
+  upgrade does not disassemble everything again (8.5 s to 2.0 s for a very large program).
+- The first run of a very large program takes some 10 to 20% less: several threads decode its code
+  ahead of the walk that follows it.
 - Far fewer pages run in copies or by the debug registers: a `syscall` repeated after a signal is
   proven where nothing leads to it, and a `0F 05` inside an instruction of code that agrees with
   itself is no longer in doubt. In 4,415 files, 30 pages have such bytes instead of 452, and none has
