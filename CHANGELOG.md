@@ -21,6 +21,8 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- The code a signal handler returns to in a static musl program is proven before it runs. Its page
+  could stay without execution, and every call into it took a fault.
 - The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.
 - Signals of `kill` and `stop` sent in a row are all delivered, in order; one sent within 250 ms of
   another used to replace it.

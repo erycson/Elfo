@@ -12,6 +12,11 @@ use iced_x86::{
     OpAccess, OpKind, Register,
 };
 
+/// What a signal handler returns to: `mov rax, 15; syscall`. Only the kernel gets there, from an
+/// address given to it, and unwinders and debuggers know it by these very bytes. C libraries
+/// describe it in no table.
+const SIGRETURN: [u8; 9] = [0x48, 0xC7, 0xC0, 0x0F, 0, 0, 0, 0x0F, 0x05];
+
 /// Reads the file where it is loaded: fills the buffer with what is at an address.
 pub type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
 
@@ -332,9 +337,10 @@ impl<'a> Walk<'a> {
     /// with padding between functions, and every jump leading to one of them or to code already
     /// known. Of its functions, those with a direct call or jump to a function known before count:
     /// the 32-bit distance from that very instruction to one of a few thousand places is not
-    /// something constants hold. The others count if code takes their address, but only when
-    /// `bare` (nothing says where functions are) and nothing at all in the section fails to read
-    /// as code: a file that keeps constants there is not trusted with this.
+    /// something constants hold. So does one that starts as [`SIGRETURN`]. The others count if code
+    /// takes their address, but only when `bare` (nothing says where functions are) and nothing at
+    /// all in the section fails to read as code: a file that keeps constants there is not trusted
+    /// with this.
     ///
     /// What keeps this sound, that is, no place taken for an instruction that is not one:
     /// - Padding and what is between two sections ([`Known::holes`]) prove nothing and disprove
@@ -468,9 +474,12 @@ impl<'a> Walk<'a> {
         };
         let mut later = Later::default();
         for (attempt, taken) in all {
-            let counts = whole && (attempt.linked || trust && taken);
+            let known = attempt.linked
+                || (attempt.found.first())
+                    .is_some_and(|&(at, _)| self.code[at as usize..].starts_with(&SIGRETURN));
+            let counts = whole && (known || trust && taken);
             self.grew |= counts;
-            if whole && attempt.linked {
+            if whole && known {
                 self.called.set(attempt.found[0].0 as usize);
                 for at in attempt.calls {
                     self.out.begins.set(at as usize);
@@ -1013,6 +1022,25 @@ mod tests {
         assert!(two_sections(&known(false, &hole, &[17]), &[]).is_empty());
         // `06` is no instruction: the file keeps data in its code. It comes after.
         assert!(two_sections(&known(true, &hole, &[17]), &[0x06]).is_empty());
+    }
+
+    #[test]
+    fn what_a_signal_handler_returns_to_needs_no_table() {
+        let known = Known {
+            entries: vec![0],
+            ..Known::default()
+        };
+        // ret ; int3 ; nop ; mov rax, 15 ; syscall ; int3
+        let code = |nr| {
+            let mut code = vec![0xC3, 0xCC, 0x90, 0x48, 0xC7, 0xC0, nr, 0, 0, 0];
+            code.extend([0x0F, 0x05, 0xCC]);
+            code
+        };
+        assert_eq!(reach(&code(15), 0x1000, &known).sites, [10]);
+        // Another number, or among bytes that do not read as code.
+        assert!(reach(&code(39), 0x1000, &known).sites.is_empty());
+        let mixed = [&code(15)[..], &[0x06]].concat();
+        assert!(reach(&mixed, 0x1000, &known).sites.is_empty());
     }
 
     #[test]
