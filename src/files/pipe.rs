@@ -262,17 +262,22 @@ pub fn read(f: &File, ino: u64, without_wait: bool, buf: &mut [u8]) -> i64 {
         if signals::delivery() || threads::dying() {
             return -ERESTART;
         }
-        // The writer is usually a few microseconds away: yield before sleeping.
-        turns = turns.saturating_add(1);
-        if turns < 64 {
-            threads::run_blocking(std::thread::yield_now);
-        } else if ino != 0 && listening.is_none() {
-            listening = Some(bell::listen(bell::of(ino)));
-        } else {
-            let step = u64::from(turns - 63).min(100) * 10;
-            let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
-            signals::sleep_or(Duration::from_micros(step), &bells);
-        }
+        wait_turn(ino, &mut turns, &mut listening);
+    }
+}
+
+/// One turn of the wait for the other end of the pipe whose bell is `ino`.
+fn wait_turn(ino: u64, turns: &mut u32, listening: &mut Option<bell::Listening>) {
+    // The other end is usually a few microseconds away: yield before sleeping.
+    *turns = turns.saturating_add(1);
+    if *turns < 64 {
+        threads::run_blocking(std::thread::yield_now);
+    } else if ino != 0 && listening.is_none() {
+        *listening = Some(bell::listen(bell::of(ino)));
+    } else {
+        let step = u64::from(*turns - 63).min(100) * 10;
+        let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
+        signals::sleep_or(Duration::from_micros(step), &bells);
     }
 }
 
@@ -285,7 +290,8 @@ pub fn ready_read(h: HANDLE) -> u32 {
 }
 
 /// `FILE_PIPE_LOCAL_INFORMATION` of an end: ten ULONGs, of which [1] is the direction, [5] the
-/// bytes to read, [7] the room to write, [8] the state and [9] which end this is.
+/// bytes to read, [6] the capacity for what is written, [7] the room to write, [8] the state and
+/// [9] which end this is.
 fn local_information(h: HANDLE) -> Option<[u32; 10]> {
     let mut info = [0u32; 10];
     // SAFETY: output structure, all zeroes is valid.
@@ -361,22 +367,61 @@ pub fn write(f: &File, ino: u64, without_wait: bool, mut data: &[u8]) -> i64 {
         }
         data = &data[..data.len().min(room)];
     }
-    let n = write_all(f, data);
+    let n = write_all(f, ino, data);
     if ino != 0 && n > 0 {
         bell::ring(ino);
     }
     n
 }
 
-fn write_all(mut f: &File, data: &[u8]) -> i64 {
+/// How much of `len` bytes to write now; None to wait for `enough` room. Windows takes a write bigger than
+/// the room whole and, when it is cancelled, does not say how much of it was read. And
+/// `CancelSynchronousIo` that finds the write as it begins may never return, nor cancel it.
+fn part(h: HANDLE, len: usize, enough: usize) -> Option<usize> {
+    let Some(info) = local_information(h) else {
+        return Some(len);
+    };
+    let (capacity, room) = (info[6] as usize, info[7] as usize);
+    // With the read end closed the write fails at once. One of the host with less capacity than
+    // this may never have the room.
+    if info[8] != PIPE_CONNECTED || capacity < PIPE_BUF {
+        return Some(len);
+    }
+    (room >= len.min(enough)).then_some(len.min(room))
+}
+
+fn write_all(mut f: &File, ino: u64, data: &[u8]) -> i64 {
     let mut done = 0;
+    let mut turns = 0u32;
+    let mut listening: Option<bell::Listening> = None;
     loop {
-        match threads::run_blocking(|| f.write(&data[done..])) {
+        if let Some(l) = &listening {
+            l.reset();
+        }
+        // A reader that is at work soon leaves room for a bigger piece.
+        let enough = if (1..64).contains(&turns) {
+            CAPACITY as usize / 2
+        } else {
+            PIPE_BUF
+        };
+        let Some(size) = part(f.as_raw_handle(), data.len() - done, enough) else {
+            if signals::delivery() || threads::dying() {
+                return if done > 0 { done as i64 } else { -ERESTART };
+            }
+            // Whoever reads learns of what is there before this waits for it.
+            if turns == 0 && ino != 0 && done > 0 {
+                bell::ring(ino);
+            }
+            wait_turn(ino, &mut turns, &mut listening);
+            continue;
+        };
+        match threads::run_blocking(|| f.write(&data[done..done + size])) {
             Ok(n) => {
                 done += n;
                 if done >= data.len() {
                     return done as i64;
                 }
+                turns = 0;
             }
             // A signal cancelled the write: as on Linux, what was already written counts.
             Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
@@ -433,7 +478,16 @@ fn read_host_input(buf: &mut [u8]) -> i64 {
     }
     // SAFETY: the handle belongs to the process; ManuallyDrop keeps it from being closed here.
     let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
+    let mut turns = 0;
     loop {
+        // SAFETY: as above.
+        if unsafe { GetFileType(h) } == FILE_TYPE_PIPE && available(h) == Some(0) {
+            if signals::delivery() || threads::dying() {
+                return -ERESTART;
+            }
+            wait_turn(0, &mut turns, &mut None);
+            continue;
+        }
         match threads::run_blocking(|| (&*f).read(buf)) {
             Ok(n) => return n as i64,
             Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => return 0,

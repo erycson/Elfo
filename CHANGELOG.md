@@ -86,6 +86,9 @@ All notable changes to this project are written here. The format follows
   `kill(pid, 0)` still found it.
 - A process stopped right after it was born stops: on a busy machine the `SIGSTOP` could be lost, and its
   parent waited for ever.
+- A signal always interrupts a `write` that waits in a full pipe: the write, and the thread that sent
+  the signal, could stay there until somebody read. And the write returns what was read of it in the
+  meantime: it said `EINTR`, and a program that wrote again repeated data.
 
 ## [0.2.3] - 2026-12-25
 

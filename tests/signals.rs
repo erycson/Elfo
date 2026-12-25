@@ -27,6 +27,24 @@ fn without_trampolines() {
     signals(&[("ELFO_NO_TRAMP", "1")]);
 }
 
+/// A signal always ends the wait of a write in a full pipe, and what the reader took is counted.
+#[test]
+fn a_signal_ends_a_write_that_waits_in_a_pipe() {
+    let out = run_loader(&fixture("musl/pipesignal"), &[], &[]);
+    let mut lines: Vec<_> = std::str::from_utf8(&out.stdout)
+        .expect("text")
+        .lines()
+        .collect();
+    // The reader and the writer tell of it each when it is done.
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        ["ended 20 of 20", "read 165536 same 1", "wrote 165536"],
+        "{}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn parent_death_signal_and_sync_file_range() {
     let out = run_loader(&fixture("musl/pdeath"), &[], &[]);
