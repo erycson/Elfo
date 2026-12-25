@@ -2293,6 +2293,34 @@ fn commit_used(st: &State, page: u64) -> bool {
     ok.is_ok()
 }
 
+/// A stack that ends at `top` and has up to `len` bytes. Windows writes the record of a fault on the
+/// stack in use: a page of it that is not committed yet would end the process in silence instead of
+/// being committed when touched, so what can be is committed now.
+pub fn commit_stack(top: u64, len: u64) {
+    if !LAZILY.load(SeqCst) {
+        return;
+    }
+    let Some(g) = outside_lock() else { return };
+    let Some(st) = g.as_ref() else { return };
+    let Some((&k, v)) = st.vmas.range(..top).next_back() else {
+        return;
+    };
+    if v.end < top || v.prot == 0 || !matches!(v.obj, Obj::Closed) {
+        return;
+    }
+    // As much as Windows gives: the bound may be near.
+    for most in [8 << 20, 1 << 20, 128 << 10] {
+        let a = (top.saturating_sub(len.min(most)) & !(PAGE - 1)).max(k);
+        let ok = section::regions(a, align_up(top, PAGE) - a, |a, n, info| match info.State {
+            MEM_COMMIT => Ok(()),
+            _ => commit_rw(a, n).map_err(|_| -ENOMEM),
+        });
+        if ok.is_ok() {
+            return;
+        }
+    }
+}
+
 /// `mprotect` of the anonymous region [k, end), all committed.
 fn open_anon(st: &mut State, k: u64, end: u64, prot: u64) -> Result<(), i64> {
     if prot & PROT_EXEC != 0 && !rwx(prot) {

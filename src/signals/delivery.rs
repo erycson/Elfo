@@ -478,6 +478,7 @@ pub fn sigaltstack(new: u64, old: u64, rsp: u64) -> i64 {
                 if size < MINSIGSTKSZ {
                     return -ENOMEM;
                 }
+                crate::mm::commit_stack(base.saturating_add(size), size);
                 ALTERNATIVE.set((base, 0, size));
             }
             _ => return -EINVAL,

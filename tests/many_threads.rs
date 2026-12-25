@@ -156,3 +156,41 @@ fn processors_are_counted_the_same_everywhere() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The memory of the machine, in MiB.
+fn machine_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct carries its size.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        assert!(GlobalMemoryStatusEx(&mut m) != 0);
+        m.ullTotalPhys >> 20
+    }
+}
+
+/// Buffers of system calls, signal stacks and thread stacks in memory never touched before, both
+/// committed whole and, when it is more than a process may commit, only as it is touched.
+#[test]
+fn memory_never_touched_reaches_the_kernel() {
+    let Some((root, home)) = image("untouched") else {
+        return;
+    };
+    for size in ["64".to_string(), (machine_memory() * 3 / 4).to_string()] {
+        for limit in [&[][..], &["-m", "1g"]] {
+            for file in ["", "/file"] {
+                let mut all = vec!["run", "--rm"];
+                all.extend(limit);
+                all.extend(["p:1", file, &size]);
+                let o = elfo(&home, &all);
+                assert_eq!(
+                    String::from_utf8_lossy(&o.stdout),
+                    "parent 0\nchild 0\nstatus 0, parent's 1\n",
+                    "{size} {limit:?} {file:?}: {}",
+                    describe(&o)
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

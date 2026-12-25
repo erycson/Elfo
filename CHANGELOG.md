@@ -73,6 +73,9 @@ All notable changes to this project are written here. The format follows
   wait of another and the kernel wrote over its memory later. `php -S` with
   `PHP_CLI_SERVER_WORKERS` (what `php artisan serve` starts) died of signal 11 within seconds of
   concurrent requests, and took the container with it.
+- A thread or signal stack in memory that is only committed when touched (a mapping larger than a
+  process may commit whole) no longer ends the process without a word: the stack is committed when
+  the thread starts or `sigaltstack` is called.
 - A program that sets its title no longer erases its own environment. The arguments and the variables
   are now laid out in memory in the order Linux uses; in the reverse order npm, which writes over its
   arguments at the start, wiped the first variables: `exec app npm run build` ran without the `PATH`

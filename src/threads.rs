@@ -655,6 +655,7 @@ pub fn create(
         tree::drop_task();
         return -EAGAIN;
     };
+    crate::mm::commit_stack(stack, u64::MAX);
     let mut r = Box::new(Records(*ctx));
     let new = &mut r.0;
     new.ContextFlags = CONTEXT_FULL;
