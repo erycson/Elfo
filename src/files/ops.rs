@@ -1122,7 +1122,9 @@ fn parted(t: &Table, fd: u64) -> Option<Parted> {
             }
         }
         Fd::File { f, name, .. } if lost_name(&t.root, name, f) => {
-            Some(match crate::hostfs::current_name(f) {
+            let now = crate::hostfs::current_name(f);
+            crate::trace!("descriptor {fd}, opened as {name}, is now {now:?}");
+            Some(match now {
                 Some(path) if disk::unnamed(&path) => match f.try_clone() {
                     Ok(f) if disk::may_be_named(&path) => Parted::Unnamed(f, path),
                     _ => Parted::Gone,
