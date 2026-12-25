@@ -131,7 +131,11 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 ## Guest 环境
 
-guest 看不到 Windows 环境。加载器会移除所有 `ELFO_*` 变量、`LOADER_TRACE`、`PROCESSOR_*`、一份仅限 Windows 的变量列表，以及任何值为 Windows 路径的变量。然后在缺失时填入默认值：
+guest 看不到 Windows 环境。
+
+容器中的进程得到 Docker 给出的环境：`PATH`（下表中的默认值）和 `HOSTNAME`，再叠加镜像和用户的变量（`-e`、`--env-file`、`environment`）；只有带终端（`-t`）时才有 `TERM=xterm`；`HOME` 未设置时取自进程所用用户在 `/etc/passwd` 中的条目（没有条目则为 `/`）。`exec` 使用容器的变量，`HOME` 按它自己的用户，`TERM` 按它自己的终端；健康检查没有终端。构建中的 `RUN` 没有 `HOSTNAME`。
+
+对于直接运行的程序（`elfo ./prog`），加载器会移除所有 `ELFO_*` 变量、`LOADER_TRACE`、`PROCESSOR_*`、一份仅限 Windows 的变量列表，以及任何值为 Windows 路径的变量。然后在缺失时填入默认值：
 
 | 变量 | 默认值 |
 | --- | --- |
@@ -141,7 +145,6 @@ guest 看不到 Windows 环境。加载器会移除所有 `ELFO_*` 变量、`LOA
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
-| `HOSTNAME` | 容器的主机名（仅限容器） |
 
 ## 跟踪
 

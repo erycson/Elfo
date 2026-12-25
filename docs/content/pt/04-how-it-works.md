@@ -133,7 +133,11 @@ Alguns campos de `stat` são reportados como zero.
 
 ## Ambiente do convidado
 
-O convidado não enxerga o ambiente do Windows. O loader remove todas as variáveis `ELFO_*`, `LOADER_TRACE`, `PROCESSOR_*`, uma lista de variáveis exclusivas do Windows e qualquer valor que seja um caminho do Windows. Em seguida, preenche padrões quando ausentes:
+O convidado não enxerga o ambiente do Windows.
+
+Um processo de contêiner recebe o que o Docker entrega: `PATH` (o padrão abaixo) e `HOSTNAME`, por cima deles as variáveis da imagem e do usuário (`-e`, `--env-file`, `environment`), `TERM=xterm` só com terminal (`-t`) e `HOME`, quando não está definido, da entrada em `/etc/passwd` do usuário com que o processo roda (`/` se não houver). O `exec` usa as variáveis do contêiner, com o `HOME` do seu próprio usuário e o `TERM` do seu próprio terminal; um healthcheck não tem terminal. Um `RUN` de build não tem `HOSTNAME`.
+
+Para um programa executado diretamente (`elfo ./prog`), o loader remove todas as variáveis `ELFO_*`, `LOADER_TRACE`, `PROCESSOR_*`, uma lista de variáveis exclusivas do Windows e qualquer valor que seja um caminho do Windows. Em seguida, preenche padrões quando ausentes:
 
 | Variável | Padrão |
 | --- | --- |
@@ -143,7 +147,6 @@ O convidado não enxerga o ambiente do Windows. O loader remove todas as variáv
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
-| `HOSTNAME` | o hostname do contêiner (só em contêineres) |
 
 ## Rastreamento
 

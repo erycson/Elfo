@@ -335,7 +335,7 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
 
 pub const VAR_SUPERVISED: &str = "ELFO_SUPERVISED";
 
-static PENDING: Mutex<Option<(Health, Vec<String>, bool)>> = Mutex::new(None);
+static PENDING: Mutex<Option<(Health, bool)>> = Mutex::new(None);
 
 /// Holds the container's test and environment; `start` turns it on when the program starts.
 /// `kill_when_unhealthy`: there is a restart policy to bring the container back.
@@ -347,8 +347,7 @@ pub fn prepare(
     user: &str,
 ) {
     crate::requests::remember(envp, workdir, user);
-    *PENDING.lock().expect("health mutex poisoned") =
-        health.map(|s| (s, envp.to_vec(), kill_when_unhealthy));
+    *PENDING.lock().expect("health mutex poisoned") = health.map(|s| (s, kill_when_unhealthy));
 }
 
 /// Starts the health monitor (if there is a test) and the control thread (`docker stop`).
@@ -361,11 +360,11 @@ pub fn start() {
             .stack_size(128 << 10)
             .spawn(control);
     }
-    if let Some((s, envp, kill)) = pending {
+    if let Some((s, kill)) = pending {
         let _ = std::thread::Builder::new()
             .name("health".into())
             .stack_size(256 << 10)
-            .spawn(move || monitor(&s, &envp, kill));
+            .spawn(move || monitor(&s, kill));
     }
 }
 
@@ -422,7 +421,7 @@ fn now_text() -> String {
     crate::engine::rfc3339_nanos(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
 }
 
-fn monitor(s: &Health, envp: &[String], kill: bool) {
+fn monitor(s: &Health, kill: bool) {
     let s = &s.with_defaults();
     let begin = Instant::now();
     let mut failures = 0u32;
@@ -443,7 +442,7 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
             let _p = crate::threads::port_host();
             now_text()
         };
-        let Probe { ok, code, output } = run_check(s, envp);
+        let Probe { ok, code, output } = run_check(s);
         if ok {
             failures = 0;
             healthy = true;
@@ -489,7 +488,7 @@ fn monitor(s: &Health, envp: &[String], kill: bool) {
 }
 
 /// Runs the test in a process of the container, its output going to a file.
-fn run_check(s: &Health, envp: &[String]) -> Probe {
+fn run_check(s: &Health) -> Probe {
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
@@ -514,7 +513,7 @@ fn run_check(s: &Health, envp: &[String]) -> Probe {
     let mut h = std::ptr::null_mut();
     let forked = process::clone_hidden(&mut h);
     if forked == 0 {
-        child(&s.test, envp, out);
+        child(&s.test, out);
     }
     let gate = crate::threads::port_host();
     if let Some(fd) = out {
@@ -558,7 +557,7 @@ fn run_check(s: &Health, envp: &[String]) -> Probe {
 }
 
 /// In the forked child: the output goes to the monitor's file, then it becomes the test.
-fn child(test: &[String], envp: &[String], out: Option<i64>) -> ! {
+fn child(test: &[String], out: Option<i64>) -> ! {
     crate::threads::register_main();
     if let Ok(null) = u64::try_from(crate::files::open_at(
         crate::files::ops::AT_FDCWD,
@@ -571,14 +570,16 @@ fn child(test: &[String], envp: &[String], out: Option<i64>) -> ! {
             crate::files::dup2(from, fd);
         }
     }
+    // After the output is in place: what keeps the check from starting is its result.
+    let envp = crate::requests::probe_process();
     let program = test
         .first()
         .ok_or(-2)
-        .and_then(|p| crate::loader::find_program(p, envp).map_err(|_| -2))
+        .and_then(|p| crate::loader::find_program(p, &envp).map_err(|_| -2))
         .and_then(|path| {
             let mut argv = test.to_vec();
             argv[0].clone_from(&path);
-            crate::exec::program(path, argv, envp.to_vec())
+            crate::exec::program(path, argv, envp.clone())
         });
     match program {
         Ok(p) => crate::loader::replace(p),

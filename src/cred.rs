@@ -217,6 +217,18 @@ pub fn define_user(user: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The home of the user of this process, as runc looks it up: the entry of the uid in
+/// /etc/passwd, `/` without one.
+pub fn home() -> String {
+    let uid = UID.load(Relaxed);
+    lines("/etc/passwd")
+        .into_iter()
+        .find(|l| l.get(2).and_then(|x| x.parse().ok()) == Some(uid))
+        .and_then(|mut l| (l.len() > 5).then(|| l.swap_remove(5)))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "/".to_string())
+}
+
 fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
     for a in [&UID, &EUID, &SUID, &FSUID] {
         a.store(uid, Relaxed);

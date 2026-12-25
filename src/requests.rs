@@ -25,7 +25,8 @@ struct Env {
 
 static ENV: Mutex<Option<Env>> = Mutex::new(None);
 
-/// What a new process of the container starts with (environment, working directory, user).
+/// What a new process of the container starts with (environment without `HOME` and `TERM`,
+/// working directory, user).
 pub fn remember(envp: &[String], workdir: &str, user: &str) {
     *ENV.lock().expect("requests mutex poisoned") = Some(Env {
         envp: envp.to_vec(),
@@ -175,18 +176,15 @@ fn exec(req: &Value, base: &Path) -> i32 {
         GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
     let gate = crate::threads::port_host();
-    let (envp, workdir, user) = {
-        let g = ENV.lock().expect("requests mutex poisoned");
-        match g.as_ref() {
-            Some(e) => (e.envp.clone(), e.workdir.clone(), e.user.clone()),
-            None => (Vec::new(), String::new(), String::new()),
-        }
-    };
+    let (envp, workdir, user) = configured();
     let argv = strings(&req["argv"]);
     if argv.is_empty() {
         return fail(&base.with_extension("err"), "exec: no command");
     }
     let mut envp = envp;
+    if req["tty"].as_bool().unwrap_or(false) {
+        crate::loader::add_term(&mut envp);
+    }
     for kv in strings(&req["env"]) {
         let key = kv.split('=').next().unwrap_or("").to_string();
         envp.retain(|e| e.split('=').next() != Some(key.as_str()));
@@ -357,24 +355,13 @@ fn child(
     files::dup2(err as u64, 2);
     files::close(out as u64);
     files::close(err as u64);
-    let say = |m: String| {
-        files::write(2, format!("{m}\n").as_bytes());
-        process::exit(126)
-    };
-    if let Err(e) = crate::cred::define_user(user) {
-        say(format!("exec: {e}"));
-    }
-    // The container's sets, not what the main process kept of them.
-    crate::caps::init();
-    if !workdir.is_empty()
-        && let Err(e) = ops::chdir(workdir)
-    {
-        say(format!("exec: workdir {workdir}: errno {}", -e));
-    }
-    let program = crate::loader::find_program(&argv[0], envp).and_then(|path| {
+    become_process(workdir, user);
+    let mut envp = envp.to_vec();
+    crate::loader::add_home(&mut envp);
+    let program = crate::loader::find_program(&argv[0], &envp).and_then(|path| {
         let mut a = argv.to_vec();
         a[0].clone_from(&path);
-        crate::exec::program(path, a, envp.to_vec())
+        crate::exec::program(path, a, envp.clone())
             .map_err(|e| format!("could not run {}: errno {}", argv[0], -e))
     });
     match program {
@@ -383,6 +370,42 @@ fn child(
             files::write(2, format!("exec: {e}\n").as_bytes());
             process::exit(127)
         }
+    }
+}
+
+/// Gives a forked process the user and the folder of a new process of the container; ends it,
+/// saying why, when it cannot have them.
+fn become_process(workdir: &str, user: &str) {
+    let say = |code: u64, m: String| -> ! {
+        files::write(2, format!("{m}\n").as_bytes());
+        process::exit(code)
+    };
+    if let Err(e) = crate::cred::define_user(user) {
+        say(126, format!("exec: {e}"));
+    }
+    // The container's sets, not what the main process kept of them.
+    crate::caps::init();
+    if !workdir.is_empty()
+        && let Err(e) = ops::chdir(workdir)
+    {
+        say(126, format!("exec: workdir {workdir}: errno {}", -e));
+    }
+}
+
+/// In the forked process of a health check: it runs as the container was configured, whatever
+/// its main process has changed since. Returns the environment of the check.
+pub fn probe_process() -> Vec<String> {
+    let (mut envp, workdir, user) = configured();
+    become_process(&workdir, &user);
+    crate::loader::add_home(&mut envp);
+    envp
+}
+
+fn configured() -> (Vec<String>, String, String) {
+    let g = ENV.lock().expect("requests mutex poisoned");
+    match g.as_ref() {
+        Some(e) => (e.envp.clone(), e.workdir.clone(), e.user.clone()),
+        None => (Vec::new(), String::new(), String::new()),
     }
 }
 

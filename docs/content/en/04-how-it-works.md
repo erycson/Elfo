@@ -132,7 +132,11 @@ Some `stat` fields are reported as zero.
 
 ## Guest environment
 
-The guest does not see the Windows environment. The loader removes every `ELFO_*` variable, `LOADER_TRACE`, `PROCESSOR_*`, a list of Windows-only variables and any value that is a Windows path. It then fills defaults when missing:
+The guest does not see the Windows environment.
+
+A process of a container gets what Docker gives it: `PATH` (the default below) and `HOSTNAME`, over them the variables of the image and of the user (`-e`, `--env-file`, `environment`), `TERM=xterm` only with a terminal (`-t`), and `HOME`, when it is not set, from the `/etc/passwd` entry of the user the process runs as (`/` without one). `exec` takes the variables of the container, with the `HOME` of its own user and the `TERM` of its own terminal; a health check has no terminal. A `RUN` of a build has no `HOSTNAME`.
+
+For a program run directly (`elfo ./prog`), the loader removes every `ELFO_*` variable, `LOADER_TRACE`, `PROCESSOR_*`, a list of Windows-only variables and any value that is a Windows path. It then fills defaults when missing:
 
 | Variable | Default |
 | --- | --- |
@@ -142,7 +146,6 @@ The guest does not see the Windows environment. The loader removes every `ELFO_*
 | `LOGNAME` | `root` |
 | `SHELL` | `/bin/sh` |
 | `TERM` | `xterm-256color` |
-| `HOSTNAME` | the container's hostname (containers only) |
 
 ## Tracing
 

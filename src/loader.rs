@@ -128,6 +128,55 @@ fn guest_environment(vars: impl Iterator<Item = (String, String)>) -> Vec<String
     }
     envp
 }
+
+const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// What Docker gives the processes of a container (moby's `CreateDaemonEnvironment`): `PATH`,
+/// `HOSTNAME` and, over them, the variables of the image and of the user. `TERM` goes with a
+/// terminal (`add_term`) and `HOME` with the user of each process (`add_home`).
+fn container_environment(config: &[(String, String)], hostname: &str) -> Vec<String> {
+    let mut envp = vec![format!("PATH={DEFAULT_PATH}")];
+    if !hostname.is_empty() {
+        envp.push(format!("HOSTNAME={hostname}"));
+    }
+    for (name, value) in config {
+        // The loader's own never reach the program.
+        if name.is_empty() || name.starts_with("ELFO_") || name == "LOADER_TRACE" {
+            continue;
+        }
+        let entry = format!("{name}={value}");
+        match envp.iter_mut().find(|e| named(e, name)) {
+            Some(e) => *e = entry,
+            None => envp.push(entry),
+        }
+    }
+    envp
+}
+
+fn named(entry: &str, name: &str) -> bool {
+    entry.split_once('=').is_some_and(|(k, _)| k == name)
+}
+
+/// `TERM` of a process with a terminal, unless the container or the request chose one.
+pub fn add_term(envp: &mut Vec<String>) {
+    if !envp.iter().any(|e| named(e, "TERM")) {
+        envp.push("TERM=xterm".to_string());
+    }
+}
+
+/// `HOME` as runc fills it: when it is not set, or is empty, the home of the user the process
+/// runs as (`cred::define_user` first).
+pub fn add_home(envp: &mut Vec<String>) {
+    if envp
+        .iter()
+        .any(|e| named(e, "HOME") && e.len() > "HOME=".len())
+    {
+        return;
+    }
+    envp.retain(|e| !named(e, "HOME"));
+    envp.push(format!("HOME={}", crate::cred::home()));
+}
+
 const PHENT: u64 = 56;
 
 /// Loads and runs `program`. `guest_args` is the guest's argv (argv[0] included).
@@ -263,9 +312,6 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     }
     crate::sysv::init_uts(false, &hostname);
     crate::sysv::init_uts(true, &m.domainname);
-    crate::cred::define_user(&m.user)?;
-    crate::cred::add_groups(&m.limits.list("group_add"))?;
-    crate::caps::init();
     if m.network == crate::compose::Network::None {
         crate::ports::isolate();
         crate::ports::set_nics(Vec::new());
@@ -283,12 +329,8 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             .join(" ");
         crate::limits::put("init_cmd", &format!("{cmd} "));
     }
-    files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
     let hostname_used = hostname.clone();
     let mut env = m.env.clone();
-    if !hostname.is_empty() && !env.iter().any(|(k, _)| k == "HOSTNAME") {
-        env.push(("HOSTNAME".into(), hostname));
-    }
     if let Some(access) = m.audio_access() {
         let record = access == crate::audio::Access::Record;
         crate::limits::put("audio", if record { "record" } else { "play" });
@@ -368,7 +410,12 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
             }
         }
     }
-    let envp = guest_environment(env.into_iter());
+    // BuildKit names the host of a `RUN` but gives it no `HOSTNAME`.
+    let named_host = match std::env::var_os("ELFO_DUMP") {
+        Some(_) => "",
+        None => hostname.as_str(),
+    };
+    let base = container_environment(&env, named_host);
     // The saved layer comes back before the program is looked up: it may have deleted or
     // replaced it.
     files::mark_baseline();
@@ -378,6 +425,15 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::layer::offer(id);
     }
     crate::layer::restore();
+    crate::cred::define_user(&m.user)?;
+    crate::cred::add_groups(&m.limits.list("group_add"))?;
+    crate::caps::init();
+    files::ops::chdir(&m.workdir).map_err(|e| format!("workdir {}: errno {}", m.workdir, -e))?;
+    let mut envp = base.clone();
+    if m.tty {
+        add_term(&mut envp);
+    }
+    add_home(&mut envp);
     let mut argv = m.argv(extra);
     let path = find_program(&argv[0], &envp)?;
     argv[0].clone_from(&path);
@@ -401,7 +457,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     }
     crate::health::prepare(
         m.health.clone(),
-        &envp,
+        &base,
         m.restart != crate::health::Restart::Never,
         &m.workdir,
         &m.user,

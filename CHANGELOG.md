@@ -12,6 +12,11 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- The processes of a container get the environment Docker gives: `PATH`, `HOSTNAME`, the variables
+  of the image and of the user, `TERM=xterm` only with `-t`, and `HOME` from the `/etc/passwd` of
+  the user they run as (with `--user` it was still `/root`). `USER`, `LOGNAME` and `SHELL` are no
+  longer added, variables that look like Windows ones are no longer dropped, a `RUN` has no
+  `HOSTNAME`, and a health check runs with the user and folder of the container.
 - Signals treat the first process of a container as Linux treats the init of a PID namespace: it
   gets only what it has a handler for, `SIGKILL` and `SIGSTOP` work only from outside, and `stop`
   and `kill -s` signal it alone instead of every process. A program without a `SIGTERM` handler now
