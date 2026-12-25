@@ -10,57 +10,47 @@ All notable changes to this project are written here. The format follows
 
 - `prctl(PR_SET_CHILD_SUBREAPER)` and `PR_GET_CHILD_SUBREAPER`: the orphans below a subreaper become its
   children, running or already ended, and it waits for them.
+- The orphans of a container become children of its first process, which hears of their end and waits
+  for them, running or already ended, left by an exit, by a kill or by `exec`; its `wait` used to say
+  that there was no child. With `--init` they are reaped as before.
+- `/proc` lists the processes that ended and wait to be reaped, in state `Z` with their name, parent, group,
+  session and ids, so `ps` shows them. `kill` with signal 0, `getpgid` and `getsid` find those of
+  other processes too.
 - `/proc/<pid>` of itself and of the other processes of a container: `maps`, `smaps`, `smaps_rollup`, `limits`,
-  `fd/`, `fdinfo/`, `cgroup`, `auxv`, `io` (counted), `ns/` and a fuller `status`; `oom_score` is computed as
-  Linux does.
-- With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
-  without execution because it may hold a `syscall` not proven, and at which pages.
-- A container could end with 101 when others were created or removed while it listed them.
-- Under a memory limit already reached, a process that needs memory gets it from those at rest. It
-  could only page itself out, and a new one stayed slow for as long as the others lived.
-- When Windows refuses memory a program had mapped, the OOM killer ends the guilty process with
-  `SIGKILL` and the others go on. The program hung on the page.
+  `fd/`, `fdinfo/`, `cgroup`, `auxv`, `io` (counted), `ns/` and a fuller `status`.
 - `/sys/fs/cgroup` has `memory.peak` (read-only, as before Linux 6.12), `memory.stat`, `memory.min`,
   `memory.events.local`, `memory.swap.events`, `memory.swap.high` and `memory.swap.peak`, and
   `memory.current` counts what `tmpfs` mounts hold.
-
 - In memory (a container's own layer, `tmpfs`, `/dev/shm`), `open` takes `O_TMPFILE`, whose file
   `linkat` can name later, and `renameat2` takes `RENAME_EXCHANGE`.
+- A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
+  never receives an event.
+- `inspect` shows the last 5 health checks, with their output and exit code, in
+  `State.Health.Log`.
+- With `LOADER_TRACE`, each process says at its end how many times it arrived at a page that is mapped
+  without execution because it may hold a `syscall` not proven, and at which pages. A fault that
+  becomes a signal and a process that was killed are reported, a fault in the loader or in
+  Windows lists the functions of the loader it happened in, and a program ended by a fault says where
+  it was and what is there.
 
 ### Changed
 
-- Troubleshooting docs: what a memory limit has to hold when a container writes files.
 - A system call that Elfo does not have prints nothing, as Linux: the program gets the errno
   (`ENOSYS`; `LOADER_TRACE` still names the call). `sched_getattr` and `sched_setattr` work, and
   `landlock_*` answers as a kernel without Landlock.
-- A program that traps after each of its own instructions (the TF flag) keeps doing so after the
-  handler returns, sees none of the loader's code, and may step over a system call. It got one
-  `SIGTRAP`, and could end at a system call.
-- The debug registers are the loader's no more once something else (a debugger, what protects a
-  program from one) takes them: the pages that ran by them are closed for good. `perf_event_open`
-  answers `EPERM`, as in a container without `CAP_PERFMON`, instead of `ENOSYS`.
-- A page that may hold a `syscall` not proven, and that a program keeps coming back to, runs at full
-  speed: the processor's debug registers stop it only if it gets to those bytes. Each call into such
+- A page that may hold a `syscall` not proven runs in its place, at full speed, from the first
+  arrival while the processor's debug registers are free (when they are taken, a page the program
+  keeps coming back to takes them): they stop it only if it gets to those bytes. Each call into such
   a page took a fault, some 9 us.
 - An Elfo of another version uses what an older one found in the code of an image, unless the part
   that finds it changed (`.scans3` beside the image, in place of `.scans2`): the first run after an
   upgrade does not disassemble everything again (8.5 s to 2.0 s for a very large program).
 - The first run of a very large program takes some 10 to 20% less: several threads decode its code
   ahead of the walk that follows it.
-- Every `0F 05` that can run is accounted for. One inside an instruction, in a constant or a distance,
-  was left there, and a jump into it ran it as a system call of Windows: the instruction now runs in a
-  stub without those bytes (about 1 ns each time). Those in parts of an executable segment that no
-  section calls code, and in code a program generates, have a guard as well.
 - Far fewer pages have a `0F 05` in doubt: a `syscall` repeated after a signal is proven where nothing
-  leads to it. In 4,415 files, 167 pages have one instead of 452. Such a page runs in its place from
-  the first arrival while the debug registers are free, not after 64 of them.
-- An instruction that has to run alone in a page without execute permission does it with the other
-  threads stopped: they could run what was in doubt there meanwhile.
+  leads to it. In 4,415 files, 167 pages have one instead of 452.
 - The code a signal handler returns to in a static musl program is proven before it runs. Its page
   could stay without execution, and every call into it took a fault.
-- The test of the CPU limits does less work and takes about 25 s instead of 6 minutes.
-- Signals of `kill` and `stop` sent in a row are all delivered, in order; one sent within 250 ms of
-  another used to replace it.
 - `--pids-limit` counts threads as well as processes, as Linux does: `pthread_create` and `fork`
   get `EAGAIN` at the limit, and `pids.current`, `pids.max`, `pids.peak`, `pids.events` and the
   PIDs of `stats` count tasks.
@@ -130,18 +120,13 @@ All notable changes to this project are written here. The format follows
 - Files in a container's own root no longer count against `--memory`, as page cache does not on Linux:
   a program could be killed for writing a file larger than the limit. `tmpfs`, `/dev/shm`, memfds
   and shared anonymous memory count as before.
+- A container that takes long to save its files at `stop` or `kill` is waited for while it does.
 - An AF_UNIX stream, seqpacket or `socketpair` end closed with something it had not read, also by a
   process that ended or was killed, now gives the other end `ECONNRESET` once, and `POLLERR` until it
   is told, before the end of the stream. An end whose other side only ended its writing with
   `shutdown` no longer gets `POLLHUP`.
-- The orphans of a container become children of its first process, which hears of their end and waits
-  for them, running or already ended, left by an exit, by a kill or by `exec`; its `wait` used to say
-  that there was no child. With `--init` they are reaped as before.
 - What a killed process had not waited for goes on to who takes its orphans, with its exit code, also when
   its own parent was killed with it. It was lost.
-- `/proc` lists the processes that ended and wait to be reaped, in state `Z` with their name, parent, group,
-  session and ids, so `ps` shows them. `kill` with signal 0, `getpgid` and `getsid` find those of
-  other processes too.
 - `/proc/<pid>/maps` and `smaps` show the full path of a mapped file with its offset, device and inode, the
   ones `stat` gives, `(deleted)` for a removed file, and the names Linux gives to shared memory;
   memory with no file has no name. A program was shown by its bare name, a library as `[file]`.
@@ -149,14 +134,30 @@ All notable changes to this project are written here. The format follows
   `(deleted)`.
 - `/proc/<number>` of the process that asks is a folder, not a link: `realpath` of a path under
   `/proc/self` failed with `ELOOP` in musl programs.
-- A container that takes long to save its files at `stop` or `kill` is waited for while it does.
-- A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
-  never receives an event.
 - A container that was created and never started has its working folder, as with Docker: `diff`,
   `cp`, `export` and `commit` see it.
 - `pids.current` and `--pids-limit` count a child that ended until it is reaped. `--ulimit nproc` counts the
   tasks of the real user, threads included, and does not hold root (nor `CAP_SYS_ADMIN` or
   `CAP_SYS_RESOURCE`), as on Linux. A program run without a container keeps the limits it sets.
+- A container could end with 101 when others were created or removed while it listed them.
+- Under a memory limit already reached, a process that needs memory gets it from those at rest. It
+  could only page itself out, and a new one stayed slow for as long as the others lived.
+- When Windows refuses memory a program had mapped, the OOM killer ends the guilty process with
+  `SIGKILL` and the others go on. The program hung on the page.
+- A program that traps after each of its own instructions (the TF flag) keeps doing so after the
+  handler returns, sees none of the loader's code, and may step over a system call. It got one
+  `SIGTRAP`, and could end at a system call.
+- The debug registers are the loader's no more once something else (a debugger, what protects a
+  program from one) takes them: the pages that ran by them are closed for good. `perf_event_open`
+  answers `EPERM`, as in a container without `CAP_PERFMON`, instead of `ENOSYS`.
+- Every `0F 05` that can run is accounted for. One inside an instruction, in a constant or a distance,
+  was left there, and a jump into it ran it as a system call of Windows: the instruction now runs in a
+  stub without those bytes (about 1 ns each time). Those in parts of an executable segment that no
+  section calls code, and in code a program generates, have a guard as well.
+- An instruction that has to run alone in a page without execute permission does it with the other
+  threads stopped: they could run what was in doubt there meanwhile.
+- Signals of `kill` and `stop` sent in a row are all delivered, in order; one sent within 250 ms of
+  another used to replace it.
 - `process_vm_writev` wrote into read-only and executable memory, past the check of the code for
   system calls. It now honours the page protections of the target, as on Linux, moves what comes
   before the first page it may not access, and asks for the permission to trace it (`EPERM`).
@@ -180,8 +181,6 @@ All notable changes to this project are written here. The format follows
 - Files in memory made by short-lived processes could have the same inode number, when Windows gave
   a process the number of one that had ended. The numbers are also never the same in containers of
   different stores (`ELFO_HOME`), where the address of a Unix socket in memory is made from them.
-  Containers of this version and of earlier ones that run at the same time do not share `tmpfs`
-  volumes or IPC.
 - In volumes and folders of Windows, `open` with `O_CREAT` and `O_EXCL` gives a file of its own also
   to read or to append. The new file was opened again by its name, and another process that removed
   and created it in between shared it without knowing; since v0.1.0. A name that is taken, also by
@@ -218,7 +217,7 @@ All notable changes to this project are written here. The format follows
   npm had made (`sh: 1: vite: not found`), while `exec app sh -c 'npm run build'` worked.
 - A write past the end of the stack ends the program with `SIGSEGV` instead of reaching what Windows
   had put next to it, which could be a file in RAM shared by the whole container. npm did this at
-  every start. With `LOADER_TRACE`, a program ended by a fault says where it was and what is there.
+  every start.
 - `exec -e` wins over `--env-file`, as in Docker, and a variable given by name only is no longer
   there twice.
 - The upper half of a 32-bit argument (a descriptor, a flag) is ignored, as Linux ignores it.
@@ -246,9 +245,8 @@ All notable changes to this project are written here. The format follows
 - A `connect` or a datagram to `0.0.0.0`, `::` or `::ffff:0.0.0.0` reaches the loopback, as on
   Linux, instead of failing with "cannot assign requested address". Health checks that dial the
   address their server listens on, as Mailpit's does, no longer report `unhealthy`.
-- With `--memory`, address space reserved with no access is no longer charged: Go programs under `-m 128m` no longer die now and then with "out of memory".
-- `inspect` shows the last 5 health checks, with their output and exit code, in
-  `State.Health.Log`.
+- With `--memory`, address space reserved with no access is no longer charged: Go
+  programs under `-m 128m` no longer die now and then with "out of memory".
 - A program with many threads no longer gets "Resource temporarily unavailable" (EAGAIN) from
   thread creation under `--memory`. The limit was applied to what the process had mapped, not only
   to what it used: about 500 threads with 8 MB stacks were the most in `-m 1536m`, and 68 with
@@ -263,8 +261,7 @@ All notable changes to this project are written here. The format follows
 - A container counts only the processors it can run on: `nproc`, `/proc/cpuinfo` and
   `cpuset.cpus.effective` included the two kept for Windows. `/proc/stat` and
   `/sys/devices/system/cpu` now exist and agree with them, and `cpu.max` is right with a cpuset.
-- The calls of io_uring answer EPERM, as under Docker's default seccomp profile, without a
-  "not implemented" line for each.
+- The calls of io_uring answer EPERM, as under Docker's default seccomp profile.
 - A file or folder another process or container has just created is no longer refused with
   "Permission denied" when the machine is busy, or when the two containers share a volume.
 - `mknod`, `mkfifo`, `bind` of a UNIX socket and `symlink` by a user other than root give the new
