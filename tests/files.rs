@@ -269,3 +269,8 @@ fn a_file_without_a_name_is_in_no_listing() {
         assert!(!trace.contains(" broker request 10: "), "{trace}");
     }
 }
+
+#[test]
+fn a_listing_has_the_numbers_of_stat() {
+    in_every_mount("numbers", "numbers ok\n");
+}

@@ -144,10 +144,10 @@ pub enum Fd {
         readable: bool,
         writable: bool,
     },
-    /// Directory: entries (name, d_type) listed at open time and the getdents64 position.
+    /// Directory: entries listed at open time and the getdents64 position.
     Dir {
         mark: locks::Mark,
-        entries: Vec<(String, u8)>,
+        entries: Vec<Listed>,
         pos: usize,
         name: String,
         /// The directory itself, which `name` follows through renames.
@@ -677,17 +677,38 @@ fn mounted_below(t: &Table, key: &str) -> bool {
             .is_some_and(|vs| vs.iter().any(|v| below(&v.guest)))
 }
 
+/// What a listing says of a name.
+#[derive(Clone)]
+pub struct Listed {
+    name: String,
+    /// `d_type`.
+    kind: u8,
+    /// The inode that `stat` gives, 0 while the listing does not know it (see [`number`]).
+    ino: u64,
+}
+
+impl From<(String, u8)> for Listed {
+    fn from((name, kind): (String, u8)) -> Listed {
+        Listed { name, kind, ino: 0 }
+    }
+}
+
+fn listed(entries: Vec<(String, u8)>) -> Vec<Listed> {
+    entries.into_iter().map(Listed::from).collect()
+}
+
 /// Direct entries of a RAM directory.
-fn ram_list(t: &Table, key: &str) -> Vec<(String, u8)> {
+fn ram_list(t: &Table, key: &str) -> Vec<Listed> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
-    let mut entries = points();
+    let mut entries = listed(points());
     for (name, entry) in t.ram.children(&prefix) {
+        let ino = entry.no().meta.ino;
         let kind = match entry {
             RamEntry::File(_) => DT_REG,
             RamEntry::Dir(_) => DT_DIR,
             RamEntry::Link(..) => DT_LNK,
         };
-        entries.push((name, kind));
+        entries.push(Listed { name, kind, ino });
     }
     entries
 }
@@ -1420,7 +1441,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         }
         Fd::Dir {
             mark: locks::Mark::name(guest),
-            entries,
+            entries: listed(entries),
             pos: 0,
             name: guest.to_string(),
             anchor: follow::Anchor::default(),
@@ -1433,7 +1454,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         entries.extend(crate::input::nodes().iter().map(|n| (n.name(), DT_CHR)));
         Fd::Dir {
             mark: locks::Mark::name(guest),
-            entries,
+            entries: listed(entries),
             pos: 0,
             name: guest.to_string(),
             anchor: follow::Anchor::default(),
@@ -1447,7 +1468,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         entries.extend(nodes.map(|n| (n.name().to_string(), DT_CHR)));
         Fd::Dir {
             mark: locks::Mark::name(guest),
-            entries,
+            entries: listed(entries),
             pos: 0,
             name: guest.to_string(),
             anchor: follow::Anchor::default(),
@@ -1483,7 +1504,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         entries.extend(names);
         Fd::Dir {
             mark: locks::Mark::name(guest),
-            entries,
+            entries: listed(entries),
             pos: 0,
             name: guest.to_string(),
             anchor: follow::Anchor::default(),
@@ -2167,12 +2188,7 @@ fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
 
 /// Lists a disk directory with "." and ".." first (like Linux), then by name. The
 /// virtual mount points appear even if they do not exist on disk.
-fn list_dir(
-    t: &Table,
-    guest: &str,
-    path: &Path,
-    open: Option<&File>,
-) -> io::Result<Vec<(String, u8)>> {
+fn list_dir(t: &Table, guest: &str, path: &Path, open: Option<&File>) -> io::Result<Vec<Listed>> {
     // New files that exist only in RAM must show up.
     overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
     cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
@@ -2194,7 +2210,7 @@ fn list_dir(
         } else {
             DT_REG
         };
-        names.insert(host_name(&e.name.to_string_lossy()), kind);
+        names.insert(host_name(&name), (kind, e.ino));
     }
     let parent = name_guest(guest);
     let mounts = t.tmpfs.iter().map(String::as_str).chain(["/dev", "/proc"]);
@@ -2203,11 +2219,12 @@ fn list_dir(
             && !name.is_empty()
             && (if dir.is_empty() { "/" } else { dir }) == parent
         {
-            names.insert(name.to_string(), DT_DIR);
+            names.insert(name.to_string(), (DT_DIR, 0));
         }
     }
-    let mut entries = points();
-    entries.extend(names);
+    let names = names.into_iter();
+    let mut entries = listed(points());
+    entries.extend(names.map(|(name, (kind, ino))| Listed { name, kind, ino }));
     Ok(entries)
 }
 
@@ -2242,16 +2259,65 @@ fn announce_sockets(fds: &[Option<Fd>]) {
     socket::table::set_descriptors(std::process::id(), &mine);
 }
 
+/// Gives the entries of the directory at `fd` the inodes that its listing did not tell.
+fn number(fd: u64) {
+    let unknown = with_fd(fd, |entry| match entry {
+        Fd::Dir {
+            entries,
+            name,
+            anchor,
+            ..
+        } => {
+            if let Some(own) = entries.iter_mut().find(|e| e.name == "." && e.ino == 0) {
+                own.ino = anchor.ino();
+            }
+            let inside = name.trim_end_matches('/');
+            let unknown = entries.iter().enumerate().filter(|(_, e)| e.ino == 0);
+            let path = |of: &str| match of {
+                "." => name.clone(),
+                ".." => inside
+                    .rsplit_once('/')
+                    .map_or("", |(above, _)| above)
+                    .into(),
+                of => format!("{inside}/{of}"),
+            };
+            unknown.map(|(i, e)| (i, path(&e.name))).collect()
+        }
+        _ => Vec::new(),
+    });
+    let unknown: Vec<(usize, u64)> = unknown
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(i, path)| {
+            let path = if path.is_empty() { "/" } else { &path };
+            // Of a link of /proc, `stat` would tell of what it leads to.
+            let made_up = is_proc(path).then(|| ident(Path::new(path)));
+            let ino = made_up.or_else(|| ops::stat_guest(path).ok().map(|s| s.ino));
+            (i, ino.unwrap_or_else(|| ident(Path::new(path))))
+        })
+        .collect();
+    let _ = with_fd(fd, |entry| {
+        if let Fd::Dir { entries, .. } = entry {
+            for (i, ino) in unknown {
+                if let Some(e) = entries.get_mut(i) {
+                    e.ino = ino;
+                }
+            }
+        }
+    });
+}
+
 /// getdents64: writes linux_dirent64 records starting at the descriptor's position.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
     with(|t| follow::settle_fd(t, fd));
+    number(fd);
     with_fd(fd, |entry| match entry {
         // As Linux answers for a directory that was removed.
         Fd::Dir { anchor, .. } if anchor.gone() => -ENOENT,
         Fd::Dir { entries, pos, .. } => {
             let mut off = 0usize;
             while *pos < entries.len() {
-                let (name, kind) = &entries[*pos];
+                let Listed { name, kind, ino } = &entries[*pos];
                 let reclen = (19 + name.len() + 1 + 7) & !7;
                 if off + reclen > buf.len() {
                     // Not even the first record fit.
@@ -2262,7 +2328,7 @@ pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
                 }
                 let rec = &mut buf[off..off + reclen];
                 rec.fill(0);
-                rec[0..8].copy_from_slice(&((*pos + 1) as u64).to_le_bytes()); // d_ino
+                rec[0..8].copy_from_slice(&ino.to_le_bytes()); // d_ino
                 rec[8..16].copy_from_slice(&((*pos + 1) as i64).to_le_bytes()); // d_off
                 rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
                 rec[18] = *kind;
@@ -3747,12 +3813,14 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             if flags & O_ACCMODE != 0 {
                 return -EISDIR;
             }
+            let mut all = listed(points());
+            all.extend(listed(entries));
             with(|t| {
                 install(
                     &mut t.fds,
                     Fd::Dir {
                         mark: locks::Mark::name(&name),
-                        entries,
+                        entries: all,
                         pos: 0,
                         name,
                         anchor: follow::Anchor::default(),
@@ -4754,7 +4822,7 @@ mod tests {
         assert!(ram_is_dir(&t, "/tmp"));
         assert!(ram_is_dir(&t, "/tmp/a"));
         assert!(!ram_is_dir(&t, "/tmp/c"));
-        let names: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.0).collect();
+        let names: Vec<_> = ram_list(&t, "/tmp").into_iter().map(|e| e.name).collect();
         assert_eq!(names, [".", "..", "a", "c"]);
     }
 

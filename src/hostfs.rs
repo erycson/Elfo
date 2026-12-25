@@ -596,6 +596,7 @@ unsafe extern "system" {
 }
 
 const FILE_FULL_DIR_INFORMATION: u32 = 2;
+const FILE_ID_FULL_DIR_INFORMATION: u32 = 38;
 const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const REPARSE_NAME_SURROGATE: u32 = 0x2000_0000;
@@ -1020,36 +1021,39 @@ fn symbolic(link: &Path, target: &str, dir: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// A directory entry: name and type.
+/// A directory entry: name, type and number (0: the file system did not tell it).
 pub struct Item {
     pub name: OsString,
+    pub ino: u64,
     pub dir: bool,
     pub link: bool,
 }
 
 /// The entries of a folder, read by this process.
 fn list_here(p: &Path) -> io::Result<Vec<Item>> {
-    let mut v = Vec::new();
-    for e in std::fs::read_dir(p)? {
-        let e = e?;
-        let t = e.file_type()?;
-        v.push(Item {
-            name: e.file_name(),
-            dir: t.is_dir(),
-            link: t.is_symlink(),
-        });
-    }
-    Ok(v)
+    let folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)?;
+    list_open(&folder)
 }
 
 /// The entries of a folder open to read, asked of the kernel in large pieces.
 pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
-    // FILE_FULL_DIR_INFORMATION: next entry, index, 4 times, 2 sizes, attributes, bytes of the
-    // name, size of the EAs (the tag, in a reparse point), and the name.
+    // Not every file system numbers its files.
+    list_as(folder, FILE_ID_FULL_DIR_INFORMATION)
+        .or_else(|_| list_as(folder, FILE_FULL_DIR_INFORMATION))
+}
+
+fn list_as(folder: &File, class: u32) -> io::Result<Vec<Item>> {
+    // Next entry, index, 4 times, 2 sizes, attributes, bytes of the name, size of the EAs (the
+    // tag, in a reparse point), the number in the class that has it, and the name.
     const ATTRIBUTES: usize = 56;
     const NAME_BYTES: usize = 60;
     const TAG: usize = 64;
-    const NAME: usize = 68;
+    const INO: usize = 72;
+    let numbered = class == FILE_ID_FULL_DIR_INFORMATION;
+    let begin = if numbered { 80 } else { 68 };
     let mut buf = vec![0u64; 8 << 10];
     let size = size_of_val(&buf[..]);
     let mut items = Vec::new();
@@ -1067,7 +1071,7 @@ pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
                 &mut status,
                 buf.as_mut_ptr().cast(),
                 size as u32,
-                FILE_FULL_DIR_INFORMATION,
+                class,
                 0,
                 std::ptr::null(),
                 std::mem::take(&mut first),
@@ -1088,7 +1092,7 @@ pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
         loop {
             let attributes = word(at + ATTRIBUTES);
             let length = word(at + NAME_BYTES) as usize;
-            let name: Vec<u16> = bytes[at + NAME..at + NAME + length]
+            let name: Vec<u16> = bytes[at + begin..at + begin + length]
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -1098,8 +1102,15 @@ pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
                 // As the standard library tells: a reparse point that stands for another name.
                 let link = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                     && word(at + TAG) & REPARSE_NAME_SURROGATE != 0;
+                let ino = if numbered {
+                    u64::from(word(at + INO)) | u64::from(word(at + INO + 4)) << 32
+                } else {
+                    0
+                };
                 items.push(Item {
                     name: OsString::from_wide(&name),
+                    // All ones: it does not fit in 64 bits.
+                    ino: if ino == u64::MAX { 0 } else { ino },
                     dir: attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !link,
                     link,
                 });
@@ -1125,6 +1136,7 @@ pub fn read_dir(p: &Path) -> io::Result<Vec<Item>> {
         .map(|_| {
             let t = l.u8();
             Item {
+                ino: l.u64(),
                 name: l.text(),
                 dir: t & 1 != 0,
                 link: t & 2 != 0,
@@ -1802,17 +1814,12 @@ impl Broker {
                 let p = l.path();
                 self.check_real(&p.join("x"))?;
                 self.guard(&p, true)?;
-                let items = std::fs::read_dir(&p)?
-                    .map(|e| {
-                        let e = e?;
-                        let t = e.file_type()?;
-                        Ok((e.file_name(), t))
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
+                let items = list_here(&p)?;
                 r.u32(items.len() as u32);
-                for (n, t) in items {
-                    r.u8(u8::from(t.is_dir()) | u8::from(t.is_symlink()) << 1);
-                    r.text(&n);
+                for e in items {
+                    r.u8(u8::from(e.dir) | u8::from(e.link) << 1);
+                    r.u64(e.ino);
+                    r.text(&e.name);
                 }
             }
             OP_CANONICAL => {

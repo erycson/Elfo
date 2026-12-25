@@ -7,7 +7,7 @@ use super::follow::Anchor;
 use super::pipe::PipeFile;
 use super::socket::Socket;
 use super::wait;
-use super::{Dev, Fd, RamNode, locks};
+use super::{Dev, Fd, Listed, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
 use crate::sys::errno::*;
 use crate::tree;
@@ -787,9 +787,10 @@ fn write(
             s.s(name.as_bytes());
             s.n(*pos as u64);
             s.n(entries.len() as u64);
-            for (name, kind) in entries {
-                s.s(name.as_bytes());
-                s.n(u64::from(*kind));
+            for e in entries {
+                s.s(e.name.as_bytes());
+                s.n(u64::from(e.kind));
+                s.n(e.ino);
             }
             s.n(mark.path_flags());
             s.n(mark.cred());
@@ -945,7 +946,13 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let holders = e.n();
             let name = e.text();
             let pos = e.n() as usize;
-            let entries = (0..e.n()).map(|_| (e.text(), e.n() as u8)).collect();
+            let entries = (0..e.n())
+                .map(|_| Listed {
+                    name: e.text(),
+                    kind: e.n() as u8,
+                    ino: e.n(),
+                })
+                .collect();
             let mark = locks::Mark::name(&name);
             mark.arrived(holders);
             mark.set_path(e.n());

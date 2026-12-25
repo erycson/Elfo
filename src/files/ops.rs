@@ -584,6 +584,7 @@ pub fn stat_at(dirfd: u64, path: &str, follow: bool) -> Result<Stat, i64> {
             let ino = super::ident(std::path::Path::new(g));
             let (_, uid, gid) = procfs::permission(g).unwrap_or_default();
             return Ok(Stat {
+                dev: super::meta::DEV_PROC,
                 uid,
                 gid,
                 ..Stat::simple(S_IFLNK | 0o777, target.len() as u64, ino)

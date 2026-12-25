@@ -27,6 +27,12 @@ All notable changes to this project are written here. The format follows
   cut one in memory. `php artisan --version`, with its `vendor` in a named volume inside a bind
   mount, went from 3.0 s to 1.0 with this and the changes above.
 
+### Fixed
+
+- The inodes that a listing of a directory gives (`d_ino`) are those that `stat` gives; they were only
+  the position in the list. The listings of `/proc` have `.` and `..`, and its links the device of
+  `/proc`.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added
