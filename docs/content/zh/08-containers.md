@@ -49,6 +49,8 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 
 pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_namespaces(7)`）：它没有安装处理函数的信号不起任何作用，无论该信号来自容器内部（`raise`、`kill 1`，包括通过 `exec`），还是来自 `kill -s` 和 `stop`。`SIGKILL` 和 `SIGSTOP` 只有从容器外部发送才有效（`elfo kill`、`elfo stop`、内存不足时的终止程序）；从内部发送会被丢弃，而 `kill` 仍返回 0。`kill -1` 永远不会作用于 pid 1。pid 1 自身的故障（真正的 `SIGSEGV`、`abort`）仍会使其结束。因此，没有 `SIGTERM` 处理函数的程序会让 `stop` 等满宽限期并以 137 结束；使用 `--init` 可避免这一点。直接运行的程序（`elfo ./prog`）同样是 pid 1，但 Ctrl+C 和关闭终端仍会结束它。
 
+父进程已结束的进程会成为 pid 1（或其上最近的 `PR_SET_CHILD_SUBREAPER`）的子进程，与 Linux 相同：它结束时 pid 1 收到 `SIGCHLD`，并用 `wait` 回收它，即使它早已结束或由 `exec` 启动也一样。从不等待的程序会留下僵尸进程；使用 `--init` 时由 `docker-init` 回收它们。
+
 | 命令 | 说明 |
 | --- | --- |
 | `stop -t N -s SIG` | 宽限期和信号 |

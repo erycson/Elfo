@@ -29,8 +29,8 @@ use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapLock, HeapUnlock};
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, CreateEventW, ExitProcess, GetCurrentProcess, GetCurrentThreadId,
     GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_DUP_HANDLE,
-    PROCESS_SYNCHRONIZE, SetEvent, TerminateProcess, TlsAlloc, WaitForMultipleObjects,
-    WaitForSingleObject, WakeByAddressAll,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, SetEvent, TerminateProcess, TlsAlloc,
+    WaitForMultipleObjects, WaitForSingleObject, WakeByAddressAll,
 };
 
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
@@ -550,6 +550,12 @@ fn exit_code(f: &Child) -> Option<u32> {
     Some(code)
 }
 
+/// Whether a child that ended may have been killed, which leaves its own children to nobody.
+/// `done` alone does not tell: that of an orphan taken from a killed parent is its process.
+fn fell(f: &Child) -> bool {
+    !signaled(f.done) || tree::exit_of(f.pid, f.virt).is_none()
+}
+
 /// The child left the list: its handle is kept while Windows still counts the process.
 fn retire(f: Child) {
     tree::reaped(f.pid);
@@ -603,6 +609,10 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32, virt: u32) {
             // SAFETY: handles exclusive to this thread.
             unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, INFINITE) };
             let code = exit_code(&child).unwrap_or_default();
+            if fell(&child) {
+                let _p = threads::port_host();
+                settle(pid);
+            }
             for h in both {
                 // SAFETY: closed once, here.
                 unsafe { CloseHandle(h) };
@@ -666,6 +676,7 @@ fn watch_orphans() {
                     }
                     let _p = threads::port_host();
                     adopted().1.remove(&pid);
+                    settle(pid);
                     crate::ram::scan();
                     watch_orphans();
                 })
@@ -677,20 +688,20 @@ fn watch_orphans() {
     }
 }
 
-/// Takes the orphans given to this process as a child subreaper: from then on they are its
-/// children, which it hears of and waits for.
+/// Takes the orphans given to this process, which is pid 1 or a child subreaper: from then on they
+/// are its children, which it hears of and waits for.
 pub fn adopt_given() {
     // Held throughout, so that a wait never sees a child neither given nor listed.
     let mut list = children();
     let mut any = false;
     while let Some((pid, virt, process, done)) = tree::take_given() {
-        watch(process as HANDLE, done as HANDLE, pid, virt);
-        list.push(Child {
+        let child = Child {
             pid,
             virt,
             process: process as usize,
             done: done as usize,
-        });
+        };
+        adopt(&mut list, child);
         any = true;
     }
     drop(list);
@@ -699,27 +710,38 @@ pub fn adopt_given() {
     }
 }
 
-/// This process is ending: what it leaves, running or not yet waited for, goes to the nearest
-/// child subreaper above it. Without one, it goes to pid 1.
-fn give_children_away() {
-    adopt_given();
-    let Some(to) = tree::subreaper_above() else {
-        return;
-    };
-    // SAFETY: opens only to duplicate handles into it; closed below.
-    let reaper = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, to) };
-    if reaper.is_null() {
-        trace!("the subreaper {to} cannot be opened: its orphans go to pid 1");
-        return;
+fn adopt(list: &mut Vec<Child>, child: Child) {
+    let (process, done) = (child.process as HANDLE, child.done as HANDLE);
+    watch(process, done, child.pid, child.virt);
+    list.push(child);
+}
+
+/// A process that takes orphans, and the right to put handles in it.
+struct Reaper {
+    pid: u32,
+    process: HANDLE,
+}
+
+impl Reaper {
+    fn of(pid: u32) -> Option<Self> {
+        // SAFETY: opens only to duplicate handles into it; closed by `drop`.
+        let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+        if process.is_null() {
+            trace!("process {pid} cannot be opened: it takes no orphans");
+            return None;
+        }
+        Some(Self { pid, process })
     }
-    let give = |h: usize| {
+
+    /// Its own handle for what `h` is here.
+    fn handle(&self, h: usize) -> Option<u64> {
         let mut theirs: HANDLE = ptr::null_mut();
-        // SAFETY: duplicates a live handle of this process into the subreaper.
+        // SAFETY: duplicates a live handle of this process into the other.
         let ok = unsafe {
             DuplicateHandle(
                 GetCurrentProcess(),
                 h as HANDLE,
-                reaper,
+                self.process,
                 &mut theirs,
                 0,
                 0,
@@ -727,35 +749,108 @@ fn give_children_away() {
             )
         };
         (ok != 0).then_some(theirs as u64)
-    };
-    let list = std::mem::take(&mut *children());
-    let mut given = false;
-    for f in list {
-        if let (Some(process), Some(done)) = (give(f.process), give(f.done)) {
-            if tree::give_to(to, f.pid, f.virt, process, done) {
-                given = true;
-            } else {
-                trace!("no room to give child {} to the subreaper", f.virt);
-            }
-        }
     }
-    // SAFETY: opened above.
-    unsafe { CloseHandle(reaper) };
-    if given {
-        tree::ring_for_memory(to);
+
+    fn give(&self, f: &Child) {
+        let (Some(process), Some(done)) = (self.handle(f.process), self.handle(f.done)) else {
+            return;
+        };
+        // Whoever takes them makes room at once, unless it is stopped.
+        for _ in 0..1000 {
+            if tree::give_to(self.pid, f.pid, f.virt, process, done) {
+                tree::ring_for_memory(self.pid);
+                return;
+            }
+            tree::ring_for_memory(self.pid);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        trace!("no room to give child {} to {}", f.virt, self.pid);
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        // SAFETY: opened by `of`.
+        unsafe { CloseHandle(self.process) };
+    }
+}
+
+/// This process is ending: what it leaves, running or not yet waited for, goes to the nearest
+/// child subreaper above it or, without one, to pid 1. docker-init (`--init`) reaps by itself.
+fn give_children_away() {
+    adopt_given();
+    let list = std::mem::take(&mut *children());
+    if list.is_empty() {
+        return;
+    }
+    if let Some(reaper) = tree::reaper_above().and_then(Reaper::of) {
+        list.iter().for_each(|f| reaper.give(f));
+    }
+}
+
+/// A child that was killed gave nothing away: its parent does it, with what still runs. Before the
+/// last handle of the child is closed, while its pid is nobody else's. With the gate of
+/// [`threads::port_host`].
+pub fn settle(dead: u32) {
+    // A `wait` and the thread that watches the child both do it: the second one to come finds the
+    // orphans already listed, not on their way.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().expect("orphans mutex poisoned");
+    settle_alone(dead);
+}
+
+fn settle_alone(dead: u32) {
+    for (pid, virt, from) in tree::left_by(dead) {
+        let me = std::process::id();
+        let Some(to) = tree::reaper_from_here() else {
+            return;
+        };
+        // SAFETY: opens to wait and to query; closed by whoever reaps it, or below.
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_INFORMATION, 0, pid) };
+        // Its event is lost with the parent that made it: the process itself tells of its end.
+        let Some(done) = (!h.is_null()).then(|| duplicate(h)).flatten() else {
+            // It ended too, killed with its parent, and leaves its own.
+            if tree::gone(pid) {
+                settle_alone(pid);
+            }
+            continue;
+        };
+        let child = Child {
+            pid,
+            virt,
+            process: h as usize,
+            done: done as usize,
+        };
+        let reaper = if to == me { None } else { Reaper::of(to) };
+        // Of all who see the end of `dead`, one does it.
+        if (to == me || reaper.is_some()) && tree::claim(pid, from, to) {
+            let Some(reaper) = reaper else {
+                adopt(&mut children(), child);
+                threads::wake_all();
+                continue;
+            };
+            reaper.give(&child);
+        } else if tree::gone(pid) {
+            settle_alone(pid);
+        }
+        // SAFETY: handles of this function.
+        unsafe {
+            CloseHandle(h);
+            CloseHandle(done);
+        }
     }
 }
 
 /// Removes from the list, without counting them for anyone, the children that already ended.
 fn collect_finished() {
-    let mut list = children();
-    let mut i = 0;
-    while i < list.len() {
-        if signaled(list[i].done) || signaled(list[i].process) {
-            retire(list.remove(i));
-        } else {
-            i += 1;
+    let ended: Vec<Child> = children()
+        .extract_if(.., |f| signaled(f.done) || signaled(f.process))
+        .collect();
+    for f in ended {
+        if fell(&f) {
+            settle(f.pid);
         }
+        retire(f);
     }
 }
 
@@ -889,9 +984,10 @@ impl Console {
 /// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
     crate::veh::tolerate_invalid_handle_from_now_on();
-    // Before anyone can learn of this end: a subreaper that waits for it looks for them next.
-    give_children_away();
-    if !CLONED.load(Ordering::Relaxed) {
+    if CLONED.load(Ordering::Relaxed) {
+        // Before anyone can learn of this end: who waits for it may look for them next.
+        give_children_away();
+    } else {
         // A `kill` from outside may find the program already at its end: that end goes on.
         static ENDING: AtomicU32 = AtomicU32::new(0);
         // SAFETY: a thread number, never 0.
@@ -1089,8 +1185,9 @@ struct Wants {
 
 /// Child that `serve` accepts and whose state changed. `None` with WNOHANG.
 fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
-    loop {
+    'again: loop {
         adopt_given();
+        // `SIGCHLD` ignored: no child is left to be waited for.
         if signals::collect_alone() {
             collect_finished();
         }
@@ -1106,10 +1203,20 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                 if q.finished
                     && let Some(code) = exit_code(&list[i])
                 {
+                    if signals::collect_alone() {
+                        // It ended since the look above, and is nobody's to wait for.
+                        drop(list);
+                        continue 'again;
+                    }
                     tree::receive();
                     let collected = collect(virt, h, code);
                     if q.collect {
-                        retire(list.remove(i));
+                        let f = list.remove(i);
+                        drop(list);
+                        if fell(&f) {
+                            settle(pid);
+                        }
+                        retire(f);
                     }
                     return Ok(Some(collected));
                 }

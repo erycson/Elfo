@@ -314,9 +314,13 @@ fn exec(req: &Value, base: &Path) -> i32 {
         WaitForSingleObject(h, INFINITE);
         let mut code = 1;
         GetExitCodeProcess(h, &mut code);
-        CloseHandle(h);
         process::guest_exit_code(code)
     };
+    let gate = crate::threads::port_host();
+    process::settle(pid as u32);
+    drop(gate);
+    // SAFETY: as above, closed once.
+    unsafe { CloseHandle(h) };
     done.store(true, std::sync::atomic::Ordering::Release);
     if req["detach"].as_bool().unwrap_or(false) {
         for x in ["out", "err", "exit"] {

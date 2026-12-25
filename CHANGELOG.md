@@ -134,6 +134,9 @@ All notable changes to this project are written here. The format follows
   process that ended or was killed, now gives the other end `ECONNRESET` once, and `POLLERR` until it
   is told, before the end of the stream. An end whose other side only ended its writing with
   `shutdown` no longer gets `POLLHUP`.
+- The orphans of a container become children of its first process, which hears of their end and waits
+  for them, running or already ended, left by an exit, by a kill or by `exec`; its `wait` used to say
+  that there was no child. With `--init` they are reaped as before.
 - A container that takes long to save its files at `stop` or `kill` is waited for while it does.
 - A `NETLINK_KOBJECT_UEVENT` socket (the udev monitor) opens and binds, as in a Docker container, and
   never receives an event.

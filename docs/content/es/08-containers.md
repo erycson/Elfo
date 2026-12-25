@@ -49,6 +49,8 @@ Cada opción de Docker se asigna, se acepta sin efecto o es un error:
 
 El pid 1 es el init del espacio de nombres de PID del contenedor y se trata como en Linux (`pid_namespaces(7)`): una señal para la que no tiene manejador no hace nada, venga del propio contenedor (`raise`, `kill 1`, también desde `exec`) o de `kill -s` y `stop`. `SIGKILL` y `SIGSTOP` solo funcionan desde fuera del contenedor (`elfo kill`, `elfo stop`, el eliminador por falta de memoria); enviadas desde dentro se descartan y `kill` devuelve 0 igualmente. `kill -1` nunca alcanza al pid 1. Un fallo del pid 1 (un `SIGSEGV` real, `abort`) sí lo termina. Por eso, un programa sin manejador de `SIGTERM` hace que `stop` espere el período de gracia y termine con 137; `--init` lo evita. Un programa ejecutado directamente (`elfo ./prog`) también es el pid 1, pero Ctrl+C y el cierre de la terminal siguen terminándolo.
 
+Un proceso cuyo padre terminó pasa a ser hijo del pid 1 (o del `PR_SET_CHILD_SUBREAPER` más cercano por encima de él), como en Linux: el pid 1 recibe `SIGCHLD` cuando termina y lo recoge con `wait`, también si ya había terminado o si lo inició `exec`. Un programa que nunca espera deja zombis; con `--init`, `docker-init` los recoge.
+
 | Comando | Notas |
 | --- | --- |
 | `stop -t N -s SIG` | Período de gracia y señal |

@@ -49,6 +49,8 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 
 Pid 1 is the init of the container's PID namespace and is treated as in Linux (`pid_namespaces(7)`): a signal it has no handler for does nothing, whether it comes from the container itself (`raise`, `kill 1`, also from `exec`) or from `kill -s` and `stop`. `SIGKILL` and `SIGSTOP` work only from outside the container (`elfo kill`, `elfo stop`, the memory killer); sent from inside they are dropped and `kill` still returns 0. `kill -1` never reaches pid 1. A fault of pid 1 (a real `SIGSEGV`, `abort`) still ends it. So a program without a `SIGTERM` handler makes `stop` wait the grace period and end with 137; `--init` avoids that. A program run directly (`elfo ./prog`) is pid 1 too, but Ctrl+C and closing the terminal still end it.
 
+A process whose parent ended becomes a child of pid 1 (or of the nearest `PR_SET_CHILD_SUBREAPER` above it), as on Linux: pid 1 gets `SIGCHLD` when it ends and collects it with `wait`, also when it had already ended or was started by `exec`. A program that never waits leaves zombies; with `--init`, `docker-init` collects them.
+
 | Command | Notes |
 | --- | --- |
 | `stop -t N -s SIG` | Grace period and signal |

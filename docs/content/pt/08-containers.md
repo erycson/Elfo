@@ -49,6 +49,8 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 
 O pid 1 é o init do namespace de PIDs do contêiner e é tratado como no Linux (`pid_namespaces(7)`): um sinal para o qual ele não tem tratador não faz nada, venha do próprio contêiner (`raise`, `kill 1`, também por `exec`) ou de `kill -s` e `stop`. `SIGKILL` e `SIGSTOP` só funcionam de fora do contêiner (`elfo kill`, `elfo stop`, o encerrador por falta de memória); enviados de dentro são descartados e o `kill` ainda retorna 0. `kill -1` nunca atinge o pid 1. Uma falha do pid 1 (um `SIGSEGV` real, `abort`) continua a encerrá-lo. Por isso, um programa sem tratador de `SIGTERM` faz o `stop` esperar o período de tolerância e terminar com 137; o `--init` evita isso. Um programa executado diretamente (`elfo ./prog`) também é o pid 1, mas Ctrl+C e o fechamento do terminal continuam a encerrá-lo.
 
+Um processo cujo pai terminou passa a ser filho do pid 1 (ou do `PR_SET_CHILD_SUBREAPER` mais próximo acima dele), como no Linux: o pid 1 recebe `SIGCHLD` quando ele termina e o recolhe com `wait`, também quando já havia terminado ou foi iniciado por `exec`. Um programa que nunca espera deixa zumbis; com `--init`, o `docker-init` os recolhe.
+
 | Comando | Observações |
 | --- | --- |
 | `stop -t N -s SIG` | Período de tolerância e sinal |

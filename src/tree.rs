@@ -78,8 +78,6 @@ struct Slot {
     extra: AtomicU32,
     /// `PR_SET_CHILD_SUBREAPER`: the orphans below this process are given to it.
     subreaper: AtomicU32,
-    /// Its parent ended and it was given to a subreaper: `was_born`, late, leaves it so.
-    moved: AtomicU32,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     pending: AtomicU64,
@@ -840,6 +838,69 @@ pub fn subreaper_above() -> Option<u32> {
     None
 }
 
+/// Pid 1, when it is a program that takes orphans: docker-init needs no help, and who shares the
+/// PID namespace of another container is not its first process.
+fn first_reaper() -> Option<u32> {
+    Some(root()).filter(|&r| virt(r) == 1)
+}
+
+/// Who takes the orphans of this process: the nearest child subreaper above it, or pid 1.
+pub fn reaper_above() -> Option<u32> {
+    subreaper_above()
+        .or_else(first_reaper)
+        .filter(|&r| r != self_pid())
+}
+
+/// Who takes those of a child of this process.
+pub fn reaper_from_here() -> Option<u32> {
+    let me = self_pid();
+    if is_subreaper() || first_reaper() == Some(me) {
+        return Some(me);
+    }
+    reaper_above()
+}
+
+/// The running processes whose parent is `dead`, a child of this one that was killed, or, with no
+/// subreaper to take them, any other that is gone: (real pid, guest pid, parent).
+pub fn left_by(dead: u32) -> Vec<(u32, u32, u32)> {
+    let Some(t) = table() else {
+        return Vec::new();
+    };
+    let subreapers = t.taken().iter().any(|v| v.subreaper.load(SeqCst) != 0);
+    let (me, first) = (self_pid(), root());
+    // Looked at once: one that ends meanwhile still is a parent here, and an orphan itself.
+    let running = pids();
+    (t.taken().iter())
+        .filter_map(|v| {
+            let (pid, parent) = (v.pid.load(SeqCst), v.ppid.load(SeqCst));
+            if pid == 0 || pid == u32::MAX || pid == me || pid == first {
+                return None;
+            }
+            // A slot still being filled may name the parent of who had it before.
+            let left = parent == dead || !subreapers && parent > 1 && !running.contains(&parent);
+            (left && running.contains(&pid)).then(|| (pid, v.vpid.load(SeqCst), parent))
+        })
+        .collect()
+}
+
+/// `pid`, a child of `from`, becomes one of `to`: false if it no longer was.
+pub fn claim(pid: u32, from: u32, to: u32) -> bool {
+    let mine = slot(pid).is_some_and(|v| v.ppid.compare_exchange(from, to, SeqCst, SeqCst).is_ok());
+    if mine {
+        move_unreaped(pid, from, to);
+    }
+    mine
+}
+
+/// The child to reap of `from` is one of `to` from now on.
+fn move_unreaped(child: u32, from: u32, to: u32) {
+    let Some(t) = table() else { return };
+    let entry = |parent: u32| u64::from(parent) << 32 | u64::from(child);
+    for e in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
+        let _ = e.compare_exchange(entry(from), entry(to), SeqCst, SeqCst);
+    }
+}
+
 /// Gives a child of this process, running or a zombie, to `to`, in whose handle table `process`
 /// and `done` already are. False when too many are on their way.
 pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
@@ -857,14 +918,9 @@ pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
     a.process.store(process, SeqCst);
     a.done.store(done, SeqCst);
     if let Some(v) = slot(pid) {
-        v.moved.store(1, SeqCst);
         v.ppid.store(to, SeqCst);
     }
-    let (from, into) = (u64::from(self_pid()) << 32, u64::from(to) << 32);
-    for e in &t.unreaped[..t.unreaped_top.load(SeqCst).min(SLOTS)] {
-        let child = u64::from(pid);
-        let _ = e.compare_exchange(from | child, into | child, SeqCst, SeqCst);
-    }
+    move_unreaped(pid, self_pid(), to);
     a.to.store(to, SeqCst);
     true
 }
@@ -873,10 +929,9 @@ pub fn give_to(to: u32, pid: u32, virt: u32, process: u64, done: u64) -> bool {
 pub fn take_given() -> Option<(u32, u32, u64, u64)> {
     let t = table()?;
     let me = self_pid();
-    let a = t
-        .adoptions
-        .iter()
-        .find(|a| a.to.compare_exchange(me, u32::MAX, SeqCst, SeqCst).is_ok())?;
+    let a = t.adoptions.iter().find(|a| {
+        a.to.load(SeqCst) == me && a.to.compare_exchange(me, u32::MAX, SeqCst, SeqCst).is_ok()
+    })?;
     let got = (
         a.pid.load(SeqCst),
         a.virt.load(SeqCst),
@@ -997,7 +1052,7 @@ pub fn reserve() -> Option<usize> {
         t.slots[i].pending.store(0, SeqCst);
         t.slots[i].extra.store(0, SeqCst);
         t.slots[i].subreaper.store(0, SeqCst);
-        t.slots[i].moved.store(0, SeqCst);
+        t.slots[i].ppid.store(0, SeqCst);
         i
     };
     let number = |i: usize| {
@@ -1025,9 +1080,10 @@ pub fn was_born(i: usize, child: u32, parent: u32, apart: bool) {
         return;
     };
     let v = &t.slots[i];
-    if v.moved.load(SeqCst) == 0 && v.ppid.swap(parent, SeqCst) != parent
-        || v.pid.load(SeqCst) == u32::MAX
-    {
+    // The second of the two leaves the parent as it finds it: the first may have ended already, and
+    // the child been given to another.
+    let first = v.ppid.compare_exchange(0, parent, SeqCst, SeqCst).is_ok();
+    if first || v.pid.load(SeqCst) == u32::MAX {
         let own = apart.then(|| v.vpid.load(SeqCst));
         v.pgid
             .store(own.unwrap_or_else(|| p.pgid.load(SeqCst)), SeqCst);
@@ -1245,8 +1301,17 @@ pub fn parent(pid: u32) -> Option<u32> {
 }
 
 fn ppid_real(pid: u32) -> u32 {
-    let p = slot(pid).map_or(1, |v| v.ppid.load(SeqCst));
-    if p != 1 && slot(p).is_none() { 1 } else { p }
+    let Some(v) = slot(pid) else { return 1 };
+    loop {
+        let p = v.ppid.load(SeqCst);
+        if p == 1 || slot(p).is_some() {
+            return p;
+        }
+        // It may have given this one away before it left.
+        if v.ppid.load(SeqCst) == p {
+            return 1;
+        }
+    }
 }
 
 /// Parent of the process, as a guest pid: 0 for the first process (which has no parent inside the
@@ -1259,10 +1324,17 @@ pub fn ppid(pid: u32) -> u32 {
     if find(pid).is_some_and(|(t, _)| t.root.load(SeqCst) == pid) {
         return 0;
     }
-    match ppid_real(pid) {
-        1 => 1,
-        p => virt(p).max(1),
+    for _ in 0..4 {
+        match ppid_real(pid) {
+            1 => return 1,
+            // 0: it left right now, and its children have another.
+            p => match virt(p) {
+                0 => {}
+                v => return v,
+            },
+        }
     }
+    1
 }
 
 pub fn group(pid: u32) -> Option<u32> {
