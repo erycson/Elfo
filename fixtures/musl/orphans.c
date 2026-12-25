@@ -244,6 +244,9 @@ int main(int argc, char **argv) {
     printf("many: %d, then %s\n", n, strerror(errno));
 
     signal(SIGCHLD, on_child);
+    /* All were waited for: nothing more is to be heard of them. */
+    usleep(50000);
+    if (heard) printf("late: %d\n", heard);
     if (fork() == 0) {
         if (fork() == 0) { until_adopted(); usleep(200000); _exit(0); }
         _exit(0);

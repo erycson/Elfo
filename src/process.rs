@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GENERIC_READ, GENERIC_WRITE,
@@ -89,6 +89,8 @@ struct Child {
     virt: u32,
     process: usize,
     done: usize,
+    /// Its `SIGCHLD` was sent (see [`tell_of`]).
+    told: Arc<OnceLock<()>>,
 }
 
 /// In a forked process, its parent's `done` event.
@@ -452,13 +454,15 @@ fn clone_process(
         0 => info.pid as u32,
         v => v,
     };
-    watch(info.process, done, info.pid as u32, child_virtual);
-    children().push(Child {
+    let child = Child {
         pid: info.pid as u32,
         virt: child_virtual,
         process: info.process as usize,
         done: done as usize,
-    });
+        told: Arc::default(),
+    };
+    watch(&child);
+    children().push(child);
     if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
         // SAFETY: guest int.
         unsafe { mem::write(ptid, 4, u64::from(child_virtual)) };
@@ -620,17 +624,40 @@ fn wait_dying() -> bool {
     !list.is_empty()
 }
 
+/// Raises SIGCHLD for a child that ended with `code`, once. As on Linux, it comes before anyone can
+/// have waited for the child: a `wait` that is faster than the thread that watches does it, and one
+/// that is not lets that thread finish.
+fn tell_of(told: &OnceLock<()>, pid: u32, virt: u32, code: u32) {
+    told.get_or_init(|| {
+        let (signal, output) = decode(code);
+        let (como, value) = if signal != 0 {
+            (CLD_KILLED, signal)
+        } else {
+            (CLD_EXITED, output)
+        };
+        let mut info = Info::new(signals::SIGCHLD, como as i32, pid);
+        info.virt = virt;
+        info.value = u64::from(value);
+        signals::send(info);
+    });
+}
+
 /// Raises SIGCHLD when the child ends.
-fn watch(process: HANDLE, done: HANDLE, pid: u32, virt: u32) {
+fn watch(child: &Child) {
     // The thread has its own handles, independent of whoever reaps the child.
-    let (Some(process), Some(done)) = (duplicate(process), duplicate(done)) else {
+    let both = (
+        duplicate(child.process as HANDLE),
+        duplicate(child.done as HANDLE),
+    );
+    let (Some(process), Some(done)) = both else {
         return;
     };
     let child = Child {
-        pid,
-        virt,
+        pid: child.pid,
+        virt: child.virt,
         process: process as usize,
         done: done as usize,
+        told: Arc::clone(&child.told),
     };
     let r = std::thread::Builder::new()
         .stack_size(64 << 10)
@@ -641,21 +668,12 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32, virt: u32) {
             let code = exit_code(&child).unwrap_or_default();
             if fell(&child) {
                 let _p = threads::port_host();
-                settle(pid);
+                settle(child.pid);
             }
             for h in both {
                 // SAFETY: closed once, here.
                 unsafe { CloseHandle(h) };
             }
-            let (signal, output) = decode(code);
-            let (como, value) = if signal != 0 {
-                (CLD_KILLED, signal)
-            } else {
-                (CLD_EXITED, output)
-            };
-            let mut info = Info::new(signals::SIGCHLD, como as i32, pid);
-            info.virt = virt;
-            info.value = u64::from(value);
             let _p = threads::port_host();
             tree::receive();
             crate::ram::scan();
@@ -665,7 +683,7 @@ fn watch(process: HANDLE, done: HANDLE, pid: u32, virt: u32) {
             }
             // `wait4` with too many children to watch their events.
             threads::wake_all();
-            signals::send(info);
+            tell_of(&child.told, child.pid, child.virt, code);
         });
     if r.is_err() {
         trace!("no thread to watch the child: there will be no SIGCHLD");
@@ -730,6 +748,7 @@ pub fn adopt_given() {
             virt,
             process: process as usize,
             done: done as usize,
+            told: Arc::default(),
         };
         if parent == std::process::id() {
             adopt(&mut list, child);
@@ -766,8 +785,7 @@ pub fn adopt_given() {
 }
 
 fn adopt(list: &mut Vec<Child>, child: Child) {
-    let (process, done) = (child.process as HANDLE, child.done as HANDLE);
-    watch(process, done, child.pid, child.virt);
+    watch(&child);
     list.push(child);
 }
 
@@ -937,6 +955,7 @@ fn stand_in(pid: u32, virt: u32, ended: bool) -> Option<Child> {
         virt,
         process: process as usize,
         done: done as usize,
+        told: Arc::default(),
     })
 }
 
@@ -961,6 +980,7 @@ fn settle_running(dead: u32) {
             virt,
             process: h as usize,
             done: done as usize,
+            told: Arc::default(),
         };
         let reaper = if here { None } else { Reaper::of(to) };
         // Of all who see the end of `dead`, one does it.
@@ -1353,9 +1373,14 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                     }
                     tree::receive();
                     let collected = collect(&list[i], code);
-                    if q.collect {
+                    let told = Arc::clone(&list[i].told);
+                    if !q.collect {
+                        drop(list);
+                        tell_of(&told, pid, virt, code);
+                    } else {
                         let f = list.remove(i);
                         drop(list);
+                        tell_of(&told, pid, virt, code);
                         if fell(&f) {
                             settle(pid);
                         }
