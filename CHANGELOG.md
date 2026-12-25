@@ -69,7 +69,8 @@ All notable changes to this project are written here. The format follows
 - With `--memory`, a write of one thread was lost, or it read zeros, when another thread replaced or
   freed a piece of the same mapping at that moment.
 - A container with `--memory` that starts no longer fails at times with `/etc/hosts: errno 12`: Windows
-  ends a process with no thread when whoever looked at it lets it go first.
+  ends a process with no thread when whoever looked at it lets it go first. The OOM killer, which looks
+  at every process, also gives up the right to open any of them that an administrator may have.
 - `--blkio-weight`: what a container read while it was alone was held against it when another one
   started, which then had the disk for itself.
 - The OOM killer no longer takes for memory of the program a file of the container's root that is mapped

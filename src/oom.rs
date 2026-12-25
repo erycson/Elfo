@@ -1254,6 +1254,9 @@ pub fn wait(
     folder: Option<PathBuf>,
     mut killed: impl FnMut(),
 ) {
+    if crate::section::only_what_is_ours() {
+        crate::trace!("gave up the privilege to open any process");
+    }
     // SAFETY: a new port, closed below.
     let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
     let link = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
