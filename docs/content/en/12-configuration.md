@@ -22,7 +22,7 @@ section: Reference
 | `ELFO_NO_FSGSBASE` | If set (any value), emulates `fs:` accesses instead of using the FS register | Unset |
 | `ELFO_HUB` | Base URL for `search` | `https://hub.docker.com` |
 | `ELFO_CACHE_FRONTEND` | Dockerfile frontend of a build with `--cache-from`/`--cache-to`; `off` keeps the builder and cache format of Elfo | `docker/dockerfile:1.29.0` |
-| `LOADER_TRACE` | If set, prints `[trace]` lines to stderr | Unset |
+| `LOADER_TRACE` | If set, prints `[trace]` lines to stderr; `calls` prints only a count and the time of each system call | Unset |
 | `ELFO_DUMP` | At exit, writes the RAM file system as a layer tar to the given file. Used by Dockerfile `RUN`. | Unset |
 | `ELFO_API_TRACE` | If set, `elfo api` prints each BuildKit request to stderr | Unset |
 | `ELFO_GUI_TRACE` | If set, the X11 server of `--gui` prints the X errors it returns to stderr | Unset |

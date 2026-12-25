@@ -22,7 +22,7 @@ section: Referência
 | `ELFO_NO_FSGSBASE` | Se definida (qualquer valor), emula os acessos `fs:` em vez de usar o registrador FS | Não definido |
 | `ELFO_HUB` | URL base para `search` | `https://hub.docker.com` |
 | `ELFO_CACHE_FRONTEND` | Frontend de Dockerfile de um build com `--cache-from`/`--cache-to`; `off` mantém o construtor e o formato de cache do Elfo | `docker/dockerfile:1.29.0` |
-| `LOADER_TRACE` | Se definida, imprime linhas `[trace]` no stderr | Não definido |
+| `LOADER_TRACE` | Se definida, imprime linhas `[trace]` no stderr; `calls` imprime só a contagem e o tempo de cada chamada de sistema | Não definido |
 | `ELFO_DUMP` | Na saída, grava o sistema de arquivos em RAM como um tar de camada no arquivo indicado. Usado pelo `RUN` do Dockerfile. | Não definido |
 | `ELFO_API_TRACE` | Se definida, o `elfo api` imprime cada requisição do BuildKit no stderr | Não definido |
 | `ELFO_GUI_TRACE` | Se definida, o servidor X11 do `--gui` imprime no stderr os erros X que devolve | Não definido |

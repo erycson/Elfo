@@ -6,6 +6,11 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `LOADER_TRACE=calls`: each process says at its end how many times it made each system call and how long
+  they took, and the requests it made to the loader outside the sandbox.
+
 ## [0.2.3] - 2026-12-25
 
 ### Added

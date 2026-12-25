@@ -151,4 +151,4 @@ Para um programa executado diretamente (`elfo ./prog`), o loader remove todas as
 
 ## Rastreamento
 
-Defina `LOADER_TRACE` para imprimir linhas `[trace]` no stderr a partir das partes internas do loader. Ao terminar, cada processo diz quantas vezes chegou a uma página mapeada sem permissão de execução: muitas chegadas à mesma página deixam um programa lento.
+Defina `LOADER_TRACE` para imprimir linhas `[trace]` no stderr a partir das partes internas do loader. Ao terminar, cada processo diz quantas vezes chegou a uma página mapeada sem permissão de execução: muitas chegadas à mesma página deixam um programa lento. `LOADER_TRACE=calls` não imprime o rastreamento: ao terminar, cada processo diz, em linhas `[calls]`, quantas vezes fez cada chamada de sistema e quanto tempo elas levaram, e os pedidos que fez ao loader fora do sandbox.

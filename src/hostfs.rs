@@ -220,7 +220,10 @@ fn call(m: &Msg) -> io::Result<Vec<u8>> {
     let c = g
         .as_mut()
         .ok_or_else(|| io::Error::from_raw_os_error(ERROR_ACCESS))?;
-    call_on(c, m)
+    let start = crate::trace::start();
+    let r = call_on(c, m);
+    crate::trace::request_done(m.0[0], start);
+    r
 }
 
 fn call_on(c: &mut Channel, m: &Msg) -> io::Result<Vec<u8>> {
@@ -271,6 +274,7 @@ pub fn in_child(new: Option<(usize, usize)>) {
         std::ptr::write(p, Mutex::new(None));
     }
     FORKED.store(false, Ordering::Relaxed);
+    crate::trace::in_child();
     // SAFETY: handles created by the broker in this process (inherited by the clone).
     let mut c = unsafe { Channel::new(req, rep) };
     c.greet();

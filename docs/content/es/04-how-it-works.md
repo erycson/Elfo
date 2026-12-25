@@ -151,4 +151,4 @@ Para un programa ejecutado directamente (`elfo ./prog`), el cargador elimina tod
 
 ## Rastreo
 
-Define `LOADER_TRACE` para que las partes internas del cargador impriman líneas `[trace]` en stderr. Al terminar, cada proceso indica cuántas veces llegó a una página mapeada sin permiso de ejecución: muchas llegadas a la misma página hacen lento un programa.
+Define `LOADER_TRACE` para que las partes internas del cargador impriman líneas `[trace]` en stderr. Al terminar, cada proceso indica cuántas veces llegó a una página mapeada sin permiso de ejecución: muchas llegadas a la misma página hacen lento un programa. `LOADER_TRACE=calls` no imprime el rastreo: al terminar, cada proceso indica, en líneas `[calls]`, cuántas veces hizo cada llamada al sistema y cuánto tardaron, y las peticiones que hizo al cargador fuera del sandbox.

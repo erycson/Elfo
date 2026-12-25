@@ -150,4 +150,4 @@ For a program run directly (`elfo ./prog`), the loader removes every `ELFO_*` va
 
 ## Tracing
 
-Set `LOADER_TRACE` to print `[trace]` lines to stderr from the loader's internals. At its end each process says how many times it arrived at a page mapped without execute permission: many arrivals at the same page make a program slow.
+Set `LOADER_TRACE` to print `[trace]` lines to stderr from the loader's internals. At its end each process says how many times it arrived at a page mapped without execute permission: many arrivals at the same page make a program slow. `LOADER_TRACE=calls` prints no trace: at its end each process says, in `[calls]` lines, how many times it made each system call and how long they took, and the requests it made to the loader outside the sandbox.

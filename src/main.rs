@@ -228,8 +228,8 @@ fn main() {
             }
         }
     }
-    if env::var_os("LOADER_TRACE").is_some() {
-        trace::enable();
+    if let Some(how) = env::var_os("LOADER_TRACE") {
+        trace::enable(&how);
     }
     if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
         tty::enable();

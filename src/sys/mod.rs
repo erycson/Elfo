@@ -406,11 +406,13 @@ pub fn detour(nr: u64, ret: i64) -> Option<extern "win64" fn() -> !> {
 
 fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     let a = narrow::arguments(nr, a);
+    let start = crate::trace::start();
     let r = if pointers::usable(nr, &a) {
         run(nr, a)
     } else {
         -errno::EFAULT
     };
+    crate::trace::call_done(nr, start);
     trace!(
         "{}.{} syscall {nr}({a:x?}){} = {r:#x}",
         tree::my(),
