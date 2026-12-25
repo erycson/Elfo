@@ -34,6 +34,11 @@ All notable changes to this project are written here. The format follows
   `/proc`.
 - A directory is read when it is asked for, as on Linux: `readdir` after `opendir`, and again after
   `rewinddir`, shows the names made since. `/proc/self/fd` lists the descriptor it is read by.
+### Fixed
+
+- The names given with `prctl(PR_SET_NAME)` and `pthread_setname_np` show in `/proc` (`comm`, `Name` of `status`,
+  `stat`, per thread in `task/<tid>`), also to the other processes, and `comm` can be written by the threads of
+  the process.
 
 ## [0.2.3] - 2026-12-25
 

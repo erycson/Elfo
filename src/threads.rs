@@ -86,6 +86,8 @@ pub struct Line {
     waiting: AtomicBool,
     /// The Windows id of the thread [`halt`] suspended here.
     held: AtomicU32,
+    /// The name of a thread other than the leader (see [`name_of`]).
+    name: Name,
 }
 
 impl Line {
@@ -105,11 +107,16 @@ impl Line {
             inside: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             held: AtomicU32::new(0),
+            name: [AtomicU64::new(0), AtomicU64::new(0)],
         }
     }
 }
 
 static LINES: [Line; MAX] = [const { Line::new() }; MAX];
+/// A thread's name as the kernel keeps it (`comm`): 16 bytes with the NUL.
+type Name = [AtomicU64; 2];
+/// That of the leader, which stays as long as the process, also when its thread has ended.
+static LEADER_NAME: Name = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Entries that were ever taken: the first ones.
 static USED: AtomicUsize = AtomicUsize::new(0);
 /// Live guest threads.
@@ -132,7 +139,6 @@ thread_local! {
     static HOSTED: Cell<usize> = const { Cell::new(0) };
     static ROBUST: Cell<u64> = const { Cell::new(0) };
     static LEAVING: Cell<bool> = const { Cell::new(false) };
-    static NAME: Cell<[u8; 16]> = const { Cell::new([0; 16]) };
     /// munmap of its own stack, deferred until the thread leaves it.
     static DEFERRED: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }
@@ -687,6 +693,9 @@ pub fn in_child() {
             release_slot(l);
         }
     }
+    // The name of the thread that forked is that of the child.
+    let name = comm_of(gettid());
+    store_name(&LEADER_NAME, &name);
     let mut maker = None;
     if let Some(l) = my() {
         maker = Some(crate::sys::sched::of(EU.get()));
@@ -786,6 +795,8 @@ pub fn create(
     };
     let mask = signals::mask();
     let maker = my().map(|_| crate::sys::sched::of(index()));
+    // It has the name of its maker (`copy_process`).
+    store_name(&LINES[i].name, &comm_of(gettid()));
     let (warn, was_born) = mpsc::channel();
     ALIVE.fetch_add(1, SeqCst);
     let r = std::thread::Builder::new()
@@ -978,15 +989,65 @@ pub fn get_robust_list(tid: u64, head: u64, size: u64) -> i64 {
     0
 }
 
-pub fn define_name(name: &str) {
+/// The first 15 bytes of `name`, up to a NUL.
+fn kept(name: &[u8]) -> [u8; 16] {
     let mut n = [0u8; 16];
-    let k = name.len().min(15);
-    n[..k].copy_from_slice(&name.as_bytes()[..k]);
-    NAME.set(n);
+    let k = name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(name.len())
+        .min(15);
+    n[..k].copy_from_slice(&name[..k]);
+    n
 }
 
-pub fn name() -> [u8; 16] {
-    NAME.get()
+fn store_name(to: &Name, name: &[u8]) {
+    let n = kept(name);
+    for (word, bytes) in to.iter().zip(n.chunks(8)) {
+        word.store(
+            u64::from_le_bytes(bytes.try_into().expect("8 bytes")),
+            SeqCst,
+        );
+    }
+}
+
+fn load_name(from: &Name) -> [u8; 16] {
+    let mut n = [0u8; 16];
+    for (word, bytes) in from.iter().zip(n.chunks_mut(8)) {
+        bytes.copy_from_slice(&word.load(SeqCst).to_le_bytes());
+    }
+    n
+}
+
+fn name_at(tid: u32) -> &'static Name {
+    let other = (tid != pid()).then(|| find(tid)).flatten();
+    other.map_or(&LEADER_NAME, |i| &LINES[i].name)
+}
+
+/// The name of thread `tid` of this process, with the NULs after it.
+pub fn name_of(tid: u32) -> [u8; 16] {
+    load_name(name_at(tid))
+}
+
+/// The name of thread `tid` as `/proc` shows it.
+pub fn comm_of(tid: u32) -> Vec<u8> {
+    let n = name_of(tid);
+    n.split(|&b| b == 0).next().unwrap_or_default().to_vec()
+}
+
+/// Renames thread `tid` (`set_task_comm`): the first 15 bytes of `name`.
+pub fn set_name_of(tid: u32, name: &[u8]) {
+    let to = name_at(tid);
+    store_name(to, name);
+    // The others read the name of the process from what it publishes.
+    if std::ptr::eq(to, &LEADER_NAME) {
+        crate::procfs::publish();
+    }
+}
+
+/// The name a program starts with (`execve`), not published yet.
+pub fn start_name(name: &[u8]) {
+    store_name(&LEADER_NAME, name);
 }
 
 /// munmap that can reach the stack in use (musl tears down its own stack before exiting).

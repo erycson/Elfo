@@ -98,12 +98,14 @@ pub fn prctl(option: u64, arg: u64, arg3: u64) -> i64 {
     match option {
         PR_SET_NAME => {
             // SAFETY: the guest's C string.
-            threads::define_name(&unsafe { mem::cstr(arg, 16) });
+            let name = unsafe { mem::slice(arg, 16) };
+            threads::set_name_of(threads::gettid(), name);
             0
         }
         PR_GET_NAME => {
             // SAFETY: 16-byte buffer of the guest.
-            unsafe { mem::slice_mut(arg, 16) }.copy_from_slice(&threads::name());
+            unsafe { mem::slice_mut(arg, 16) }
+                .copy_from_slice(&threads::name_of(threads::gettid()));
             0
         }
         PR_SET_VMA => 0,

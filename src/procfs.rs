@@ -10,6 +10,7 @@
 
 use crate::files::{DT_DIR, DT_LNK, DT_REG};
 use crate::ptrace::Seen;
+use crate::sys::errno::{EINVAL, ESRCH};
 use crate::threads;
 use crate::{files, mm, procns, procpeer, smaps};
 use std::ffi::c_void;
@@ -33,15 +34,14 @@ const PAGE: u64 = 4096;
 const USER_HZ_100NS: i64 = 100_000;
 /// Linux /proc/<pid>/stat fields (up to exit_code).
 const STAT_FIELDS: usize = 52;
-/// Maximum process name size in /proc (TASK_COMM_LEN - 1).
-const COMM_MAX: usize = 15;
+/// The files of a task that differ from one thread of a process to the next.
+const PER_THREAD: [&str; 4] = ["comm", "sched", "stat", "status"];
 
 struct Process {
     /// Executable bytes, for reading /proc/self/exe; a large one is read from its path again.
     exe: Option<std::sync::Arc<Vec<u8>>>,
     /// Its path in the guest.
     path: String,
-    guest_name: String,
     argv: Vec<String>,
     envp: Vec<String>,
 }
@@ -98,11 +98,12 @@ pub fn set_process(
     *g = Some(Process {
         exe,
         path,
-        guest_name,
         argv,
         envp,
     });
     drop(g);
+    // The first 15 bytes of the name of the program (`begin_new_exec`).
+    threads::start_name(guest_name.as_bytes());
     publish();
 }
 
@@ -133,12 +134,14 @@ pub fn publish() {
         };
         let (cmdline, environ) = (strings(&p.argv), strings(&p.envp));
         let length = cmdline.len();
-        let mut data = format!(
-            "{}\0{i} {guard}\0{}\0{cwd}\0{number}\0{root}\0{length}\0",
-            comm(p),
-            p.path
-        )
-        .into_bytes();
+        let mut data = threads::comm_of(crate::tree::my());
+        data.extend(
+            format!(
+                "\0{i} {guard}\0{}\0{cwd}\0{number}\0{root}\0{length}\0",
+                p.path
+            )
+            .into_bytes(),
+        );
         data.extend(cmdline);
         data.extend(environ);
         data
@@ -150,7 +153,8 @@ pub fn publish() {
 struct Other {
     pid: u32,
     real: u32,
-    comm: String,
+    /// The name of its first thread.
+    comm: Vec<u8>,
     seen: Seen,
     path: String,
     /// Current directory and root, as this container names them outside any `chroot`.
@@ -198,8 +202,9 @@ fn other(pid: &str) -> Option<Other> {
         return dead(&z);
     };
     let mut parts = data.splitn(8, |&b| b == 0);
+    let comm = parts.next()?.to_vec();
     let mut text = || Some(String::from_utf8_lossy(parts.next()?).into_owned());
-    let (comm, ids, path) = (text()?, text()?, text()?);
+    let (ids, path) = (text()?, text()?);
     let (cwd, number, root, length) = (text()?, text()?, text()?, text()?);
     let rest = parts.next().unwrap_or_default();
     let cwd_number = number.parse().unwrap_or(0);
@@ -222,8 +227,8 @@ fn other(pid: &str) -> Option<Other> {
 
 fn dead(z: &crate::tree::Zombie) -> Option<Other> {
     let mut parts = z.record.split(|&b| b == 0);
-    let mut text = || String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
-    let (comm, ids) = (text(), text());
+    let comm = parts.next().unwrap_or_default().to_vec();
+    let ids = String::from_utf8_lossy(parts.next().unwrap_or_default()).into_owned();
     Some(Other {
         pid: z.pid,
         real: z.real,
@@ -422,8 +427,8 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 return None;
             }
             let node = match rest {
-                ["stat" | "sched"] => {
-                    procpeer::ask(o.real, &[&["task", &t.to_string()], rest].concat())
+                [file] if PER_THREAD.contains(file) => {
+                    procpeer::ask(o.real, &["task", &t.to_string(), file])
                         .flatten()
                         .or_else(|| other_node(o, rest))?
                 }
@@ -450,7 +455,7 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         ["exe"] => return Some(Entry::Link(o.path.clone())),
         ["cwd"] => return Some(Entry::Link(files::seen_as(&o.cwd))),
         ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
-        ["comm"] => format!("{}\n", o.comm),
+        ["comm"] => return Some(Entry::File([&o.comm[..], b"\n"].concat())),
         ["statm"] => format!("{} {} 0 0 0 0 0\n", vsize / PAGE, rss / PAGE),
         ["cgroup"] => CGROUP_OF_PROCESS.into(),
         ["mountinfo"] => files::mounts::mountinfo_text(),
@@ -459,9 +464,8 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
         [name @ ("oom_adj" | "oom_score" | "oom_score_adj")] => oom_text(o.real, name, rss),
         ["status"] => {
             let id = |i: usize| o.seen.ids[i];
-            format!(
-                "Name:\t{}\nState:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
-                o.comm,
+            let text = format!(
+                "State:\t{state}\nTgid:\t{p}\nPid:\t{p}\nPPid:\t{ppid}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
                 id(0),
                 id(1),
                 id(2),
@@ -474,18 +478,18 @@ fn other_node(o: &Other, rest: &[&str]) -> Option<Entry> {
                 rss / 1024,
                 1 + crate::tree::threads_of(o.real).len(),
                 p = o.pid,
-            )
+            );
+            return Some(Entry::File(named(&o.comm, &text)));
         }
         ["stat"] => {
             let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
             f[0] = o.pid.to_string();
-            f[1] = format!("({})", o.comm);
             f[2] = state[..1].into();
             f[3] = ppid.to_string();
             f[4] = crate::tree::group(o.real).unwrap_or(0).to_string();
             f[5] = crate::tree::session(o.real).unwrap_or(0).to_string();
             fill_usage(&mut f, times, vsize, rss);
-            format!("{}\n", f.join(" "))
+            return Some(Entry::File(stat_line(&f, &o.comm)));
         }
         _ => return None,
     };
@@ -556,12 +560,34 @@ fn parts(guest: &str) -> Option<Vec<String>> {
     {
         *first = "self".into();
     }
-    // Only these two differ from one thread to the next.
-    let of_thread = v.len() == 4 && matches!(v[3].as_str(), "stat" | "sched");
+    let of_thread = v.len() == 4 && PER_THREAD.contains(&v[3].as_str());
     if v.len() >= 3 && v[0] == "self" && v[1] == "task" && is_thread(&v[2]) && !of_thread {
         v[2] = "self".into();
     }
     Some(v)
+}
+
+/// The thread of this process whose `comm` is at `guest`, which it may write.
+pub fn own_comm(guest: &str) -> Option<u32> {
+    let p = parts(guest)?;
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        ["self", "comm"] => Some(crate::tree::my()),
+        ["self", "task", t, "comm"] => t.parse().ok(),
+        _ => None,
+    }
+}
+
+/// A write to `comm`: only the threads of a process rename each other (`comm_write`).
+pub fn set_comm(guest: &str, data: &[u8]) -> i64 {
+    let Some(tid) = own_comm(guest) else {
+        return -EINVAL;
+    };
+    if tid != crate::tree::my() && threads::find(tid).is_none() {
+        return -ESRCH;
+    }
+    threads::set_name_of(tid, data);
+    data.len() as i64
 }
 
 /// What a link of /proc that leads to a file or directory of the container stands for.
@@ -871,7 +897,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             }
             Entry::File(v)
         }
-        ["comm"] => Entry::File(format!("{}\n", comm(proc_)).into_bytes()),
+        ["comm"] => Entry::File(comm_file(crate::tree::my())),
         ["environ"] => {
             let mut v = Vec::new();
             for e in &proc_.envp {
@@ -906,9 +932,9 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ),
         ["fdinfo", n] => Entry::File(procns::fdinfo(n.parse().ok()?)?.into_bytes()),
         ["mountinfo"] => Entry::File(files::mounts::mountinfo_text().into_bytes()),
-        ["status"] => Entry::File(status(proc_).into_bytes()),
-        ["stat"] => Entry::File(stat(proc_, crate::tree::my()).into_bytes()),
-        ["sched"] => Entry::File(sched_text(proc_, crate::tree::my()).into_bytes()),
+        ["status"] => Entry::File(status(crate::tree::my())),
+        ["stat"] => Entry::File(stat(crate::tree::my())),
+        ["sched"] => Entry::File(sched_text(crate::tree::my())),
         ["cwd"] => Entry::Link(files::ops::cwd()),
         ["root"] => Entry::Link("/".into()),
         ["mounts"] => Entry::File(files::mounts::mounts_text().into_bytes()),
@@ -932,12 +958,10 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["task"] => Entry::Dir(tids().into_iter().map(|t| (t, DT_DIR)).collect()),
         // Every thread shows the same process.
         ["task", t] if *t == "self" || is_thread(t) => Entry::Dir(process_entries(false)),
-        ["task", t, "stat"] if is_thread(t) => {
-            Entry::File(stat(proc_, t.parse().ok()?).into_bytes())
-        }
-        ["task", t, "sched"] if is_thread(t) => {
-            Entry::File(sched_text(proc_, t.parse().ok()?).into_bytes())
-        }
+        ["task", t, "comm"] if is_thread(t) => Entry::File(comm_file(t.parse().ok()?)),
+        ["task", t, "stat"] if is_thread(t) => Entry::File(stat(t.parse().ok()?)),
+        ["task", t, "status"] if is_thread(t) => Entry::File(status(t.parse().ok()?)),
+        ["task", t, "sched"] if is_thread(t) => Entry::File(sched_text(t.parse().ok()?)),
         ["task", t, rest @ ..] if (*t == "self" || is_thread(t)) && !rest.is_empty() => {
             return process_node(proc_, rest);
         }
@@ -1192,13 +1216,35 @@ fn mask_text(mask: u64) -> String {
     out.join(",")
 }
 
-/// Process name as Linux shows it in comm: the first 15 bytes of the name.
-fn comm(p: &Process) -> &str {
-    let mut end = p.guest_name.len().min(COMM_MAX);
-    while !p.guest_name.is_char_boundary(end) {
-        end -= 1;
+/// The `comm` file of thread `tid` of this process.
+fn comm_file(tid: u32) -> Vec<u8> {
+    let mut data = threads::comm_of(tid);
+    data.push(b'\n');
+    data
+}
+
+/// `status` of a task named `name`, the other lines being `rest`. The name has its newlines and
+/// backslashes written with a backslash (`proc_task_name`).
+fn named(name: &[u8], rest: &str) -> Vec<u8> {
+    let mut data = b"Name:\t".to_vec();
+    for &b in name {
+        match b {
+            b'\n' => data.extend(b"\\n"),
+            b'\\' => data.extend(b"\\\\"),
+            b => data.push(b),
+        }
     }
-    &p.guest_name[..end]
+    data.push(b'\n');
+    data.extend(rest.as_bytes());
+    data
+}
+
+/// A line of `stat`: the name is field 2, between parentheses and as it is.
+fn stat_line(fields: &[String], name: &[u8]) -> Vec<u8> {
+    let mut data = format!("{} (", fields[0]).into_bytes();
+    data.extend(name);
+    data.extend(format!(") {}\n", fields[2..].join(" ")).into_bytes());
+    data
 }
 
 /// Query of NT structures of a process. None if the query fails.
@@ -1305,8 +1351,8 @@ fn memory_lines(m: &smaps::Memory, peak_size: u64, peak_rss: u64) -> String {
     .collect()
 }
 
-/// Contents of /proc/self/status (without CPU times, which are in stat).
-fn status(p: &Process) -> String {
+/// Contents of `status` of thread `tid` (without CPU times, which are in stat).
+fn status(tid: u32) -> Vec<u8> {
     let pid = pid_text();
     let vm = counters();
     let m = smaps::memory();
@@ -1322,11 +1368,13 @@ fn status(p: &Process) -> String {
         )
     });
     let i = crate::cred::ids();
-    let (state, cpus) = state_and_mask();
-    format!(
-        "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\n\
+    let (state, mut cpus) = state_and_mask();
+    if let Some(h) = threads::handle(tid) {
+        cpus = crate::sys::info::thread_mask(h);
+    }
+    let text = format!(
+        "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\nTracerPid:\t0\n\
          Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\n{}Threads:\t{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
-        comm(p),
         files::ops::umask_now(),
         ppid(),
         i[0],
@@ -1342,17 +1390,17 @@ fn status(p: &Process) -> String {
         tids().len(),
         crate::caps::status_lines(),
         cpu_list(cpus)
-    )
+    );
+    named(&threads::comm_of(tid), &text)
 }
 
 /// `/proc/<pid>/sched` (`proc_sched_show_task`), of what is known here: Windows gives no load
 /// averages, switches or migrations of a thread to show.
-fn sched_text(p: &Process, tid: u32) -> String {
+fn sched_text(tid: u32) -> Vec<u8> {
     let s = threads::entry(u64::from(tid)).map_or_else(Default::default, crate::sys::sched::of);
     let ran = threads::handle(tid).map_or(0, crate::sys::sched::ran) / 10;
-    format!(
-        "{} ({tid}, #threads: {})\n{}\n{:<45}:{:>14}.{:06}\n{:<45}:{:>21}\n{:<45}:{:>21}\n",
-        comm(p),
+    let text = format!(
+        " ({tid}, #threads: {})\n{}\n{:<45}:{:>14}.{:06}\n{:<45}:{:>21}\n{:<45}:{:>21}\n",
         tids().len(),
         "-".repeat(67),
         "se.sum_exec_runtime",
@@ -1362,15 +1410,15 @@ fn sched_text(p: &Process, tid: u32) -> String {
         s.policy,
         "prio",
         s.priority() + 100,
-    )
+    );
+    [threads::comm_of(tid), text.into_bytes()].concat()
 }
 
 /// /proc/self/stat in Linux format (52 fields), of the thread `tid`. Unmodeled fields stay zero.
-fn stat(p: &Process, tid: u32) -> String {
+fn stat(tid: u32) -> Vec<u8> {
     let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
     let set = |f: &mut Vec<String>, n: usize, v: String| f[n - 1] = v;
     set(&mut f, 1, tid.to_string());
-    set(&mut f, 2, format!("({})", comm(p)));
     set(&mut f, 3, state_and_mask().0[..1].into());
     set(&mut f, 4, ppid().to_string());
     let self_pid = std::process::id();
@@ -1397,9 +1445,7 @@ fn stat(p: &Process, tid: u32) -> String {
         set(&mut f, 40, s.real_time.to_string());
         set(&mut f, 41, s.policy.to_string());
     }
-    let mut s = f.join(" ");
-    s.push('\n');
-    s
+    stat_line(&f, &threads::comm_of(tid))
 }
 
 /// The memory of the machine, in bytes.
@@ -2088,7 +2134,6 @@ mod tests {
         Process {
             exe: Default::default(),
             path: "/x".into(),
-            guest_name: name.into(),
             argv: vec![name.into()],
             envp: vec!["A=1".into()],
         }
@@ -2102,14 +2147,9 @@ mod tests {
     }
 
     #[test]
-    fn comm_truncates_at_fifteen_bytes() {
-        assert_eq!(comm(&process("very-long-program")), "very-long-progr");
-        assert_eq!(comm(&process("ls")), "ls");
-    }
-
-    #[test]
     fn stat_has_52_fields_with_name_in_parentheses() {
-        let s = stat(&process("ls"), crate::tree::my());
+        threads::start_name(b"ls");
+        let s = String::from_utf8(stat(crate::tree::my())).unwrap();
         let fields: Vec<&str> = s.split_whitespace().collect();
         assert_eq!(fields[0], pid_text());
         assert_eq!(fields[1], "(ls)");

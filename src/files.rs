@@ -3303,6 +3303,16 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     if let Some(ino) = pipe_ino(fd).filter(|&i| crate::input::Node::of_ino(i).is_some()) {
         return crate::input::write(ino, data);
     }
+    // Outside the table lock: the name of a process is published with its directory.
+    let comm = with_fd(fd, |e| match e {
+        Fd::Mem { name, .. } if name.starts_with("/proc/") && name.ends_with("/comm") => {
+            Some(name.clone())
+        }
+        _ => None,
+    });
+    if let Ok(Some(name)) = comm {
+        return procfs::set_comm(&name, data);
+    }
     with_fd(fd, |entry| match entry {
         Fd::File {
             f,
@@ -3886,7 +3896,9 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     }
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
-            let settable = name.ends_with("/oom_score_adj") || name.ends_with("/oom_adj");
+            let settable = ["/comm", "/oom_score_adj", "/oom_adj"]
+                .iter()
+                .any(|f| name.ends_with(f));
             if flags & O_ACCMODE != 0 && name.starts_with("/proc/sys/") {
                 // Docker mounts /proc/sys read-only, except for a privileged container.
                 if crate::limits::get("privileged").as_deref() != Some("1") {
@@ -3900,7 +3912,12 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
                 if !crate::input::writable(name.trim_start_matches("/sys/class/")) {
                     return -EACCES;
                 }
-            } else if flags & O_ACCMODE != 0 && !(settable && procfs::may_change(guest)) {
+            } else if flags & O_ACCMODE != 0
+                && !(settable && procfs::may_change(guest))
+                // A thread's `comm` is for its process whatever its mode says
+                // (`proc_tid_comm_permission`).
+                && !(guest.contains("/task/") && procfs::own_comm(guest).is_some())
+            {
                 return -EACCES;
             }
             with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))

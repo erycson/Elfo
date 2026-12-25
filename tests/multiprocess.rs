@@ -21,11 +21,10 @@ fn what_a_multiprocess_program_asks() {
     }
 }
 
-/// A helper forks the workers of a program with threads, which looks at each one in `/proc` and in
-/// its memory. In a container too: Windows gives its processes fewer names to meet by.
-#[test]
-fn workers_of_a_helper_are_seen_at_once() {
-    let direct = run_loader(&fixture("musl/zygote"), &[], &[]);
+/// Runs the fixture `name` by itself and in a container, where it prints only `end 0`. In a
+/// container too: Windows gives its processes fewer names to meet by.
+fn direct_and_in_a_container(name: &str) {
+    let direct = run_loader(&fixture(&format!("musl/{name}")), &[], &[]);
     assert_eq!(
         String::from_utf8_lossy(&direct.stdout),
         "end 0\n",
@@ -34,13 +33,17 @@ fn workers_of_a_helper_are_seen_at_once() {
     );
 
     let tmp = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-zygote-{}", std::process::id()));
+        .join(format!("elfo-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("rootfs/bin")).unwrap();
-    std::fs::copy(fixture("musl/zygote"), tmp.join("rootfs/bin/zygote")).unwrap();
+    std::fs::copy(
+        fixture(&format!("musl/{name}")),
+        tmp.join("rootfs/bin").join(name),
+    )
+    .unwrap();
     std::fs::write(
         tmp.join("build.yml"),
-        "services:\n  app:\n    entrypoint: /bin/zygote\n",
+        format!("services:\n  app:\n    entrypoint: /bin/{name}\n"),
     )
     .unwrap();
     std::fs::write(
@@ -66,4 +69,16 @@ fn workers_of_a_helper_are_seen_at_once() {
     );
     assert!(out.status.success(), "{}", describe(&out));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A helper forks the workers of a program with threads, which looks at each one in `/proc` and in
+/// its memory. In a container too: Windows gives its processes fewer names to meet by.
+#[test]
+fn workers_of_a_helper_are_seen_at_once() {
+    direct_and_in_a_container("zygote");
+}
+
+#[test]
+fn processes_and_threads_have_the_names_they_take() {
+    direct_and_in_a_container("procnames");
 }
