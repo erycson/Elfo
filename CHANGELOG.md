@@ -85,6 +85,8 @@ All notable changes to this project are written here. The format follows
   counted in CPU time, as the `max_execution_time` of PHP, come later for it.
 - `ITIMER_VIRTUAL` counts only the time in the program, without the time in the system. A program with a
   timer of CPU time is no longer interrupted a hundred times per second to look at it.
+- Threads that open, close and remove the same files in memory at once no longer crash the program: a file could
+  be let go of twice, and its memory given to two others.
 
 ## [0.2.4] - 2026-12-25
 

@@ -1848,13 +1848,15 @@ impl Drop for RamNode {
         let (_t, _b, no) = self.locked();
         let was = self.no.load(Ordering::Relaxed);
         let mut map = nodes();
-        // Another `RamNode` of the same file may have been born while this one died.
-        let another = |k| map.get(&k).is_some_and(|w| w.strong_count() > 0);
-        if another(no) || another(was) {
+        // Another `RamNode` of the same file may have been born while this one waited for the lock,
+        // and died too: the file is let go of once, by the last one that was born.
+        let Some(mine) = [no, was]
+            .into_iter()
+            .find(|k| map.get(k).is_some_and(|w| std::ptr::eq(w.as_ptr(), self)))
+        else {
             return;
-        }
-        map.remove(&no);
-        map.remove(&was);
+        };
+        map.remove(&mine);
         drop(map);
         // SAFETY: live node: this process is still listed among the owners.
         leave(&mut unsafe { &mut *(no as *mut Node) }.owners, |p| {
