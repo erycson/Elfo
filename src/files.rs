@@ -1004,7 +1004,10 @@ impl Held {
             Regular::Ram(node, pos) => {
                 let n = match at {
                     Some(off) => node.read_checked(off, buf)?,
-                    None => ram_read(node, pos, buf)?,
+                    None => {
+                        node.prepare(0, false);
+                        ram_read(node, pos, buf)?
+                    }
                 };
                 if sized_tmpfs(&self.name).is_some() {
                     return Ok(n);
@@ -1040,6 +1043,7 @@ impl Held {
                 if at.is_some() {
                     return node.append(data).map(|(_, n)| n);
                 }
+                node.prepare(0, true);
                 let mut p = pos.lock().expect("no error");
                 let (from, n) = if self.append {
                     node.append(data)?

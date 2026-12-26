@@ -863,6 +863,15 @@ fn pieces(step: u64, off: u64, n: u64) -> impl Iterator<Item = (usize, u64, u64)
     })
 }
 
+/// The loader's view of a whole segment. `cached`: see [`Node::is_cache`].
+fn view_of(sec: &Section, step: u64, cached: bool) -> Result<u64, i64> {
+    let place = match cached {
+        true => section::CACHE,
+        false => section::FILES,
+    };
+    section::map_in(place, sec, step)
+}
+
 /// Segment `i` (which exists) as this process sees it, opening it the first time.
 fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'a Local, i64> {
     // SAFETY: vector of Seg; `i` exists.
@@ -878,11 +887,7 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
         } else {
             section::duplicate_local(own_copy(copies).ok_or(-ENOMEM)?)?
         };
-        let place = match n.is_cache() {
-            true => section::CACHE,
-            false => section::FILES,
-        };
-        let base = section::map_in(place, &sec, n.step)?;
+        let base = view_of(&sec, n.step, n.is_cache())?;
         l[i] = Some(Local {
             id: s.id,
             sec: Arc::new(sec),
@@ -1561,8 +1566,113 @@ impl RamNode {
         self.read_checked(off, buf).unwrap_or(0)
     }
 
+    /// Opens the segment with `off`, if this process has not, and makes it if it is a hole and the
+    /// file is to be written (`writes`). To be called before the lock of the tree is taken, also by
+    /// the position of a descriptor: taking or making a section and mapping it is what costs most
+    /// in a file, and all the processes of the container would wait for it. Whatever fails here is
+    /// tried again, and answered for, by who needs the segment.
+    pub fn prepare(&self, off: u64, writes: bool) {
+        // SAFETY: a live node; only a hint, and `step` never changes.
+        let (image, step) = unsafe {
+            let n = self.no() as *const Node;
+            ((&raw const (*n).image).read_volatile(), (*n).step)
+        };
+        let i = (off / step) as usize;
+        let open = |l: &Vec<Option<Local>>| matches!(l.get(i), Some(Some(_)));
+        if image != 0 || open(&self.local.lock().expect("RAM file mutex poisoned")) {
+            return;
+        }
+        let asked = self.with(|n, _| {
+            if n.image != 0 || n.remote != 0 || !lazy(n.segs.home()) {
+                return None;
+            }
+            // SAFETY: vector of Seg.
+            let s = unsafe { n.segs.slice::<Seg>() }.get(i).copied();
+            let cached = n.is_cache();
+            let Some(s) = s.filter(|s| s.id != 0) else {
+                // Only the first one, and with nobody else to give it to.
+                let holders = common::holders(n.segs.home());
+                let make = writes && i == 0 && holders.len() == 1;
+                return make.then_some((0, (holders[0], 0), cached));
+            };
+            // SAFETY: vector of (pid, handle).
+            let held = unsafe { s.copies.slice::<(u32, u32)>() }.first().copied()?;
+            Some((s.id, held, cached))
+        });
+        let Some((id, (pid, h), cached)) = asked else {
+            return;
+        };
+        let sec = match id {
+            0 => section::create_reserve(step).ok(),
+            _ => section::take_from(pid, h).map(Section::owned),
+        };
+        let Some(sec) = sec else { return };
+        let Ok(view) = view_of(&sec, step, cached) else {
+            return;
+        };
+        let mut new = Some(Local {
+            id: if id == 0 { new_id() } else { id },
+            sec: Arc::new(sec),
+            view,
+        });
+        if id == 0 {
+            let made = new.as_ref().expect("made above");
+            let Some(h) = made.sec.keep_in(pid) else {
+                return;
+            };
+            if self
+                .with(|n, l| Self::fill(n, l, (pid, h), &mut new))
+                .is_none()
+            {
+                section::close_in(pid, h);
+            }
+            return;
+        }
+        // The handle was of this section all along if the file still has it: no segment ever gets
+        // the number of another.
+        self.with(|n, l| {
+            // SAFETY: vector of Seg.
+            if unsafe { n.segs.slice::<Seg>() }.get(i).map(|s| s.id) != Some(id) {
+                return;
+            }
+            if l.len() <= i {
+                l.resize_with(i + 1, || None);
+            }
+            if l[i].as_ref().is_none_or(|x| x.id != id) {
+                std::mem::swap(&mut l[i], &mut new);
+            }
+        });
+    }
+
+    /// Puts the segment `new`, which `held` keeps, in the first place of the file if that is still
+    /// a hole.
+    fn fill(
+        n: &mut Node,
+        l: &mut Vec<Option<Local>>,
+        held: (u32, u32),
+        new: &mut Option<Local>,
+    ) -> Option<()> {
+        if n.image != 0 || !lazy(n.segs.home()) {
+            return None;
+        }
+        Self::reach(n, 0).ok()?;
+        // SAFETY: vector of Seg, with one at least.
+        let s = &mut unsafe { n.segs.slice::<Seg>() }[0];
+        if s.id != 0 || common::holders(s.copies.home()) != [held.0] {
+            return None;
+        }
+        s.copies.push(held)?;
+        s.id = new.as_ref()?.id;
+        if l.is_empty() {
+            l.push(None);
+        }
+        std::mem::swap(&mut l[0], new);
+        Some(())
+    }
+
     /// What is in this memory, which for a server's file is what was brought for its mappings.
     pub fn read_local(&self, off: u64, buf: &mut [u8]) -> usize {
+        self.prepare(off, false);
         self.with(|no, l| {
             if off >= no.len {
                 return 0;
@@ -1635,6 +1745,7 @@ impl RamNode {
             return crate::nfs::client::write(self, off, data);
         }
         self.meta.touched();
+        self.prepare(off, true);
         self.with(|n, l| {
             if n.seals & (SEAL_WRITE | SEAL_WRITE_FUTURE) != 0
                 || end > n.len && n.seals & SEAL_GROW != 0
