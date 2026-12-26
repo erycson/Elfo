@@ -1228,6 +1228,11 @@ impl Console {
 /// Ends the process with the Windows exit code already built.
 fn end(code: u32) -> ! {
     crate::veh::tolerate_invalid_handle_from_now_on();
+    let code = if CLONED.load(Ordering::Relaxed) {
+        tree::leaves(code)
+    } else {
+        code
+    };
     crate::trace::tell_calls();
     if CLONED.load(Ordering::Relaxed) {
         // Before anyone can learn of this end: who waits for it may look for them next.

@@ -830,6 +830,42 @@ fn update_reaches_the_running_container_and_inspect_shows_limits() {
     let _ = elfo(&home, &["rm", "-f", "u"]);
 }
 
+/// The first process ends as the command of an `exec` lets go of a pipe, which it does by ending:
+/// what it wrote and its code get to who asked, although the container is gone at once.
+#[test]
+fn an_exec_that_ends_its_container_says_how_it_ended() {
+    let (home, ctx) = (folder("home-engend"), folder("ctx-engend"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let first = "busybox mkfifo /f; read x </f; exit 5";
+    for _ in 0..8 {
+        let o = elfo(
+            &home,
+            &[
+                "run", "-d", "--rm", "--name", "ends", "bb", "sh", "-c", first,
+            ],
+        );
+        assert!(o.status.success(), "{}", describe(&o));
+        let there = ["exec", "ends", "/bin/busybox", "test", "-e", "/f"];
+        assert!(
+            until(&home, &there, |o| o.status.success())
+                .status
+                .success()
+        );
+        let last = "exec 3>/f; echo bye; exit 7";
+        let o = elfo(&home, &["exec", "ends", "/bin/busybox", "sh", "-c", last]);
+        assert_eq!(
+            (o.status.code(), text(&o).as_str()),
+            (Some(7), "bye\n"),
+            "{}",
+            describe(&o)
+        );
+        // Gone, name and all, before the next one takes it.
+        until(&home, &["ps", "-aq"], |o| text(o).is_empty());
+    }
+}
+
 /// A `--rm` container goes when it ends, not when `restart` ends one of its runs.
 #[test]
 fn restart_keeps_a_container_that_is_removed_at_its_end() {

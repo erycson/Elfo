@@ -471,8 +471,30 @@ pub fn run_appcontainer(
         FreeSid(sid);
     }
     drop((req_w, rep_r));
+    await_readers(&exec.join("tmp"));
     let _ = std::fs::remove_dir_all(&exec);
     r
+}
+
+/// The answers of the container to an `exec` or a `cp` go away with its folder: whoever asked and
+/// has not read the end of one yet still does. Each takes its files away once it has.
+fn await_readers(folder: &Path) {
+    /// For one that is there and does not read: the container does not stay for it.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    let unread = || {
+        std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                (e.file_name().to_str())
+                    .and_then(|n| n.strip_prefix("elfo-op-")?.strip_suffix(".exit"))
+                    .and_then(|n| n.rsplit('-').next()?.parse().ok())
+                    .is_some_and(may_be_running)
+            })
+        })
+    };
+    while unread() && start.elapsed() < PATIENCE {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// The published ports the broker makes sockets for (`None`: host network, any port).

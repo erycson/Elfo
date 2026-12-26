@@ -1,7 +1,7 @@
 //! Requests that reach a running container from outside: `exec`, `cp`, `diff`, `export`, `commit`.
 //! The guest's files and processes live in the memory of the container, so only the container can serve
 //! them. The caller leaves `elfo-op-<id>-<n>.req` (JSON) in the control folder; the control thread picks it
-//! up and answers in `.out`, `.err` and, last, `.exit`.
+//! up and answers in `.out`, `.err` and, last, `.exit`. A name that ends in `-<pid>` says who waits for it.
 
 use crate::files::{self, ops};
 use crate::layer::{PIECE, Unhurried};
@@ -192,7 +192,9 @@ fn handle(base: &Path, run: &Path) {
         }
     };
     // The client of an `exec` detached from it: nobody reads its files, or clears them up.
-    if base.with_extension(crate::engine::LEFT_MARK).exists() {
+    if req["detach"].as_bool().unwrap_or(false)
+        || base.with_extension(crate::engine::LEFT_MARK).exists()
+    {
         for x in ["out", "err", "in", "size", crate::engine::LEFT_MARK] {
             let _ = std::fs::remove_file(base.with_extension(x));
         }
@@ -386,11 +388,6 @@ fn exec(req: &Value, base: &Path) -> i32 {
     done.store(true, std::sync::atomic::Ordering::Release);
     if let Some(terminal) = remote {
         terminal.close();
-    }
-    if req["detach"].as_bool().unwrap_or(false) {
-        for x in ["out", "err", "exit"] {
-            let _ = std::fs::remove_file(base.with_extension(x));
-        }
     }
     code
 }

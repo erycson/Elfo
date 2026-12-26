@@ -1596,11 +1596,12 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
         let pid = pending.pid();
         std::thread::spawn(move || {
             let code = loop {
+                // Before the code: a container gone by then has left all the codes it had.
+                let alive = c::running(&exec.container) == Some(pid);
                 // Read before the output, so that nothing written before the end is missed.
                 let code = std::fs::read_to_string(&code_file)
                     .ok()
                     .and_then(|t| t.trim().parse::<i32>().ok());
-                let alive = c::running(&exec.container) == Some(pid);
                 let mut quiet = true;
                 for (stream, tail) in [(1, &mut out), (2, &mut err)] {
                     let data = tail.read();

@@ -2435,7 +2435,8 @@ pub fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<P
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    let base = dir.join(format!("elfo-op-{pid}-{n}"));
+    // With who waits for the answer: the folder is there until it has it.
+    let base = dir.join(format!("elfo-op-{pid}-{n}-{}", std::process::id()));
     let p = Pending {
         base,
         pid,

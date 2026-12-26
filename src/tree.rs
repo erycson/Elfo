@@ -108,6 +108,8 @@ struct Slot {
     freezer: AtomicU32,
     /// The processor bandwidth of its SCHED_DEADLINE threads, in parts of 2^20.
     deadline: AtomicU64,
+    /// Its end has begun: the pid in the high half and the code it ends with in the low one.
+    leaving: AtomicU64,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     /// What it used of its own and of the children it waited for (see `iocount`).
@@ -137,6 +139,7 @@ shared!(Slot {
     passing,
     freezer,
     deadline,
+    leaving,
     uid,
     used,
     pending,
@@ -1310,6 +1313,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
         t.slots[i].queued.store(0, SeqCst);
         t.slots[i].passing.store(0, SeqCst);
         t.slots[i].deadline.store(0, SeqCst);
+        t.slots[i].leaving.store(0, SeqCst);
         t.slots[i].freezer.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].stop.store(0, SeqCst);
@@ -1381,6 +1385,25 @@ pub fn in_child(i: usize) {
     receive();
 }
 
+/// The end of this process begins, with this code. As in Linux, it is settled before anything the
+/// process holds is let go, and a signal that comes later does not change it. Answers the code
+/// that counts: that of the first thread to end the process.
+pub fn leaves(code: u32) -> u32 {
+    let Some(t) = table() else { return code };
+    let pid = u64::from(self_pid()) << 32;
+    let entry = &t.slots[MY.load(SeqCst)].leaving;
+    match entry.compare_exchange(0, pid | u64::from(code), SeqCst, SeqCst) {
+        Err(e) if e & !u64::from(u32::MAX) == pid => e as u32,
+        _ => code,
+    }
+}
+
+/// The code process `pid` is ending with, once its end has begun.
+fn leaving(pid: u32) -> Option<u32> {
+    let e = slot(pid)?.leaving.load(SeqCst);
+    ((e >> 32) as u32 == pid).then_some(e as u32)
+}
+
 /// Records the exit code for the parent. False when there is no table to record it in.
 pub fn ended(code: u32) -> bool {
     let Some(t) = table() else { return false };
@@ -1433,8 +1456,11 @@ fn reported(t: &Table, pid: u32, virt: u32) -> Option<u32> {
 
 /// When the first process of the container ends, the kernel kills what is left of its PID
 /// namespace: nothing of the container runs on after it. Containers that share the namespace are
-/// left alone.
+/// left alone. One that was already ending does so by itself, with the code it had.
 pub fn end_others() {
+    /// For one that does not get to its end: it is ended from here, with that code.
+    const TO_LEAVE: Duration = Duration::from_secs(2);
+    let start = Instant::now();
     let Some(t) = table() else { return };
     let me = self_pid();
     if t.root.load(SeqCst) != me {
@@ -1450,7 +1476,12 @@ pub fn end_others() {
                 u32::MAX => reserved = true,
                 p if p != 0 && p != me && !gone(p) => {
                     running = true;
-                    send_signal(p, Info::new(SIGKILL, SI_USER, me));
+                    match leaving(p) {
+                        Some(code) if start.elapsed() > TO_LEAVE => finish_off(p, code),
+                        _ => {
+                            send_signal(p, Info::new(SIGKILL, SI_USER, me));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1462,6 +1493,17 @@ pub fn end_others() {
             unborn -= 1;
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn finish_off(pid: u32, code: u32) {
+    // SAFETY: process in the tree; handle closed right after.
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, code);
+            CloseHandle(h);
+        }
     }
 }
 
@@ -1948,6 +1990,12 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
         SIGKILL => {
             if pid == self_pid() {
                 process::die_by_signal(SIGKILL);
+            }
+            // It is ending already, and may have let go of what others wait for: how it ends is
+            // settled.
+            if leaving(pid).is_some() {
+                proceed(pid);
+                return 0;
             }
             // What it wrote survives it, as in the Linux page cache.
             crate::files::cache::take_from(pid);

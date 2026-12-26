@@ -79,6 +79,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- An `exec` whose command ends the container answers with the code of the command and all of its output, not with 137 now
+  and then: a process that has begun to end keeps its code when the end of the first process kills the others, as on
+  Linux, and the answer stays until whoever asked has read it. So do `cp` and the execs of the Engine API.
 - `stat`, `access`, `readlink`, `chdir`, `exec`, `connect` and the rest of the calls that name a file give `EACCES` to a
   user other than root below a folder that they may not search, as `open` did, also on the way to a link or a `..`. A path
   that starts at the current folder or at a descriptor asks nothing of the folders above it: `open` did. `truncate`
