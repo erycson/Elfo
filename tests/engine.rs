@@ -3854,3 +3854,70 @@ fn network_rules_of_a_plain_run() {
         }
     }
 }
+
+/// The writable layer stays across every way a container runs again, with and without the
+/// sandbox, also one that ends before the first periodic save.
+#[test]
+fn files_stay_when_a_container_runs_again() {
+    let (home, ctx) = (folder("home-again"), folder("ctx-again"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // Each run adds a mark and says how many there are.
+    let mark = "echo x >>/marks; echo $(/bin/busybox wc -l </marks)";
+    let stays = format!("{mark}; exec /bin/busybox sleep 60");
+    for sandbox in ["", "0", "1"] {
+        let ok = |args: &[&str]| {
+            let o = elfo_boxed(&home, sandbox, args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        let marks = |count: usize| {
+            let want: String = (1..=count).map(|n| format!("{n}\n")).collect();
+            let logs = until(&home, &["logs", "elfonc-k"], |o| {
+                text(o).len() >= want.len()
+            });
+            assert_eq!(text(&logs), want, "sandbox {sandbox}: {}", describe(&logs));
+        };
+        ok(&["run", "-d", "--name", "elfonc-k", "bb", "sh", "-c", &stays]);
+        marks(1);
+        ok(&["restart", "-t", "1", "elfonc-k"]);
+        marks(2);
+        ok(&["stop", "-t", "1", "elfonc-k"]);
+        ok(&["start", "elfonc-k"]);
+        marks(3);
+        ok(&["kill", "elfonc-k"]);
+        ok(&["wait", "elfonc-k"]);
+        ok(&["start", "elfonc-k"]);
+        marks(4);
+        // Ended by itself: the record has the layer when `wait` is back.
+        ok(&["rm", "-f", "elfonc-k"]);
+        assert_eq!(
+            ok(&["run", "--name", "elfonc-k", "bb", "sh", "-c", mark]),
+            "1\n"
+        );
+        let again = ok(&["start", "-a", "elfonc-k"]);
+        assert!(again.ends_with("2\n"), "sandbox {sandbox}: {again}");
+        ok(&["rm", "elfonc-k"]);
+        // Run again by its restart policy, and then by hand.
+        let fails = format!("{mark}; exit 1");
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            "elfonc-k",
+            "--restart",
+            "on-failure:2",
+            "bb",
+            "sh",
+            "-c",
+            &fails,
+        ]);
+        let logs = until(&home, &["logs", "elfonc-k"], |o| text(o).contains('3'));
+        let said = text(&logs);
+        let counted: Vec<&str> = said.lines().filter(|l| !l.starts_with('[')).collect();
+        assert_eq!(counted, ["1", "2", "3"], "sandbox {sandbox}: {said}");
+        ok(&["wait", "elfonc-k"]);
+        ok(&["rm", "-f", "elfonc-k"]);
+    }
+}

@@ -229,6 +229,7 @@ pub fn register(image: &str, restart: &str) {
     for kind in ["ctl", "health", "up"] {
         let _ = std::fs::remove_file(ctl_dir().join(format!("elfo-{kind}-{id}")));
     }
+    crate::layer::forget_stale(&ctl_dir(), id);
     let mut f = Fields::new();
     f.insert("pid".into(), id.to_string());
     f.insert("image".into(), image.to_string());
@@ -492,6 +493,8 @@ pub fn finish(code: i32) {
                 crate::containers::remove(name);
             }
         }
+        // The mark of `--rm` among them.
+        crate::layer::forget_stale(&ctl_dir(), id);
         let _ = std::fs::remove_file(file(id));
         crate::resources::publish_hosts();
     }

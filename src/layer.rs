@@ -213,6 +213,21 @@ fn progress(id: u32) -> u64 {
     })
 }
 
+/// Windows reuses process ids: what an earlier holder of this one left is not of this container
+/// (`--rm`'s mark would keep its files from being saved, another's layer would replace them).
+pub fn forget_stale(dir: &Path, id: u32) {
+    for (kind, ext) in [
+        ("layer", "none"),
+        ("layer", "tar"),
+        ("layer", "changes"),
+        ("layer", "part"),
+        ("restore", "tar"),
+        ("restore", "changes"),
+    ] {
+        let _ = std::fs::remove_file(stash(dir, id, kind, ext));
+    }
+}
+
 /// Moves what the container saved into its record (by whoever outlives it).
 pub fn collect(id: u32) {
     let (Some(name), Some(ctl)) = (status::get(id, "name"), status::get(id, "ctl_dir")) else {
@@ -244,6 +259,9 @@ pub fn goes_away(name: &str) -> bool {
 
 /// Before a container starts: leaves its saved layer where it will look for it.
 pub fn offer(id: u32) {
+    // What an earlier run of this container saved and nobody outlived it to take, under a restart
+    // policy.
+    collect(id);
     let (Some(name), Some(ctl)) = (status::get(id, "name"), status::get(id, "ctl_dir")) else {
         return;
     };

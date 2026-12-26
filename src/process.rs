@@ -1258,7 +1258,6 @@ fn end(code: u32) -> ! {
     if !CLONED.load(Ordering::Relaxed) {
         crate::oci_hooks::keep_rootfs();
     }
-    crate::status::finish(guest_exit_code(code));
     crate::files::close_sockets();
     crate::files::overlay::everything();
     crate::files::cache::give_up();
@@ -1292,6 +1291,9 @@ fn end(code: u32) -> ! {
             crate::layer::collect(id);
         }
     }
+    // After the layer: without the sandbox this process owns the record, and its entry, which
+    // tells where the layer is to go, leaves the registry here.
+    crate::status::finish(guest_exit_code(code));
     if CLONED.load(Ordering::Relaxed) {
         tree::leave_groups();
     }

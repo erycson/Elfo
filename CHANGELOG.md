@@ -76,6 +76,11 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- With `ELFO_SANDBOX=0`, what a container had written was lost when it was started again by `restart`,
+  `stop` and `start` or `kill` and `start`, unless it had run for some seconds: it is saved as the container ends,
+  as in the AppContainer. Since 0.1.0.
+- A new container could lose its files, or get those of an old one, when Windows gave it the process id of an earlier
+  one: what that one left behind is removed.
 - Of two TCP sockets bound to one port with `SO_REUSEADDR`, connections reach the one that listens, also when it is
   not the last one bound.
 - A port is taken where Linux says so: `127.0.0.1:P` could be bound beside `0.0.0.0:P` in one container, which now
