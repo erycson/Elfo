@@ -1182,6 +1182,7 @@ fn end(code: u32) -> ! {
         tree::end_others();
         // What they wrote on the terminal is all there now.
         crate::tty::finish();
+        crate::requests::settle();
         tree::bequeath(code_by_signal(signals::SIGKILL, false));
     }
     if !CLONED.load(Ordering::Relaxed) {

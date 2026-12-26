@@ -13,6 +13,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -138,10 +139,41 @@ pub fn poll() {
         if std::fs::rename(dir.join(&name), &run).is_err() {
             continue;
         }
+        let answer = Answer::new();
         let _ = std::thread::Builder::new()
             .name("request".into())
             .stack_size(256 << 10)
-            .spawn(move || handle(&base, &run));
+            .spawn(move || {
+                let _answer = answer;
+                handle(&base, &run);
+            });
+    }
+}
+
+/// How many requests have no answer yet.
+static UNANSWERED: AtomicUsize = AtomicUsize::new(0);
+
+struct Answer;
+
+impl Answer {
+    fn new() -> Answer {
+        UNANSWERED.fetch_add(1, SeqCst);
+        Answer
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        UNANSWERED.fetch_sub(1, SeqCst);
+    }
+}
+
+/// At the end of the container, with its other processes gone: whoever asked for an `exec` whose
+/// command ended is still to be told how. Not longer than for the loader to leave in `stop`.
+pub fn settle() {
+    let limit = Instant::now() + Duration::from_secs(5);
+    while UNANSWERED.load(SeqCst) != 0 && Instant::now() < limit {
+        crate::threads::run_blocking(|| std::thread::sleep(Duration::from_millis(1)));
     }
 }
 

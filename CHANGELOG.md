@@ -109,7 +109,7 @@ All notable changes to this project are written here. The format follows
   timer of CPU time is no longer interrupted a hundred times per second to look at it.
 - Threads that open, close and remove the same files in memory at once no longer crash the program: a file could
   be let go of twice, and its memory given to two others.
-- `exec` gives the status of its command when the container ends right after it, instead of 137.
+- `exec` gives the status of its command when the container ends right after it, or because of it, instead of 137.
 - A process started while another one ends no longer loses its place in the container now and then: it was given the
   number of its Windows process, a normal end was taken for a kill, and its files in memory could be let go of while open.
 
