@@ -12,6 +12,9 @@ All notable changes to this project are written here. The format follows
 - The threads of one process no longer wait for each other to open, read, write, look up and close files: only
   the table of descriptors is locked, not the way to the disk. 8 threads reading the files of a named volume went
   from 4,115 files per second to 20,067, and 16 from 3,512 to 26,642.
+- Finding a file in a container's memory asks for the lock of all its processes once per path, and no longer
+  once or twice per folder. 8 threads that open, read and close the files of the root went from about 39,500 to
+  78,000 files per second, and 16 processes of a user that is not root from 22,800 to 44,000.
 
 ### Added
 

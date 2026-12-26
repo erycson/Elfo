@@ -98,6 +98,24 @@ impl Attr {
             ctime: t,
         }
     }
+
+    /// The `stat` of the RAM object of inode `ino`.
+    pub fn stat(&self, ino: u64, size: u64) -> Stat {
+        Stat {
+            dev: DEV_RAM,
+            mode: self.mode,
+            nlink: self.nlink,
+            uid: self.uid,
+            gid: self.gid,
+            size,
+            ino,
+            rdev: 0,
+            blocks: size.div_ceil(4096) * 8,
+            atime: self.atime,
+            mtime: self.mtime,
+            ctime: self.ctime,
+        }
+    }
 }
 
 /// The attributes of a RAM object, kept in shared memory. The inode belongs to the object, not the name:
@@ -151,20 +169,6 @@ impl Meta {
 
     /// `stat` of a RAM object.
     pub fn stat(&self, size: u64) -> Stat {
-        let a = self.with(|a| *a);
-        Stat {
-            dev: DEV_RAM,
-            mode: a.mode,
-            nlink: a.nlink,
-            uid: a.uid,
-            gid: a.gid,
-            size,
-            ino: self.ino,
-            rdev: 0,
-            blocks: size.div_ceil(4096) * 8,
-            atime: a.atime,
-            mtime: a.mtime,
-            ctime: a.ctime,
-        }
+        self.attr().stat(self.ino, size)
     }
 }

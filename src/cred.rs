@@ -275,18 +275,27 @@ fn parent(g: &str) -> &str {
 
 /// Every folder of the path (without the last component) must allow traversal (x).
 fn search(g: &str) -> Result<(), i64> {
-    let mut acc = String::new();
-    let comps: Vec<&str> = g.split('/').filter(|c| !c.is_empty()).collect();
-    if let Ok(s) = files::ops::stat_guest("/")
+    let passes = |s: &Stat| s.mode & S_IFMT != S_IFDIR || allow(s, X);
+    let (seen, passed) = files::ops::folders_in_memory(g, passes);
+    if !passed {
+        return Err(-EACCES);
+    }
+    if seen == 0
+        && let Ok(s) = files::ops::stat_guest("/")
         && !allow(&s, X)
     {
         return Err(-EACCES);
     }
+    let mut acc = String::new();
+    let comps: Vec<&str> = g.split('/').filter(|c| !c.is_empty()).collect();
     for c in &comps[..comps.len().saturating_sub(1)] {
         acc.push('/');
         acc.push_str(c);
+        if acc.len() <= seen {
+            continue;
+        }
         match files::ops::stat_guest(&acc) {
-            Ok(s) if s.mode & S_IFMT == S_IFDIR && !allow(&s, X) => return Err(-EACCES),
+            Ok(s) if !passes(&s) => return Err(-EACCES),
             Ok(_) => {}
             // What does not exist is reported by the file system itself.
             Err(_) => return Ok(()),

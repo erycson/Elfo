@@ -40,7 +40,7 @@ pub use common::growth;
 pub use cursor::Cursor;
 pub use space::{RamEntry, Space, on_disk, shared_shm_size};
 
-use crate::files::{Attr, Meta, S_IFREG};
+use crate::files::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section};
 use crate::sys::errno::{ENOMEM, EPERM};
@@ -1282,6 +1282,20 @@ impl RamNode {
         // SAFETY: the node is in the namespace.
         let n = unsafe { &*(follow(no) as *const Node) };
         (n.known.ino, n.attr.mode)
+    }
+
+    /// The `lstat` of the file at address `no`, which the namespace holds, without opening it. Not
+    /// for the files of a server, which may have changed there.
+    fn stat_of(no: u64) -> Stat {
+        let (_t, _b, no) = locked_at(no);
+        // SAFETY: the node is in the namespace.
+        let n = unsafe { &*(no as *const Node) };
+        let size = match n.attr.mode & S_IFMT {
+            S_IFDIR => 4096,
+            S_IFLNK => n.target.len() as u64,
+            _ => n.len,
+        };
+        n.attr.stat(n.known.ino, size)
     }
 
     /// The file at address `no`, which the namespace holds. With the lock held.

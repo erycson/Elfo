@@ -2,7 +2,7 @@
 
 use super::RamNode;
 use super::common::{self, Vector};
-use crate::files::{S_IFDIR, S_IFLNK, S_IFMT};
+use crate::files::{S_IFDIR, S_IFLNK, S_IFMT, Stat};
 use crate::sys::errno::{EEXIST, ENOENT, ENOMEM, EXDEV};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -220,6 +220,52 @@ impl Space {
         let (space, path) = self.of(path);
         let i = space.search(path.as_bytes()).ok()?;
         Some(RamNode::peek(space.name(i).no))
+    }
+
+    /// The `lstat` of the name, for what is on no server.
+    pub fn stat(&self, path: &str) -> Option<Stat> {
+        let _t = common::lock();
+        let (space, path) = self.of(path);
+        let i = space.search(path.as_bytes()).ok()?;
+        Some(RamNode::stat_of(space.name(i).no))
+    }
+
+    /// How much of `path` has no symbolic link among its names, as a length. One look tells: what
+    /// has a name is only below directories. 0 for what is in a volume.
+    pub fn plain(&self, path: &str) -> usize {
+        let _t = common::lock();
+        let (space, _) = self.of(path);
+        if space.0 != self.0 {
+            return 0;
+        }
+        let above = |end: usize| path[..end].rfind('/').unwrap_or(0);
+        let mut end = path.len();
+        while end > 0 {
+            if let Ok(i) = space.search(&path.as_bytes()[..end]) {
+                let link = RamNode::peek(space.name(i).no).1 & S_IFMT == S_IFLNK;
+                return if link { above(end) } else { path.len() };
+            }
+            end = above(end);
+        }
+        path.len()
+    }
+
+    /// Shows the root and each name of the directory `path` to `see`, until it says no. Returns how
+    /// much of the path was seen, and what `see` said last.
+    pub fn along(&self, path: &str, mut see: impl FnMut(&Stat) -> bool) -> (usize, bool) {
+        let _t = common::lock();
+        let ends = path.match_indices('/').map(|(i, _)| i).skip(1);
+        let mut seen = 0;
+        for end in [1].into_iter().chain(ends).chain([path.len()]) {
+            let Some(s) = self.stat(&path[..end]) else {
+                break;
+            };
+            if !see(&s) {
+                return (seen, false);
+            }
+            seen = end;
+        }
+        (seen, true)
     }
 
     /// The target of the symbolic link `path`; None if it is none. What it is not is not opened: every
@@ -518,5 +564,44 @@ impl Space {
             found.dedup();
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_look_finds_the_first_link() {
+        let space = Space::new();
+        let add = |path: &str, mode: u32| {
+            let node = space.node(path, mode).expect("memory");
+            let entry = RamEntry::File(Arc::clone(&node));
+            space.insert(path.to_string(), entry).expect("memory");
+            node
+        };
+        add("/", S_IFDIR | 0o755);
+        add("/a", S_IFDIR | 0o700);
+        add("/a/b", S_IFDIR | 0o711);
+        add("/a/b/file", 0o100644);
+        let link = add("/a/link", S_IFLNK | 0o777);
+        link.define_target("b").expect("memory");
+
+        for free in ["/a/b/file", "/a/b/none/below", "/a/bc", "/none"] {
+            assert_eq!(space.plain(free), free.len(), "{free}");
+        }
+        assert_eq!(space.plain("/a/link"), "/a".len());
+        assert_eq!(space.plain("/a/link/none/below"), "/a".len());
+
+        let mut modes = Vec::new();
+        let mut see = |s: &Stat| {
+            modes.push(s.mode & 0o777);
+            s.mode & 0o777 != 0o711
+        };
+        assert_eq!(space.along("/a/none", &mut see), ("/a".len(), true));
+        assert_eq!(space.along("/a/b/file", &mut see), ("/a".len(), false));
+        assert_eq!(modes, [0o755, 0o700, 0o755, 0o700, 0o711]);
+        let s = space.stat("/a/link").expect("link");
+        assert_eq!((s.size, s.mode), (1, S_IFLNK | 0o777));
     }
 }

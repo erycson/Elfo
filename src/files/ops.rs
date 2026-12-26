@@ -41,6 +41,40 @@ fn link_target(t: &Names, guest: &str) -> Option<String> {
     disk::read_link(&path).ok()
 }
 
+/// The start of `guest`, a clean path, that is in the container's own memory: up to the first
+/// volume. "" if it is not known at once.
+fn in_memory<'a>(t: &Names, guest: &'a str) -> &'a str {
+    if nfs::is_remote(guest) || !t.tmpfs.iter().any(|p| p == "/") {
+        return "";
+    }
+    let mut part = guest;
+    while let Some((v, _)) = volume_of(part) {
+        part = &part[..v.guest.rfind('/').unwrap_or(0)];
+    }
+    part
+}
+
+/// Shows `see` the folders that lead to `guest`, from the root, as far as they are in memory. Returns
+/// how much of the path that was, and whether it liked them all.
+pub fn folders_in_memory(guest: &str, see: impl FnMut(&Stat) -> bool) -> (usize, bool) {
+    let above = match guest.trim_end_matches('/').rfind('/') {
+        None | Some(0) => "/",
+        Some(end) => &guest[..end],
+    };
+    apart(|t| {
+        let part = in_memory(t, above);
+        // What these folders answer is made up.
+        if part.is_empty() || part.starts_with("/dev") || is_proc(part) {
+            return (0, true);
+        }
+        match step(t, part) {
+            Ok(_step) => t.ram.along(part, see),
+            // The call starts again.
+            Err(_) => (0, true),
+        }
+    })
+}
+
 /// What [`walk`] went through that its caller has to look at.
 #[derive(Default)]
 struct Seen {
@@ -89,6 +123,8 @@ fn walk(
     };
     let whole = |done: &str| if done.is_empty() { "/" } else { done }.to_string();
     let mut links = 0;
+    // How much of the way was seen to have no link in memory; None when it became another way.
+    let mut plain = None;
     while let Some(c) = queue.pop() {
         let was_climbing = climbing && matches!(c.as_str(), "" | "." | "..");
         climbing = was_climbing || c == "..";
@@ -119,6 +155,7 @@ fn walk(
                         Way::Directory => {}
                     }
                     done.truncate(done.rfind('/').unwrap_or(0));
+                    plain = None;
                 }
             }
             _ => {
@@ -144,6 +181,22 @@ fn walk(
                     done.clear();
                     queue.extend(target.split('/').rev().map(str::to_string));
                     look_disk = true;
+                    plain = None;
+                    continue;
+                }
+                let plain_to = plain.get_or_insert_with(|| {
+                    let mut ahead = current.to_string();
+                    let names = queue.iter().rev().take_while(|c| *c != "..");
+                    for name in names.filter(|c| !matches!(c.as_str(), "" | ".")) {
+                        ahead.push('/');
+                        ahead.push_str(name);
+                    }
+                    match in_memory(t, &ahead) {
+                        "" => 0,
+                        part => t.ram.plain(part),
+                    }
+                });
+                if current.len() <= *plain_to {
                     continue;
                 }
                 if !look_disk && ram_key(t, current).is_none() {
@@ -151,6 +204,7 @@ fn walk(
                 }
                 if let Some(target) = link_target(t, current) {
                     links += 1;
+                    plain = None;
                     if links > MAX_LINKS {
                         return Err(-ELOOP);
                     }
@@ -562,6 +616,9 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
     let r = apart(|t| {
         if let Some(key) = ram_key(t, guest) {
             let _step = step(t, &key)?;
+            if !nfs::is_remote(&key) {
+                return t.ram.stat(&key).ok_or(-ENOENT);
+            }
             let found = match t.ram.get(&key) {
                 Some(RamEntry::File(n)) => Ok(n.meta.stat(n.size())),
                 Some(RamEntry::Dir(m)) => Ok(m.meta.stat(4096)),
