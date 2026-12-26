@@ -639,6 +639,34 @@ fn cgroup_limits_are_real() {
     assert!(t.contains("oom=1"), "{t}");
 }
 
+/// What a process had when it ended counts in the peak on top of what the others have, also where
+/// the limit is shared among them and its part is a small one.
+#[test]
+fn the_peak_counts_what_a_part_of_the_limit_kept_out() {
+    let (home, ctx) = (folder("home-engpeak"), folder("ctx-engpeak"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "B=/bin/busybox; for i in 1 2 3 4 5 6 7 8 9 10; do $B sleep 20 & done; $B sleep 1; \
+                  $B cat /sys/fs/cgroup/memory.current; \
+                  $B dd if=/dev/zero of=/dev/null bs=100M count=1 2>/dev/null; \
+                  $B cat /sys/fs/cgroup/memory.peak";
+    for (limit, most) in [(&["-m", "110m"][..], Some(110 << 20)), (&[], None)] {
+        let mut all = vec!["run", "--rm"];
+        all.extend(limit);
+        all.extend(["bb", "sh", "-c", script]);
+        let o = elfo(&home, &all);
+        let numbers: Vec<u64> = text(&o).lines().filter_map(|l| l.parse().ok()).collect();
+        let &[before, peak] = &numbers[..] else {
+            panic!("{}", describe(&o));
+        };
+        // The processes that count it have some of their own.
+        let least = (before + (95 << 20)).min(most.unwrap_or(u64::MAX) - (4 << 20));
+        assert!(peak >= least, "{}", describe(&o));
+        assert!(most.is_none_or(|m| peak <= m), "{}", describe(&o));
+    }
+}
+
 /// The memory files of the cgroup: what a process that ended had shows in the peak, with and
 /// without a limit, and the other files are those of a cgroup nothing happened to.
 #[test]
@@ -663,10 +691,8 @@ fn the_memory_files_of_the_cgroup_tell_what_was_used() {
             .collect();
         let number = |f: &str| files[f].parse::<u64>().expect(f);
         let (peak, now) = (number("memory.peak"), number("memory.current"));
-        // The peak is of what is resident. Under a limit a process first gets a part of it, and on
-        // a busy machine it may end before it was given more: some of its pages were out.
-        let least = if limit.is_empty() { 100 } else { 75 };
-        assert!(peak > least << 20 && peak <= 256 << 20, "{t}");
+        // With a limit too, where a process first gets a part of it and may end before it gets more.
+        assert!(peak > 100 << 20 && peak <= 256 << 20, "{t}");
         assert!(now > 0 && now < 50 << 20, "{t}");
         assert_eq!(files["memory.max"], max, "{t}");
         for (file, content) in [

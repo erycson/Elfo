@@ -53,6 +53,10 @@ unsafe extern "system" {
 pub const EVENTS: usize = 4096;
 /// In `Event::len`: the range was freed.
 pub const FREE: u64 = 1 << 63;
+/// In `Event::addr` of an event with no length, which only asks to be heard: what follows gives
+/// memory back, or ends the process.
+pub const LOSES: u64 = 1;
+pub const ENDS: u64 = 2;
 /// Frees from this size on are waited for, and written data every `LARGE_WRITE`.
 const LARGE: u64 = 1 << 20;
 const LARGE_WRITE: u64 = 8 << 20;
@@ -238,7 +242,7 @@ pub fn wrote(addr: u64, len: u64) {
     LAST[1].store(len, SeqCst);
     push(addr, len);
     if PENDING.fetch_add(len, SeqCst) + len >= LARGE_WRITE {
-        sync();
+        heard(0);
     }
 }
 
@@ -251,7 +255,7 @@ pub fn freeing(addr: u64, len: u64) {
     // Only what the killer has not seen is lost: not a large reservation, nor a thread stack
     // that was hardly used.
     if len >= LARGE && unseen(addr, len) >= LARGE {
-        sync();
+        heard(LOSES);
     }
     push(addr, len | FREE);
 }
@@ -308,11 +312,15 @@ fn unseen(addr: u64, len: u64) -> u64 {
     sum
 }
 
-/// Waits for everything up to now to be accounted: what follows loses the memory.
+/// Waits for everything up to now to be accounted: what follows loses all the memory.
 pub fn sync() {
+    heard(ENDS);
+}
+
+fn heard(why: u64) {
     if on() {
         PENDING.store(0, SeqCst);
-        wait(push(0, 0));
+        wait(push(why, 0));
     }
 }
 

@@ -13,7 +13,7 @@
 //! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
 //!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
-use crate::charge::{Account, EVENTS, Event, FREE, VIEWS};
+use crate::charge::{Account, ENDS, EVENTS, Event, FREE, VIEWS};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -177,6 +177,8 @@ struct Process {
     refused: u64,
     /// Hard maximum in force, 0 for none.
     cap: usize,
+    /// The lowest there was, 0 for none: past it, pages were out of the working set.
+    lowest: usize,
     /// The minimum in force.
     floor: usize,
     /// Some of its pages may be out of the working set.
@@ -324,6 +326,19 @@ impl Report {
         let coarse = |r: &Report| (r.kills, r.ooms, r.swap >> 20, r.peak >> 20);
         coarse(self) != coarse(said)
     }
+}
+
+/// Writes a file of the control folder over what it had, all at once and with the same size: who
+/// reads it meanwhile never finds it empty.
+pub fn rewrite(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    let mut f = options
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(file)?;
+    f.write_all(format!("{text:<160}").as_bytes())
 }
 
 /// The pids of the processes of the Job.
@@ -578,13 +593,15 @@ fn account(pid: u32, h: HANDLE, known: usize, folder: Option<&std::path::Path>) 
 }
 
 /// Reads what the process recorded since the last look. `Some(true)`: it waits at a point where
-/// a charge would be lost, so its pages must be looked at now.
+/// a charge would be lost, so its pages must be looked at now. `why` gets what is lost, if anything
+/// (`LOSES`, `ENDS`).
 fn drain(
     pid: u32,
     p: &mut Process,
     bounded: bool,
     folder: Option<&std::path::Path>,
     known: &mut usize,
+    why: &mut u64,
 ) -> Option<bool> {
     if p.account == 0 {
         p.account = account(pid, p.handle, *known, folder)?;
@@ -642,7 +659,10 @@ fn drain(
         }
         for &[addr, len] in &events[..count] {
             match len {
-                0 => urgent = true,
+                0 => {
+                    urgent = true;
+                    *why = addr.max(*why);
+                }
                 l if l & FREE != 0 => mark(&mut p.seen, addr, l & !FREE, false),
                 l => mark(&mut p.seen, addr, l, true),
             }
@@ -710,6 +730,8 @@ struct Monitor {
     stamp: Option<SystemTime>,
     rebalance: bool,
     scan_after: Instant,
+    /// Not before this, a look only for the peak.
+    peak_after: Instant,
     now: Report,
     /// After a kill, what was still charged: tmpfs pages outlive their writer, and only new
     /// charges kill again, as on Linux.
@@ -772,6 +794,7 @@ impl Monitor {
                     new_faults: 0,
                     refused: 0,
                     cap: 0,
+                    lowest: 0,
                     floor: MIN_WS,
                     trimmed: false,
                     seen: BTreeMap::new(),
@@ -888,6 +911,11 @@ impl Monitor {
             // SAFETY: a handle with the right to set the quota.
             if unsafe { SetProcessWorkingSetSizeEx(p.handle, floor, max, flags) } != 0 {
                 p.cap = if cap == 0 { 0 } else { max };
+                // What it had beyond that is still charged.
+                p.trimmed |= p.cap != 0 && p.private + p.shared > p.cap;
+                if p.cap != 0 && (p.lowest == 0 || p.cap < p.lowest) {
+                    p.lowest = p.cap;
+                }
                 p.floor = floor;
             }
         }
@@ -914,11 +942,61 @@ impl Monitor {
     /// Takes in what the processes recorded.
     fn hear(&mut self) {
         let bounded = self.group.total.is_some();
+        let mut losing = Vec::new();
         for (&pid, p) in &mut self.processes {
             let folder = self.folder.as_deref();
-            if drain(pid, p, bounded, folder, &mut self.known) == Some(true) {
+            let mut why = 0;
+            if drain(pid, p, bounded, folder, &mut self.known, &mut why) == Some(true) {
                 self.scan_after = Instant::now();
             }
+            if why != 0 {
+                losing.push((pid, why == ENDS));
+            }
+        }
+        for (pid, ends) in losing {
+            self.highest(pid, ends);
+        }
+    }
+
+    /// Process `pid` waits before it gives memory back. What it had counts for `memory.peak` also
+    /// where its part of the limit kept it out of the working set: Linux swaps nothing out below
+    /// the limit.
+    fn highest(&mut self, pid: u32, ends: bool) {
+        // A program that frees in a loop is not looked at more than a tenth of the time.
+        if !ends && Instant::now() < self.peak_after {
+            return;
+        }
+        let Some(p) = self.processes.get(&pid).filter(|p| p.lowest != 0) else {
+            return;
+        };
+        let Some(c) = counters(p.handle) else {
+            return;
+        };
+        let others = |f: fn(&Process) -> usize| {
+            let all = self.processes.iter().filter(|q| *q.0 != pid);
+            all.map(|q| f(q.1)).collect::<Vec<_>>()
+        };
+        let had = |p: &Process| p.private.max(p.scanned.map_or(0, |s| s.1));
+        let private: usize = others(had).iter().sum();
+        let shared = others(|p| p.shared).into_iter().max().unwrap_or(0);
+        let limit = self.group.memory;
+        let most = private + c.PrivateUsage + shared.max(c.SharedCommitUsage as usize);
+        if c.PeakWorkingSetSize + p.lowest / 8 < p.lowest || most.min(limit) <= self.now.peak {
+            return;
+        }
+        let start = Instant::now();
+        let (handle, account) = (p.handle, p.account);
+        let Some(p) = self.processes.get_mut(&pid) else {
+            return;
+        };
+        let (own, common) = touched(handle, &mut p.seen, || views(handle, account));
+        let resident = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+        let used = private + own.max(c.PrivateWorkingSetSize) + shared.max(common).max(resident);
+        self.peak_after = Instant::now() + 9 * start.elapsed();
+        if used.min(limit) > self.now.peak {
+            self.now.peak = used.min(limit);
+            // Said before the process goes on, and whoever waits for its end reads it.
+            self.report();
         }
     }
 
@@ -1028,6 +1106,7 @@ impl Monitor {
         let swap = used.saturating_sub(self.group.memory).min(bound);
         self.now.reclaims += u64::from(swap > self.now.swap);
         self.now.swap = swap;
+        self.now.peak = self.now.peak.max(used.min(self.group.memory));
         self.now.swap_peak = self.now.swap_peak.max(swap);
         if used <= bound {
             self.held = 0;
@@ -1165,7 +1244,7 @@ impl Monitor {
         let due = self.now.far_from(&self.reported) || self.calm > 0 && self.now != self.reported;
         if due && let Some(f) = &self.folder {
             let file = f.join(format!("elfo-oom-{}", self.id));
-            if std::fs::write(file, self.now.text()).is_ok() {
+            if rewrite(&file, &self.now.text()).is_ok() {
                 self.reported = self.now;
             }
         }
@@ -1254,6 +1333,7 @@ pub fn wait(
     folder: Option<PathBuf>,
     mut killed: impl FnMut(),
 ) {
+    // It looks at the processes of its container, also at one not yet held by its creator.
     if crate::section::only_what_is_ours() {
         crate::trace!("gave up the privilege to open any process");
     }
@@ -1284,6 +1364,7 @@ pub fn wait(
         stamp: None,
         rebalance: true,
         scan_after: Instant::now(),
+        peak_after: Instant::now(),
         now: Report::default(),
         held: 0,
         reported: Report::default(),
@@ -1307,6 +1388,8 @@ pub fn wait(
             m.share();
             m.hear();
             m.check(&mut killed);
+            // Before a process goes on: whoever waits for its end reads it.
+            m.report();
             m.answer();
         } else {
             // `memory.peak` is there without a limit too.
@@ -1435,6 +1518,7 @@ mod tests {
             new_faults: 0,
             refused: 0,
             cap: 50 << 20,
+            lowest: 0,
             floor: MIN_WS,
             trimmed: true,
             seen: BTreeMap::new(),
@@ -1461,6 +1545,7 @@ mod tests {
             stamp: None,
             rebalance: false,
             scan_after: Instant::now(),
+            peak_after: Instant::now(),
             now: Report::default(),
             held: 0,
             reported: Report::default(),

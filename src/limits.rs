@@ -566,7 +566,7 @@ fn publish_oom_score_adj(real: u32) {
         && let Some(v) = crate::tree::oom_score_adj(real)
     {
         let file = crate::status::ctl_dir().join(format!("elfo-adj-{real}"));
-        let _ = std::fs::write(file, v.to_string());
+        let _ = crate::oom::rewrite(&file, &v.to_string());
     }
 }
 

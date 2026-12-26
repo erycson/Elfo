@@ -70,7 +70,8 @@ All notable changes to this project are written here. The format follows
   freed a piece of the same mapping at that moment.
 - A container with `--memory` that starts no longer fails at times with `/etc/hosts: errno 12`: Windows
   ends a process with no thread when whoever looked at it lets it go first. The OOM killer, which looks
-  at every process, also gives up the right to open any of them that an administrator may have.
+  at the processes of its container, also gives up the right to open any process that an administrator
+  may have.
 - `--blkio-weight`: what a container read while it was alone was held against it when another one
   started, which then had the disk for itself.
 - The OOM killer no longer takes for memory of the program a file of the container's root that is mapped
@@ -90,6 +91,9 @@ All notable changes to this project are written here. The format follows
 - A signal always interrupts a `write` that waits in a full pipe: the write, and the thread that sent
   the signal, could stay there until somebody read. And the write returns what was read of it in the
   meantime: it said `EINTR`, and a program that wrote again repeated data.
+- `memory.peak` was too low when a process with much memory ended quickly. With `--memory` it missed what the
+  process had touched beyond its part of the limit, up to half, and without a limit what the other
+  processes had. A program that read it while it was being written could also find too little.
 - `--memory` could go without its OOM killer for what is in a `tmpfs`: the folder where a container tells
   what it holds was read from a file at its start, and one read that failed left it unknown.
 

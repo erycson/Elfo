@@ -1237,8 +1237,21 @@ pub fn ended(code: u32) -> bool {
 /// Leaves what this process, which is ending, had of memory in the counts of the container.
 pub fn leave_memory() {
     if let Some(t) = table() {
+        // The killer looks four times a second when there is no limit: what a large one had
+        // meanwhile adds to what the others have.
+        const LARGE: usize = 16 << 20;
         let c = crate::oom::own();
-        t.memory_peak.fetch_max(c.peak as u64, SeqCst);
+        let mut peak = c.peak;
+        if peak > LARGE {
+            let me = self_pid();
+            let others: Vec<u32> = pids().into_iter().filter(|&p| p != me).collect();
+            let o = crate::oom::together(&others);
+            peak = o.private + o.shared.max(c.shared) + peak.saturating_sub(c.shared);
+        }
+        if let Some(most) = crate::limits::num("memory").filter(|m| *m > 0) {
+            peak = peak.min(most as usize);
+        }
+        t.memory_peak.fetch_max(peak as u64, SeqCst);
         t.faults.fetch_add(c.faults, SeqCst);
     }
 }
