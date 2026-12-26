@@ -54,6 +54,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `run` and `create` take their short options joined in any order: `-di` was refused, `-dit` lost the terminal and the
+  input, and `-itv /a:/b` and `-w=/x` were not understood.
 - Programs no longer die where Windows gives no more memory: inside a Job with a limit of commit (a service, a
   build agent) or on a machine short of it. Only the innermost Job was looked at, and the stacks of
   threads took all their size at once, so that a program with a thousand threads left nothing for the loader, which

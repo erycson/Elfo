@@ -147,7 +147,17 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
     let mut i = 0;
     let mut image = None;
     let mut exact = Map::new();
+    let mut args = args.to_vec();
     while i < args.len() {
+        // `-dit`, `-itv/a:/b`: the first one is a flag, and the rest is as if it came alone.
+        if let [b'-', b'd' | b'i' | b't' | b'P' | b'q', next, ..] = args[i].as_bytes()
+            && *next != b'='
+            && args[i].is_ascii()
+        {
+            let rest = format!("-{}", &args[i][2..]);
+            args[i].truncate(2);
+            args.insert(i + 1, rest);
+        }
         let a = args[i].as_str();
         if !a.starts_with('-') || a == "-" {
             image = Some(a.to_string());
@@ -162,8 +172,12 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 Some((k, v)) => (format!("--{k}"), Some(v.to_string())),
                 None => (a.to_string(), None),
             }
-        } else if a.len() > 2 && !a.chars().skip(1).all(|c| "itd".contains(c)) {
-            (a[..2].to_string(), Some(a[2..].to_string()))
+        } else if a.len() > 2 && a.is_char_boundary(2) {
+            let v = &a[2..];
+            (
+                a[..2].to_string(),
+                Some(v.strip_prefix('=').unwrap_or(v).to_string()),
+            )
         } else {
             (a.to_string(), None)
         };
@@ -175,9 +189,6 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 | "--interactive"
                 | "-t"
                 | "--tty"
-                | "-it"
-                | "-ti"
-                | "-dit"
                 | "-P"
                 | "--publish-all"
                 | "--init"
@@ -206,15 +217,10 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             match flag.as_str() {
                 "-d" | "--detach" => detach = on,
                 "--rm" => rm = on,
-                "-dit" => detach = true,
                 "-i" | "--interactive" => {
                     svc.insert("stdin_open".into(), json!(on));
                 }
                 "-t" | "--tty" => {
-                    svc.insert("tty".into(), json!(on));
-                }
-                "-it" | "-ti" => {
-                    svc.insert("stdin_open".into(), json!(on));
                     svc.insert("tty".into(), json!(on));
                 }
                 "--init" => {
@@ -658,6 +664,12 @@ mod tests {
         ])
         .expect("parse");
         assert!(r.rm && !r.detach);
+        assert!(r.service["tty"] == true && r.service["stdin_open"] == true);
         assert_eq!(r.service["healthcheck"]["interval"], json!("2s"));
+        let r = p(&["-dieA=1", "-w=/x", "img", "-it"]).expect("parse");
+        assert!(r.detach && r.service["stdin_open"] == true);
+        assert!(r.service["tty"].is_null() && r.service["working_dir"] == "/x");
+        assert_eq!(r.service["environment"], json!(["A=1"]));
+        assert_eq!(r.service["command"], json!(["-it"]));
     }
 }
