@@ -2079,14 +2079,7 @@ pub fn processes(name: &str, options: &str) -> Result<crate::top::Table, String>
         true => format!("container {name} does not tell its processes"),
         false => other(),
     })?;
-    // Its first process, if nothing else of Elfo holds it, is the child of who started it.
-    let first = facts[0]["pid"].as_u64() == Some(pid.into());
-    let outer = if first {
-        crate::procs::parent(pid).unwrap_or(0)
-    } else {
-        pid
-    };
-    crate::top::table(&facts, options, outer)
+    crate::top::table(&facts, options)
 }
 
 pub fn top(args: &[String]) -> i32 {

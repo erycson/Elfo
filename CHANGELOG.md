@@ -149,6 +149,7 @@ All notable changes to this project are written here. The format follows
   made and renamed or removed at once no longer appears to move back to its first name.
 - `top` shows the command lines of the programs, as `docker top` does, and not the names of Windows
   processes. It takes the options of `ps`: `-ef` (the default), `aux`, and `-o` or `-eo` with columns.
+  The PIDs, also in the API, are those of the container, as `ps` in it shows them, and not those of Windows.
 - `attach` and `start` of a paused container are refused with the messages of Docker, and `kill` of one
   resumes it to deliver the signal; one that is not the container's own stop signal waits for `unpause`.
 - The terminal of `run -it`, `exec -it` and `start -ai` is one, shared by the processes of the container.

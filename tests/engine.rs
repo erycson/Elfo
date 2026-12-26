@@ -2711,6 +2711,19 @@ fn top_shows_the_commands_of_the_guest() {
     assert_eq!(find("sleep 502")[2], first[1]);
     assert_eq!(find("sleep 503")[5], "pts/0");
     assert_eq!(seen.len(), 5, "{seen:?}");
+    // The numbers are those that the container itself knows them by.
+    assert_eq!((&*first[1], &*first[2]), ("1", "0"));
+    let own = ok(&["exec", "t", "/bin/busybox", "ps", "-o", "pid,ppid,args"]);
+    let own: Vec<Vec<&str>> = own
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    for n in ["501", "502", "503"] {
+        let there = own.iter().find(|l| l.last() == Some(&n));
+        let there = there.unwrap_or_else(|| panic!("no {n}: {own:?}"));
+        let here = find(&format!("sleep {n}"));
+        assert_eq!([&*here[1], &*here[2]], there[..2], "{own:?}");
+    }
 
     ok(&["pause", "t"]);
     assert_eq!(commands(&[]).len(), 5);

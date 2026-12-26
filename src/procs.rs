@@ -38,11 +38,6 @@ fn all() -> Vec<(u32, u32)> {
     v
 }
 
-/// The process that started `pid`.
-pub fn parent(pid: u32) -> Option<u32> {
-    all().iter().find(|p| p.0 == pid).map(|p| p.1)
-}
-
 /// The process and all its descendants.
 pub fn tree(root: u32) -> Vec<u32> {
     let all = all();

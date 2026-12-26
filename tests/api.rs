@@ -374,6 +374,7 @@ fn containers_over_the_api() {
     let (status, v) = api.json("GET", "/containers/c/top?ps_args=-o%20pid,args", "");
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["Titles"], serde_json::json!(["PID", "COMMAND"]), "{v}");
+    assert_eq!(v["Processes"][0][0], "1", "{v}");
     let command = v["Processes"][0][1].as_str().unwrap_or("");
     assert!(command.ends_with("sleep 60"), "{v}");
     let (status, v) = api.json("GET", "/containers/c/top", "");

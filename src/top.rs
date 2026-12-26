@@ -1,6 +1,8 @@
 //! `top`: the processes of a container as `ps` shows them. The daemon runs the `ps` of its
 //! machine; here the container says what its processes are (see [`facts`]) and this writes the
-//! columns that the options of `ps` ask for.
+//! columns that the options of `ps` ask for. Docker shows the PIDs of the machine the daemon runs on,
+//! where they name something; the ones of Windows name nothing to who runs the container, so these
+//! are the container's own, as `ps` in it (`exec c ps`) shows them.
 
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::FILETIME;
@@ -13,15 +15,15 @@ const DAY: i64 = 86_400;
 /// What the container says of each of its processes, in the order of their numbers in it.
 pub fn facts() -> Value {
     use crate::procfs::{Entry, lookup};
-    let mut ids: Vec<(u32, u32)> = crate::tree::pids()
+    let mut ids: Vec<u32> = crate::tree::pids()
         .into_iter()
-        .map(|real| (crate::tree::virt(real), real))
-        .chain(crate::tree::zombies().iter().map(|z| (z.pid, z.real)))
-        .filter(|&(pid, _)| pid != 0)
+        .map(crate::tree::virt)
+        .chain(crate::tree::zombies().iter().map(|z| z.pid))
+        .filter(|&pid| pid != 0)
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let list = ids.into_iter().filter_map(|(pid, real)| {
+    let list = ids.into_iter().filter_map(|pid| {
         let read = |name: &str| match lookup(&format!("/proc/{pid}/{name}"))? {
             Entry::File(data) => Some(String::from_utf8_lossy(&data).into_owned()),
             _ => None,
@@ -32,13 +34,7 @@ pub fn facts() -> Value {
             let line = s.lines().find_map(|l| l.strip_prefix("Uid:"))?.to_string();
             line.split_whitespace().nth(1)?.parse::<u32>().ok()
         });
-        let parent = crate::tree::parent(real).or_else(|| match crate::tree::ppid(real) {
-            0 => None,
-            p => crate::tree::real(p),
-        });
         Some(json!({
-            "pid": real,
-            "ppid": parent,
             "uid": uid.unwrap_or(0),
             "stat": stat,
             "args": read("cmdline").unwrap_or_default(),
@@ -70,9 +66,8 @@ struct Process {
 }
 
 impl Process {
-    /// `outer` is the parent of those whose own is not in the container; `up` how long the machine
-    /// has been.
-    fn of(v: &Value, outer: u64, up: u64) -> Option<Self> {
+    /// `up`: how long the machine has been.
+    fn of(v: &Value, up: u64) -> Option<Self> {
         let stat = v["stat"].as_str()?;
         let (open, close) = (stat.find('(')?, stat.rfind(')')?);
         let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
@@ -82,8 +77,8 @@ impl Process {
         let positive = |n: usize| number(n).max(0) as u64;
         let args: Vec<&str> = (v["args"].as_str()?.trim_end_matches('\0').split('\0')).collect();
         Some(Self {
-            pid: v["pid"].as_u64()?,
-            ppid: v["ppid"].as_u64().unwrap_or(outer),
+            pid: stat[..open].trim().parse().ok()?,
+            ppid: positive(4),
             uid: v["uid"].as_u64()?,
             comm: stat[open + 1..close].to_string(),
             args: args.join(" "),
@@ -424,8 +419,7 @@ pub fn check(options: &str) -> Result<(), String> {
     columns(options).map(|_| ())
 }
 
-/// `outer`: the process that holds the container on Windows.
-pub fn table(facts: &Value, options: &str, outer: u32) -> Result<Table, String> {
+pub fn table(facts: &Value, options: &str) -> Result<Table, String> {
     // SAFETY: no preconditions.
     let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
     let machine = Machine {
@@ -435,7 +429,7 @@ pub fn table(facts: &Value, options: &str, outer: u32) -> Result<Table, String> 
     let columns = columns(options)?;
     let processes = facts.as_array().into_iter().flatten();
     let rows = processes
-        .filter_map(|v| Process::of(v, outer.into(), up))
+        .filter_map(|v| Process::of(v, up))
         .map(|p| {
             columns
                 .iter()
@@ -511,9 +505,8 @@ mod tests {
     #[test]
     fn a_process_is_written_as_ps_does() {
         let stat = "7 (a (b) c) S 1 7 7 34817 7 0 0 0 0 0 6000 500 0 0 20 0 3 0 100 8192 5 0";
-        let v =
-            json!({"pid": 4242, "ppid": null, "uid": 1000, "stat": stat, "args": "a\0-x\0y z\0"});
-        let p = Process::of(&v, 99, 1000).expect("a process");
+        let v = json!({"uid": 1000, "stat": stat, "args": "a\0-x\0y z\0"});
+        let p = Process::of(&v, 1000).expect("a process");
         let m = Machine {
             now: 20 * DAY + 600,
             memory_kb: 2000,
@@ -523,7 +516,7 @@ mod tests {
         assert_eq!(show(Column::Name), "a (b) c");
         assert_eq!(
             (show(Column::Pid), show(Column::Ppid)),
-            ("4242".into(), "99".into())
+            ("7".into(), "1".into())
         );
         assert_eq!(show(Column::Tty), "pts/1");
         assert_eq!(show(Column::Stat), "Ssl+");
@@ -540,8 +533,8 @@ mod tests {
         // Six minutes before midnight, yesterday.
         assert_eq!(show(Column::Start), "Jan20");
         assert_eq!(show(Column::BsdStart), "23:53");
-        let v = json!({"pid": 1, "ppid": 2, "uid": 0, "stat": "9 (sh) Z 1 1 1 0 -1", "args": ""});
-        let p = Process::of(&v, 99, 1000).expect("a process");
+        let v = json!({"uid": 0, "stat": "9 (sh) Z 1 1 1 0 -1", "args": ""});
+        let p = Process::of(&v, 1000).expect("a process");
         assert_eq!(cell(&p, Column::Args, &m), "[sh] <defunct>");
         assert_eq!(cell(&p, Column::Tty, &m), "?");
     }
