@@ -1088,7 +1088,8 @@ pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i6
 /// The packet's descriptors, now belonging to this process.
 pub(super) fn open(block: u64) -> Vec<Fd> {
     let _t = lock();
-    // SAFETY: packet that left the pending list; only this call has it.
+    delist(block);
+    // SAFETY: the packet left the list; only this call has it.
     let pkt = unsafe { &mut *(block as *mut Package) };
     // SAFETY: byte vector and vector of (pid, k, handle).
     let (data, copies) = unsafe {
@@ -1139,9 +1140,34 @@ fn discard_where(f: impl Fn(&Pending) -> bool) {
 // ----------------------------------------------------------------------------------------------
 // Sending and receiving
 
-/// The next send of this thread carries packet `block`.
-pub fn attach(block: u64) {
-    LEAVING.with_borrow_mut(|s| *s = block);
+/// The key of a packet that is in no socket: it did not go out yet, or it arrived and was not
+/// opened. It stays in the list for the processes made meanwhile, which inherit its handles.
+const HELD: u64 = 0;
+
+/// The next send of this thread carries the descriptors `fds` of `table`, to the container of
+/// root `to`.
+pub(super) fn attach(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<(), i64> {
+    let _t = lock();
+    let package = pack(table, fds, to)?;
+    // Listed from now on: a process made before it goes out may be the one that takes it.
+    common::sure(|| {
+        root().pending.push(Pending {
+            key: HELD,
+            side: 0,
+            mark: 0,
+            end: 0,
+            package,
+        })
+    });
+    LEAVING.set(package);
+    Ok(())
+}
+
+/// Takes a packet that this process holds out of the list. With the lock held.
+fn delist(package: u64) {
+    if let Some(i) = pending().iter().position(|p| p.package == package) {
+        root().pending.remove::<Pending>(i);
+    }
 }
 
 /// After the send: a packet that did not go out is discarded.
@@ -1155,6 +1181,7 @@ pub fn leftover() {
 fn register(key: u64, side: u64, mark: u64, end: u64) {
     let b = LEAVING.take();
     if b != 0 {
+        delist(b);
         // The bytes went out already.
         common::sure(|| {
             root().pending.push(Pending {
@@ -1278,14 +1305,11 @@ pub fn receive(
         while matches!(unsafe { turns.slice::<Turn>() }, [_, next, ..] if next.start <= now) {
             turns.remove::<Turn>(0);
         }
-        let mut i = 0;
-        while i < pending().len() {
-            let p = pending()[i];
-            if my(&p) && p.mark < now {
-                root().pending.remove::<Pending>(i);
+        for i in 0..pending().len() {
+            let p = &mut pending()[i];
+            if my(p) && p.mark < now {
+                p.key = HELD;
                 ARRIVED.with_borrow_mut(|v| v.push(p.package));
-            } else {
-                i += 1;
             }
         }
     }
@@ -1377,8 +1401,8 @@ pub fn arrived_datagram(peek: bool, port: u16, from: u16, data: &[u8]) {
         .iter()
         .position(|p| p.key == key && p.mark == mark)
     {
-        let p = pending()[i];
-        root().pending.remove::<Pending>(i);
+        let p = &mut pending()[i];
+        p.key = HELD;
         ARRIVED.with_borrow_mut(|v| v.push(p.package));
     }
 }

@@ -3398,8 +3398,7 @@ pub fn attach_descriptors(fds: &[u64], to: u32) -> Result<(), i64> {
                     .ok_or(-EBADF)
             })
             .collect::<Result<_, _>>()?;
-        scm_rights::attach(scm_rights::pack(&t.fds, &inputs, to)?);
-        Ok(())
+        scm_rights::attach(&t.fds, &inputs, to)
     })
 }
 

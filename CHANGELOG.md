@@ -88,6 +88,8 @@ All notable changes to this project are written here. The format follows
 - `exec` and the health check no longer lose their output when the first process of the container has closed its
   standard input, as `nc -lk -e` does, and no longer receive the other files it has open.
 - A file mounted by itself in memory shared between containers is refused to `rm` with `EBUSY`, not `EISDIR`.
+- A process born while another was sending a descriptor (`SCM_RIGHTS`) to a socket of both can receive it. One born
+  after the descriptor was packed and before the message went out got the number of a file that was not there.
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
   were always 0.
 - A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an
