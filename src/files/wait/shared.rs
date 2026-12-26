@@ -237,13 +237,25 @@ pub(super) fn settle(set: &mut Interests) {
     let Some(shared) = &mut set.shared else {
         return;
     };
-    let _t = lock();
+    let locked = lock();
     let block = shared.block;
     reap(block);
-    if pids(&head(block).users) != [self_pid()] {
-        return shared.sync();
+    let arrived = shared.sync();
+    if pids(&head(block).users) == [self_pid()] {
+        take_back(set);
     }
-    shared.sync();
+    drop(locked);
+    if arrived {
+        crate::files::inotify::follow_host();
+    }
+}
+
+/// The set is of this process alone from now on. With the lock held.
+fn take_back(set: &mut Interests) {
+    let Some(shared) = &mut set.shared else {
+        return;
+    };
+    let block = shared.block;
     let mut files = std::mem::take(&mut shared.files);
     for e in entries(block) {
         match files.remove(&e.id) {
@@ -265,12 +277,14 @@ pub(super) fn settle(set: &mut Interests) {
 }
 
 impl Shared {
-    /// Opens the files registered by others since the last look.
-    fn sync(&mut self) {
+    /// Opens the files registered by others since the last look. Whether there were any.
+    fn sync(&mut self) -> bool {
+        let mut arrived = false;
         for e in entries(self.block) {
             if let Some(packet) = packet_of(&mut e.packets, self_pid())
                 && let Some(file) = scm_rights::open(packet).pop()
             {
+                arrived = true;
                 // Open here since the fork: the copy is not needed.
                 let held = if pids(&e.holders).contains(&self_pid()) {
                     Held::Own(e.fd)
@@ -282,6 +296,7 @@ impl Shared {
         }
         let all = entries(self.block);
         self.files.retain(|id, _| all.iter().any(|e| e.id == *id));
+        arrived
     }
 
     /// The registration that descriptor `fd` of this process answers to.

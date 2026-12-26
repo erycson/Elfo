@@ -118,6 +118,8 @@ All notable changes to this project are written here. The format follows
   then Windows says for an instant that the name has no file, and the program was told so.
 - `rename` over a file on disk no longer fails with `EACCES` now and then: Windows refuses to replace a file for as long
   as its own kernel has it, which may last minutes, and then the old file goes aside first.
+- A program that receives an `inotify` descriptor through a socket while it watches a volume itself no longer hangs now
+  and then: two of its threads waited for each other.
 
 ## [0.2.4] - 2026-12-25
 

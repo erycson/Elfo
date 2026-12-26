@@ -1347,5 +1347,11 @@ pub fn reached() -> bool {
 
 /// The descriptors reached by the reads of this thread.
 pub(super) fn collect() -> Vec<Fd> {
-    ARRIVED.take().into_iter().flat_map(open).collect()
+    let arrived = ARRIVED.take();
+    if arrived.is_empty() {
+        return Vec::new();
+    }
+    let all = arrived.into_iter().flat_map(open).collect();
+    super::inotify::follow_host();
+    all
 }

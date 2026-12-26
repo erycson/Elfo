@@ -418,6 +418,7 @@ impl Inotify {
         self.f
     }
 
+    /// The caller, once it has let go of the locks, calls [`follow_host`].
     pub fn receive(f: u64) -> Inotify {
         let _t = lock();
         let q = queue(f);
@@ -425,8 +426,6 @@ impl Inotify {
         count(q, 0, false);
         watches(Scope::Own);
         LOCAL.lock().expect("local inotify").push(f);
-        drop(_t);
-        follow_host();
         Inotify { f }
     }
 
@@ -1108,8 +1107,10 @@ pub fn targets() -> Vec<String> {
     names
 }
 
-/// Starts reading the volumes this process has watches in.
+/// Starts reading the volumes this process has watches in. Not with the lock held: the thread that
+/// reads them takes it while it has what this waits for.
 pub fn follow_host() {
+    debug_assert!(!common::held(), "the lock is held");
     if shared_watches().load(Ordering::Relaxed) == 0
         || LOCAL.lock().expect("local inotify").is_empty()
     {
