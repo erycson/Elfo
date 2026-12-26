@@ -54,6 +54,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A thread that a program may not make (`EAGAIN` for the limit of processes of its user) no longer takes a
+  place among the threads and the `--pids-limit` of the container for good.
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
   were always 0.
 - A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an

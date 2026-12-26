@@ -1002,6 +1002,9 @@ pub fn create(
         return -EINVAL;
     }
     let _d = enter();
+    if crate::sys::sched::may_not_fork() {
+        return -EAGAIN;
+    }
     // `--pids-limit` counts threads.
     if !tree::add_task() {
         return -EAGAIN;
@@ -1026,9 +1029,6 @@ pub fn create(
     };
     let mask = signals::mask();
     let personality = crate::sys::proc::own_personality();
-    if crate::sys::sched::may_not_fork() {
-        return -EAGAIN;
-    }
     let maker = my().map(|_| crate::sys::sched::of(index()));
     let heir = crate::ptrace::tracee::heir();
     // It has the name of its maker (`copy_process`).
