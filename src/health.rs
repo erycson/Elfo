@@ -254,6 +254,8 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_handler), 1) };
     let id = crate::status::current_id();
     let (mut wait, mut times) = (Duration::ZERO, 0u32);
+    // What a container that was stopped before its first run ends with.
+    let mut last = crate::status::KILLED;
     let mut again = false;
     loop {
         let t = Instant::now();
@@ -280,19 +282,17 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         {
             command.env("ELFO_NAME", name);
         }
-        if let Some(id) = id {
-            crate::status::unset(id, crate::status::HELD);
+        if STOPPED.load(SeqCst) {
+            return last;
         }
-        let spawned = command.spawn();
-        let code = match spawned {
-            Ok(mut c) => {
-                if let Some(id) = id {
-                    crate::status::set(id, "child", &c.id().to_string());
-                }
-                c.wait().map_or(1, |s| s.code().unwrap_or(1))
-            }
+        let Some(started) = crate::status::start_run(id, crate::status::CHILD, &mut command) else {
+            return last;
+        };
+        let code = match started {
+            Ok(mut c) => c.wait().map_or(1, |s| s.code().unwrap_or(1)),
             Err(_) => 1,
         };
+        last = code;
         let stopped =
             STOPPED.load(SeqCst) || id.is_some_and(|i| crate::status::get(i, "stopped").is_some());
         let (next, counted) = pacing.next(wait, t.elapsed(), times);

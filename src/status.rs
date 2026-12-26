@@ -635,10 +635,44 @@ pub fn resolve(name: &str) -> Option<u32> {
 /// one that holds its output.
 pub const HELD: &str = "held";
 
+/// The process that a supervisor has going (restart policy).
+pub const CHILD: &str = "child";
+
+/// What a container that was killed ends with (128 + `SIGKILL`).
+pub const KILLED: i32 = 137;
+
+/// Starts the process of a run of container `id` and records it as `key`. In one step for those
+/// that stop the container: one that is stopped starts nothing more (`None`), and whoever stops it
+/// later finds this process recorded.
+pub fn start_run(
+    id: Option<u32>,
+    key: &str,
+    command: &mut std::process::Command,
+) -> Option<std::io::Result<std::process::Child>> {
+    let Some(id) = id else {
+        return Some(command.spawn());
+    };
+    let _lock = Lock::take();
+    let mut f = read_fields(&file(id));
+    if f.contains_key("stopped") {
+        return None;
+    }
+    let child = command.spawn();
+    if let Ok(c) = &child {
+        if key == CHILD {
+            // That of the run before.
+            f.remove(HELD);
+        }
+        f.insert(key.into(), c.id().to_string());
+        write_fields(&file(id), &f);
+    }
+    Some(child)
+}
+
 /// The run a supervisor (restart policy) has going for container `id`.
 fn supervised(id: u32) -> Option<u32> {
     get(id, HELD)
-        .or_else(|| get(id, "child"))
+        .or_else(|| get(id, CHILD))
         .and_then(|c| c.parse().ok())
 }
 
@@ -738,7 +772,8 @@ pub fn stop_id(id: u32) -> i32 {
 /// record the end; that loader only if it does not leave either.
 fn kill_by_force(id: u32, loader: &Doomed) {
     let run = || supervised(id).unwrap_or(id);
-    let (first, whole) = (Doomed::take(first_process(id)), Doomed::take(run()));
+    let known = first_process(id);
+    let (first, whole) = (Doomed::take(known), Doomed::take(run()));
     // One suspended whole cannot act on it.
     if get(id, "paused").is_none_or(|suspended| suspended == "-")
         && let Some(d) = get(id, "ctl_dir")
@@ -748,6 +783,11 @@ fn kill_by_force(id: u32, loader: &Doomed) {
     }
     if alive(run()) {
         crate::layer::checkpoint(id);
+        // One that was still starting had not said which process is the container.
+        let now = first_process(id);
+        if now != known {
+            Doomed::take(now).terminate();
+        }
         first.terminate();
         wait_end(id, run(), Duration::from_secs(5));
         whole.terminate();

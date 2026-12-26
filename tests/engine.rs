@@ -3231,6 +3231,46 @@ fn without_the_sandbox_attach_is_the_same() {
     }
 }
 
+/// `rm -f` of a container whose restart policy is about to bring it back: no run begins after it.
+#[test]
+fn a_removed_container_is_not_brought_back() {
+    let (home, ctx) = (folder("home-back"), folder("ctx-back"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let beats = home.join("beats");
+    std::fs::create_dir_all(&beats).expect("create the folder");
+    let volume = format!("{}:/beats", beats.display());
+    // The first run ends at once; the next one stays, says that it is there and ignores the
+    // signal of `stop`.
+    let script = "trap '' TERM; [ -e /beats/$0.first ] || { echo > /beats/$0.first; exit 3; }; \
+                  while :; do echo > /beats/$0; /bin/busybox sleep 0.1; done";
+    let mut names = Vec::new();
+    for sandbox in ["0", "1", "2"] {
+        for delay in [0, 40, 80, 120, 160, 200] {
+            let name = format!("s{sandbox}d{delay}");
+            let run = ["run", "-d", "--restart", "always", "--name", &name];
+            let program = ["-v", &volume, "bb", "sh", "-c", script, &name];
+            let o = elfo_boxed(&home, sandbox, &[&run[..], &program].concat());
+            assert!(o.status.success(), "{}", describe(&o));
+            let first = beats.join(format!("{name}.first"));
+            let begin = std::time::Instant::now();
+            while !first.is_file() && begin.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let o = elfo(&home, &["rm", "-f", &name]);
+            assert!(o.status.success(), "{name}: {}", describe(&o));
+            let _ = std::fs::remove_file(beats.join(&name));
+            names.push(name);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    names.retain(|n| beats.join(n).exists());
+    assert_eq!(names, Vec::<String>::new(), "still running");
+    assert_eq!(text(&elfo(&home, &["ps", "-aq"])), "");
+}
+
 /// A restart policy brings the container back with an input for the next to attach.
 #[test]
 fn each_run_of_a_restart_policy_has_its_input() {

@@ -216,12 +216,14 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
     if unsafe { GetConsoleCP() } == 0 {
         command.creation_flags(DETACHED_PROCESS);
     }
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let started = crate::status::start_run(id, crate::status::HELD, &mut command);
     // It has the ends that count: with these, the output would never be over.
     drop(command);
-    if let Some(id) = id {
-        crate::status::set(id, crate::status::HELD, &child.id().to_string());
-    }
+    let Some(started) = started else {
+        tee.finish(crate::status::KILLED);
+        return Ok(crate::status::KILLED);
+    };
+    let mut child = started.map_err(|e| e.to_string())?;
     let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
     let code = crate::process::guest_exit_code(code as u32);
     tee.finish(code);
