@@ -6,6 +6,10 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
+
 ## [0.2.4] - 2026-12-25
 
 ### Added

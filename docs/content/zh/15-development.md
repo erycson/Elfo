@@ -124,14 +124,11 @@ cargo clippy --all-targets -- -D warnings
 # 1. 在 Cargo.toml 中设置版本号，然后:
 cargo update --workspace
 git commit -am "chore(release): v0.2.0"
-git push origin main
-# 2. when the ci run of this commit is green:
-gh run list --workflow ci.yml --commit (git rev-parse HEAD)
 git tag v0.2.0
-git push origin v0.2.0
+git push origin main v0.2.0
 ```
 
-每次推送到 `main` 时，GitHub Actions 也会运行整个测试套件（`.github/workflows/ci.yml`）。只有在该提交的运行为绿色之后才打标签：那里的 Windows 与你机器上的不同，而测试失败的标签不会有发布。
+每次推送到 `main` 时，GitHub Actions 也会运行整个测试套件（`.github/workflows/ci.yml`），运行在构建发布版本的那台 Windows 上；它只是参考信息，标签不会等待它。打标签之前，请先在你自己的机器上运行整个测试套件：构建失败的标签不会有发布版本，修复会放到下一个版本中。
 
 手动运行该工作流（Actions → release → Run workflow）会执行除发布以外的所有步骤；`.\scripts\release.ps1` 可在本地 `target\dist` 生成同样的文件。
 

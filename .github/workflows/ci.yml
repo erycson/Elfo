@@ -1,7 +1,7 @@
 name: ci
 
-# The whole suite on the runner that builds the releases. It publishes nothing. A tag is only
-# pushed once the run of its commit on main is green (scripts/check-release.ps1).
+# The whole suite on the runner that builds the releases. It publishes nothing. Its run is only
+# information: a tag does not wait for it.
 on:
   push:
     branches: [main, "ci/**"]
