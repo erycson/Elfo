@@ -27,7 +27,7 @@ mod lock;
 pub mod outside;
 pub use lock::{locked_bytes, mlock, mlockall, munlock, munlockall};
 
-use crate::files::{MapSrc, Source};
+use crate::files::{MapSrc, Opened, Source};
 use crate::maps::{self, Behind};
 use crate::ram::RamNode;
 use crate::rewrite::{Points, arrive};
@@ -76,7 +76,7 @@ const SYSV: &str = "/SYSV";
 /// File behind a mapping.
 enum Origin {
     Disk {
-        f: Arc<File>,
+        f: Arc<Opened>,
         /// The section of a disk file has the size the file had when it was created.
         sec: Mutex<Option<(u64, Arc<Section>)>>,
         prot: u32,
@@ -2642,7 +2642,7 @@ fn materialize(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         data[(x - a) as usize..(y - a) as usize].copy_from_slice(src);
     }
     let source = match &*m.origin {
-        Origin::Disk { f, .. } => Source::Disk(f.try_clone().map_err(|_| -ENOMEM)?),
+        Origin::Disk { f, .. } => Source::Disk(f.duplicate().map_err(|_| -ENOMEM)?),
         Origin::Ram(node) | Origin::Image { node, .. } => Source::Ram(Arc::clone(node)),
         Origin::Stubs => return Ok(()),
     };

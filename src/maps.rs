@@ -1,8 +1,7 @@
 //! `/proc/<pid>/maps`: the line of each mapping, as `fs/proc/task_mmu.c` writes it.
 
-use crate::files::{self, Source};
+use crate::files::{self, Opened, Source};
 use crate::ram::RamNode;
-use std::fs::File;
 use std::sync::Arc;
 
 /// What is behind a mapping, to tell its device and inode. It is asked with no lock of the memory
@@ -14,7 +13,7 @@ pub enum Behind {
     Name,
     /// Shared memory that is no file: the kernel says it is a removed `/dev/zero`.
     Shared(Arc<RamNode>),
-    Disk(Arc<File>),
+    Disk(Arc<Opened>),
     Ram(Arc<RamNode>),
     Copy(Arc<Source>),
 }

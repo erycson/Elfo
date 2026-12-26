@@ -11,6 +11,8 @@
 //! - Writing to disk creates the file with the node's data, mode, owner and times. Open descriptors
 //!   (`Fd::Ram`) become `Fd::File` at the same instant the process returns to the table
 //!   (`input`), with each one's position and open mode; this way the disk is the only truth.
+//! - With a cache every call that looks names up or uses a file keeps TABLE to the end
+//!   (`cached`): the swap of the descriptors never comes in the middle of one.
 //! - Lock order: TABLE, then REG, then the node's. Whoever does not hold TABLE (the cache
 //!   thread) only touches the table with `try_lock`.
 
@@ -140,7 +142,7 @@ fn can_be_born(r: &Registry, guest: &str) -> Option<(PathBuf, u64)> {
 
 /// `open` of `guest`: uses the layer node, or creates one (with `O_CREAT`) when it fits. `None`: the
 /// path belongs to the disk.
-pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<i64> {
+pub(super) fn open(guest: &str, flags: u64, perm: u32) -> Option<Result<Fd, i64>> {
     let key = norm(guest)?;
     let acc = flags & O_ACCMODE;
     volume_of(&key)?.0.cache.as_ref()?;
@@ -154,7 +156,7 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
         let mut r = reg();
         if let Some(e) = r.items.get(&key) {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                return Some(-EEXIST);
+                return Some(Err(-EEXIST));
             }
             Arc::clone(&e.no)
         } else {
@@ -164,7 +166,7 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
             let (host, limit) = can_be_born(&r, &key)?;
             let no = match RamNode::with_mode(S_IFREG | perm) {
                 Ok(no) => no,
-                Err(e) => return Some(e),
+                Err(e) => return Some(Err(e)),
             };
             // It is on its way to the disk.
             no.define_cached(true);
@@ -180,30 +182,27 @@ pub(super) fn open(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Option<
         }
     };
     if flags & O_DIRECTORY != 0 {
-        return Some(-ENOTDIR);
+        return Some(Err(-ENOTDIR));
     }
     if acc != 0
         && flags & O_TRUNC != 0
         && let Err(e) = no.set_len(0)
     {
-        return Some(e);
+        return Some(Err(e));
     }
     let pos = match Cursor::new() {
         Ok(pos) => pos,
-        Err(e) => return Some(e),
+        Err(e) => return Some(Err(e)),
     };
-    Some(install(
-        &mut t.fds,
-        Fd::Ram {
-            mark: locks::Mark::ram(no.meta.ino),
-            node: no,
-            pos,
-            readable: acc != O_WRONLY,
-            writable: acc != 0,
-            append: flags & O_APPEND != 0,
-            name: name_guest(guest),
-        },
-    ))
+    Some(Ok(Fd::Ram {
+        mark: locks::Mark::ram(no.meta.ino),
+        node: no,
+        pos,
+        readable: acc != O_WRONLY,
+        writable: acc != 0,
+        append: flags & O_APPEND != 0,
+        name: name_guest(guest),
+    }))
 }
 
 /// `unlink` of a layer file: it vanishes without ever having gone to disk.
@@ -451,7 +450,7 @@ fn adopt(t: &mut Table) {
             let _ = copy(&no, &f);
         }
         // Duplicates share the position and, on disk, the same handle.
-        let mut groups: Vec<(*const Cursor, File)> = Vec::new();
+        let mut groups: Vec<(*const Cursor, Arc<Opened>)> = Vec::new();
         for slot in t.fds.iter_mut() {
             let Some(Fd::Ram {
                 node,
@@ -470,16 +469,16 @@ fn adopt(t: &mut Table) {
             }
             let key = Arc::as_ptr(pos);
             let f = match groups.iter().find(|(c, _)| *c == key) {
-                Some((_, f)) => f.try_clone(),
+                Some((_, f)) => f.duplicate(),
                 None => {
                     let open = open_host(&host, *readable, *writable, *append).and_then(|mut f| {
                         if !*append {
                             f.seek(SeekFrom::Start(*pos.lock().expect("no error")))?;
                         }
-                        Ok(f)
+                        Ok(Opened::new(f))
                     });
                     open.and_then(|f| {
-                        let c = f.try_clone()?;
+                        let c = f.duplicate()?;
                         groups.push((key, c));
                         Ok(f)
                     })

@@ -8,7 +8,7 @@
 //! not, the object is looked for: in the temp FS by its number, on disk by its NTFS identity.
 //! What Windows renames by itself is not counted.
 
-use super::{Fd, Table, disk, is_proc, name_guest, ram_key, resolve};
+use super::{Fd, Names, Table, apart, disk, is_proc, name_guest, ram_key, resolve, with};
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::RamNode;
 use crate::ram::common;
@@ -118,7 +118,7 @@ pub(super) fn swapped_since(seen: u64) -> bool {
 }
 
 /// The inode of what `name` holds now.
-fn identity_of(t: &Table, name: &str) -> Option<(u64, Option<Arc<RamNode>>)> {
+fn identity_of(t: &Names, name: &str) -> Option<(u64, Option<Arc<RamNode>>)> {
     if let Some(key) = ram_key(t, name) {
         let node = Arc::clone(t.ram.get(&key)?.no());
         return Some((node.meta.ino, Some(node)));
@@ -129,7 +129,7 @@ fn identity_of(t: &Table, name: &str) -> Option<(u64, Option<Arc<RamNode>>)> {
 
 impl Anchor {
     /// The identity of what `name` holds, for a descriptor opened by it.
-    pub(super) fn of(t: &Table, name: &str) -> Anchor {
+    pub(super) fn of(t: &Names, name: &str) -> Anchor {
         if is_proc(name)
             || name == "/dev"
             || name.starts_with("/dev/") && ram_key(t, name).is_none()
@@ -149,7 +149,7 @@ impl Anchor {
 
     /// The same, for a name just found: ENOENT if a rename took it away since. A descriptor with
     /// no identity would stay with the name.
-    pub(super) fn found(t: &Table, name: &str) -> Result<Anchor, i64> {
+    pub(super) fn found(t: &Names, name: &str) -> Result<Anchor, i64> {
         let anchor = Anchor::of(t, name);
         let made_up = is_proc(name) || name == "/dev" || name.starts_with("/dev/");
         if anchor.ino == 0 && !made_up {
@@ -195,7 +195,7 @@ impl Anchor {
     /// Makes `name` the one the object has now. Without any, `name` stays and it is [`gone`].
     ///
     /// [`gone`]: Anchor::gone
-    pub(super) fn follow(&mut self, t: &Table, name: &mut String) {
+    pub(super) fn follow(&mut self, t: &Names, name: &mut String) {
         if self.fresh() || self.gone {
             return;
         }
@@ -220,7 +220,7 @@ impl Anchor {
     }
 
     /// `name` as it is now, without remembering it.
-    pub(super) fn current(&self, t: &Table, name: &str) -> String {
+    pub(super) fn current(&self, t: &Names, name: &str) -> String {
         let (mut anchor, mut name) = (self.clone(), name.to_string());
         anchor.follow(t, &mut name);
         name
@@ -229,7 +229,7 @@ impl Anchor {
 
 /// The file `ino` of the disk that holds `name`: in its volume, or in the root. One that was
 /// moved out of it (only Windows can do that) is as good as removed.
-fn find_disk(t: &Table, name: &str, ino: u64) -> Option<String> {
+fn find_disk(t: &Names, name: &str, ino: u64) -> Option<String> {
     let (host, mount) = super::top_of(t, name);
     let top = OpenOptions::new()
         .access_mode(0)
@@ -248,37 +248,45 @@ fn find_disk(t: &Table, name: &str, ino: u64) -> Option<String> {
     Some(name_guest(if guest.is_empty() { "/" } else { &guest }))
 }
 
-/// Brings the name of the directory, or of the `O_PATH` object, at `fd` up to date.
-pub(super) fn settle_fd(t: &mut Table, fd: u64) {
-    let Some(Some(Fd::Dir { name, anchor, .. } | Fd::Path { name, anchor, .. })) =
-        t.fds.get(fd as usize)
-    else {
-        return;
+/// The name, and what it is of, of the directory or the `O_PATH` object at `fd`; without `fd`, of
+/// the current directory.
+fn place(t: &mut Table, fd: Option<u64>) -> Option<(&mut String, &mut Anchor)> {
+    let Some(fd) = fd else {
+        return Some((&mut t.cwd, &mut t.cwd_anchor));
     };
-    if anchor.fresh() {
-        return;
-    }
-    let (mut anchor, mut name) = (anchor.clone(), name.clone());
-    anchor.follow(t, &mut name);
-    if let Some(Some(
-        Fd::Dir {
-            name: n, anchor: a, ..
-        }
-        | Fd::Path {
-            name: n, anchor: a, ..
-        },
-    )) = t.fds.get_mut(fd as usize)
-    {
-        (*n, *a) = (name, anchor);
+    match t.fds.get_mut(fd as usize)? {
+        Some(Fd::Dir { name, anchor, .. } | Fd::Path { name, anchor, .. }) => Some((name, anchor)),
+        _ => None,
     }
 }
 
-/// The same for the current directory.
-pub(super) fn settle_cwd(t: &mut Table) {
-    if t.cwd_anchor.fresh() {
+/// Brings that name up to date.
+fn settle(fd: Option<u64>) {
+    let stale = with(|t| {
+        let (name, anchor) = place(t, fd)?;
+        (!anchor.fresh() && !anchor.gone).then(|| (name.clone(), anchor.clone()))
+    });
+    let Some((mut name, mut anchor)) = stale else {
         return;
-    }
-    let (mut anchor, mut name) = (t.cwd_anchor.clone(), t.cwd.clone());
-    anchor.follow(t, &mut name);
-    (t.cwd, t.cwd_anchor) = (name, anchor);
+    };
+    let was = anchor.seen;
+    apart(|t| anchor.follow(t, &mut name));
+    with(|t| {
+        // Unless it is of something else by now, or brought up to date by another thread.
+        if let Some((n, a)) = place(t, fd)
+            && (a.ino, a.seen) == (anchor.ino, was)
+        {
+            (*n, *a) = (name, anchor);
+        }
+    });
+}
+
+/// Brings the name of the directory, or of the `O_PATH` object, at `fd` up to date.
+pub(super) fn settle_fd(fd: u64) {
+    settle(Some(fd));
+}
+
+/// The same for the current directory.
+pub(super) fn settle_cwd() {
+    settle(None);
 }

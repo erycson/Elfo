@@ -117,6 +117,81 @@ fn devices() -> impl Iterator<Item = &'static (&'static str, Dev, u64)> {
         .filter(|d| d.1 != Dev::Dxg || crate::limits::get("dxg").is_some())
 }
 
+/// A disk file as its descriptors hold it.
+pub struct Opened {
+    f: File,
+    /// Whose turn it is to use the position, which the duplicates share. Windows moves it even in
+    /// a read or a write at a given place, which then has to put it back. Taken last of all locks.
+    turn: Arc<Mutex<()>>,
+}
+
+impl std::ops::Deref for Opened {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.f
+    }
+}
+
+impl Opened {
+    fn new(f: File) -> Arc<Opened> {
+        Arc::new(Opened {
+            f,
+            turn: Arc::default(),
+        })
+    }
+
+    /// Another handle of the same open file, with the same position.
+    pub fn duplicate(&self) -> io::Result<Arc<Opened>> {
+        Ok(Arc::new(Opened {
+            f: self.f.try_clone()?,
+            turn: Arc::clone(&self.turn),
+        }))
+    }
+
+    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().expect("position mutex poisoned")
+    }
+
+    fn position(&self) -> io::Result<u64> {
+        let _turn = self.turn();
+        (&self.f).stream_position()
+    }
+
+    fn seek(&self, to: SeekFrom) -> io::Result<u64> {
+        let _turn = self.turn();
+        (&self.f).seek(to)
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let _turn = self.turn();
+        (&self.f).read(buf)
+    }
+
+    fn write(&self, data: &[u8]) -> io::Result<usize> {
+        let _turn = self.turn();
+        (&self.f).write(data)
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.in_place(|f| f.seek_read(buf, off))
+    }
+
+    fn write_at(&self, off: u64, data: &[u8]) -> io::Result<usize> {
+        self.in_place(|f| f.seek_write(data, off))
+    }
+
+    /// Runs `f`, which moves the position, and puts it back.
+    fn in_place(&self, f: impl FnOnce(&File) -> io::Result<usize>) -> io::Result<usize> {
+        let _turn = self.turn();
+        let mut file = &self.f;
+        let before = file.stream_position()?;
+        let n = f(file)?;
+        file.seek(SeekFrom::Start(before))?;
+        Ok(n)
+    }
+}
+
 pub enum Fd {
     /// End of an anonymous NT pipe. `without_wait` (O_NONBLOCK) is shared by duplicates.
     Pipe {
@@ -139,7 +214,7 @@ pub enum Fd {
     File {
         /// Before `f`: released while the handle is still valid.
         mark: locks::Mark,
-        f: File,
+        f: Arc<Opened>,
         /// Guest path (normalized) used for /proc/<pid>/fd/N.
         name: String,
         append: bool,
@@ -196,24 +271,39 @@ pub enum Fd {
 /// Contents of a RAM file. Shared by all descriptors that opened it.
 pub type Node = Arc<RamNode>;
 
-struct Table {
+/// What a name is looked up with. A call takes hold of it and goes to the disk without the table:
+/// the other threads of the process open, read and close meanwhile.
+#[derive(Clone)]
+struct Names {
     root: PathBuf,
-    fds: Vec<Option<Fd>>,
     /// Guest prefixes (normalized, e.g. "/tmp") served from RAM.
     tmpfs: Vec<String>,
     /// Temp FS, keyed by the normalized guest path.
     ram: Space,
+    /// Root of the `chroot`, as a guest path without the trailing slash ("" = no chroot). The
+    /// paths circulating inside are always the full ones; only the guest sees them without it.
+    jail: String,
+    umask: u32,
+}
+
+struct Table {
+    names: Arc<Names>,
+    fds: Vec<Option<Fd>>,
     /// Per sized `tmpfs`: bytes in use when last added up, and `ram::growth` at that moment.
     usage: BTreeMap<String, (u64, u64)>,
     cwd: String,
     /// The directory itself, which `cwd` follows through renames.
     cwd_anchor: follow::Anchor,
-    /// Root of the `chroot`, as a guest path without the trailing slash ("" = no chroot). The
-    /// paths circulating inside are always the full ones; only the guest sees them without it.
-    jail: String,
-    umask: u32,
     /// Descriptors with FD_CLOEXEC: closed on execve.
     cloexec: BTreeSet<usize>,
+}
+
+impl std::ops::Deref for Table {
+    type Target = Names;
+
+    fn deref(&self) -> &Names {
+        &self.names
+    }
 }
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
@@ -228,15 +318,17 @@ fn new_table(root: PathBuf, tmpfs: &[String]) -> Table {
             .expect("an empty temp FS");
     }
     Table {
-        root,
+        names: Arc::new(Names {
+            root,
+            tmpfs,
+            ram,
+            jail: String::new(),
+            umask: 0o022,
+        }),
         fds: vec![Some(Fd::Stdin), Some(Fd::Stdout), Some(Fd::Stderr)],
-        tmpfs,
-        ram,
         usage: BTreeMap::new(),
         cwd: "/".to_string(),
         cwd_anchor: follow::Anchor::default(),
-        jail: String::new(),
-        umask: 0o022,
         cloexec: BTreeSet::new(),
     }
 }
@@ -509,7 +601,7 @@ fn clean(guest: &str) -> Option<Cow<'_, str>> {
     Some(Cow::Owned(out))
 }
 
-impl Table {
+impl Names {
     /// The path as the guest sees it: without the `chroot` root.
     fn root_outside(&self, global: &str) -> String {
         if self.jail.is_empty() {
@@ -643,7 +735,7 @@ fn volume_ro(guest: &str) -> bool {
 }
 
 /// RAM key if `guest` is under a configured prefix; None if it is on disk.
-fn ram_key(t: &Table, guest: &str) -> Option<String> {
+fn ram_key(t: &Names, guest: &str) -> Option<String> {
     let key = clean(guest)?;
     let inside = t.tmpfs.iter().any(|pre| {
         pre == "/"
@@ -654,7 +746,7 @@ fn ram_key(t: &Table, guest: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-fn ram_is_dir(t: &Table, key: &str) -> bool {
+fn ram_is_dir(t: &Names, key: &str) -> bool {
     matches!(t.ram.get(key), Some(RamEntry::Dir(_)))
 }
 
@@ -664,7 +756,7 @@ fn mount_of(guest: &str) -> &'static str {
 }
 
 /// The folder of Windows that the mount of the disk file `guest` is, and where it is mounted.
-fn top_of(t: &Table, guest: &str) -> (PathBuf, &'static str) {
+fn top_of(t: &Names, guest: &str) -> (PathBuf, &'static str) {
     match volume_of(guest) {
         Some((v, _)) => (v.host.clone(), v.guest.as_str()),
         None => (t.root.clone(), ""),
@@ -672,7 +764,7 @@ fn top_of(t: &Table, guest: &str) -> (PathBuf, &'static str) {
 }
 
 /// Whether something is mounted below the directory `key` of the temp FS.
-fn mounted_below(t: &Table, key: &str) -> bool {
+fn mounted_below(t: &Names, key: &str) -> bool {
     let below = |p: &str| p.strip_prefix(key).is_some_and(|r| r.starts_with('/'));
     Space::mount_below(key)
         || t.tmpfs.iter().any(|p| below(p))
@@ -702,7 +794,7 @@ fn listed(entries: Vec<(String, u8)>) -> Vec<Listed> {
 }
 
 /// Direct entries of a RAM directory.
-fn ram_list(t: &Table, key: &str) -> Vec<Listed> {
+fn ram_list(t: &Names, key: &str) -> Vec<Listed> {
     let prefix = format!("{}/", key.trim_end_matches('/'));
     let mut entries = listed(points());
     for (name, entry) in t.ram.children(&prefix) {
@@ -786,6 +878,312 @@ fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     f(t)
 }
 
+/// What names are looked up with, to use without the table.
+fn names() -> Arc<Names> {
+    with(|t| Arc::clone(&t.names))
+}
+
+/// Whether a volume has the cache. What it holds of the files, new ones among them, goes with the
+/// descriptors, so the calls then keep the table to the end.
+fn cached() -> bool {
+    cache::active()
+}
+
+/// Runs `f`, which looks names up, without the table. `f` does not come back to the table.
+fn apart<T>(f: impl FnOnce(&Names) -> T) -> T {
+    looking(|t, _| f(t))
+}
+
+/// The same for an `f` that may need the table: it gets the one there is, and without one can
+/// take it for a moment.
+fn looking<T>(f: impl FnOnce(&Names, Option<&Table>) -> T) -> T {
+    if cached() {
+        with(|t| f(&t.names, Some(t)))
+    } else {
+        f(&names(), None)
+    }
+}
+
+/// Puts what `make` opened in the table. It opens without the table, as in [`apart`].
+fn installed(make: impl FnOnce(&Names) -> Result<Fd, i64>) -> i64 {
+    if cached() {
+        return with(|t| match make(&t.names) {
+            Ok(entry) => install(&mut t.fds, entry),
+            Err(e) => e,
+        });
+    }
+    match make(&names()) {
+        Ok(entry) => put(entry),
+        Err(e) => e,
+    }
+}
+
+fn put(entry: Fd) -> i64 {
+    with(|t| install(&mut t.fds, entry))
+}
+
+/// A regular file taken out of its descriptor, to be used without the table. The file stays open
+/// until this is dropped, whoever closes the descriptor meanwhile, as on Linux.
+struct Held {
+    what: Regular,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    name: String,
+    names: Arc<Names>,
+}
+
+enum Regular {
+    Disk(Arc<Opened>),
+    Ram(Node, Arc<Cursor>),
+}
+
+/// Runs `f` on the regular file of `fd`, without the table as in [`apart`]. None for anything else.
+fn on_file<T>(fd: u64, f: impl FnOnce(&Held) -> T) -> Option<T> {
+    let mut f = Some(f);
+    let mut run = |h: &Held| f.take().expect("runs once")(h);
+    let done = with(|t| {
+        let h = Held::of(t.fds.get(fd as usize)?.as_ref()?, &t.names)?;
+        Some(if cached() { Ok(run(&h)) } else { Err(h) })
+    })?;
+    Some(done.unwrap_or_else(|h| run(&h)))
+}
+
+impl Held {
+    fn of(entry: &Fd, names: &Arc<Names>) -> Option<Held> {
+        let (what, readable, writable, append, name) = match entry {
+            Fd::File {
+                f,
+                readable,
+                writable,
+                append,
+                name,
+                ..
+            } => {
+                let what = Regular::Disk(Arc::clone(f));
+                (what, readable, writable, append, name)
+            }
+            Fd::Ram {
+                node,
+                pos,
+                readable,
+                writable,
+                append,
+                name,
+                ..
+            } => {
+                let what = Regular::Ram(Arc::clone(node), Arc::clone(pos));
+                (what, readable, writable, append, name)
+            }
+            _ => return None,
+        };
+        Some(Held {
+            what,
+            readable: *readable,
+            writable: *writable,
+            append: *append,
+            name: name.clone(),
+            names: Arc::clone(names),
+        })
+    }
+
+    /// `at`: where, without moving the position. None: at the position.
+    fn read(&self, at: Option<u64>, buf: &mut [u8]) -> Result<usize, i64> {
+        if !self.readable {
+            return Err(-EBADF);
+        }
+        let n = match &self.what {
+            Regular::Disk(f) => {
+                cache_drain(&self.name)?;
+                let read = match at {
+                    Some(off) => f.read_at(off, buf),
+                    None => f.read(buf),
+                };
+                read.map_err(|e| io_errno(&e))?
+            }
+            Regular::Ram(node, pos) => {
+                let n = match at {
+                    Some(off) => node.read_checked(off, buf)?,
+                    None => ram_read(node, pos, buf)?,
+                };
+                if sized_tmpfs(&self.name).is_some() {
+                    return Ok(n);
+                }
+                n
+            }
+        };
+        disk_read(n);
+        Ok(n)
+    }
+
+    /// The same for a write. On Linux one with O_APPEND goes to the end, wherever it is asked to.
+    fn write(&self, at: Option<u64>, data: &[u8]) -> Result<usize, i64> {
+        if !self.writable {
+            return Err(-EBADF);
+        }
+        let place = at.filter(|_| !self.append);
+        match &self.what {
+            Regular::Disk(f) => {
+                disk_gate(f, self.append, at, data.len())?;
+                let cached = write_in_cache(f, &self.name, self.append, place, data);
+                let wrote = cached.unwrap_or_else(|| match place {
+                    Some(off) => f.write_at(off, data),
+                    None => f.write(data),
+                });
+                wrote.map_err(|e| io_errno(&e))
+            }
+            Regular::Ram(node, pos) => {
+                crate::limits::throttle(data.len() as u64, true);
+                if let Some(off) = place {
+                    return node.write_at(off, data);
+                }
+                if at.is_some() {
+                    return node.append(data).map(|(_, n)| n);
+                }
+                let mut p = pos.lock().expect("no error");
+                let (from, n) = if self.append {
+                    node.append(data)?
+                } else {
+                    (*p, node.write_at(*p, data)?)
+                };
+                *p = from + n as u64;
+                Ok(n)
+            }
+        }
+    }
+
+    fn resize(&self, len: u64) -> Result<(), i64> {
+        if !self.writable {
+            return Err(-EINVAL);
+        }
+        let f = match &self.what {
+            Regular::Ram(node, _) => return node.set_len(len),
+            Regular::Disk(f) => f,
+        };
+        cache_drain(&self.name)?;
+        // The append handle has no access to change the size.
+        let r = if self.append {
+            self.open_again(OpenOptions::new().write(true))
+                .and_then(|f| crate::mm::with_disk_loose(|| f.set_len(len)))
+        } else {
+            crate::mm::with_disk_loose(|| f.set_len(len))
+        };
+        r.map_err(|e| io_errno(&e))
+    }
+
+    /// The disk file by its name, with what the handle at hand does not allow.
+    fn open_again(&self, how: &OpenOptions) -> io::Result<File> {
+        how.open(self.host()?)
+    }
+
+    fn host(&self) -> io::Result<PathBuf> {
+        resolve(&self.names.root, &self.name).map_err(|_| io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn flush(&self, data_only: bool) -> Result<(), i64> {
+        match &self.what {
+            // Without write access Windows does not flush; what there is to write went out through
+            // another descriptor.
+            Regular::Disk(f) if self.writable => {
+                cache_drain(&self.name)?;
+                flush(f, data_only).map_err(|e| io_errno(&e))
+            }
+            Regular::Ram(node, _) if node.remote() != 0 => crate::nfs::client::flush_node(node),
+            _ => Ok(()),
+        }
+    }
+
+    /// `fallocate`: returns the memory of the range with `punch`; otherwise the file reaches its
+    /// end, with `grow`.
+    fn reserve(&self, punch: bool, grow: bool, off: u64, len: u64) -> Result<(), i64> {
+        if !self.writable {
+            return Err(-EBADF);
+        }
+        let end = off.saturating_add(len);
+        match &self.what {
+            Regular::Ram(node, _) if punch => node.punch(off, len),
+            Regular::Ram(node, _) if grow && end > node.size() => node.set_len(end),
+            Regular::Ram(..) => Ok(()),
+            // On disk NTFS returns the blocks (sparse file); the size does not change.
+            Regular::Disk(_) if punch => self
+                .host()
+                .and_then(|p| crate::mm::with_disk_loose(|| disk::punch(&p, off, len)))
+                .map_err(|e| io_errno(&e)),
+            Regular::Disk(f) => {
+                cache_drain(&self.name)?;
+                let size = f.metadata().map_err(|e| io_errno(&e))?.len();
+                if grow && end > size {
+                    f.set_len(end).map_err(|e| io_errno(&e))?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn seek(&self, off: i64, whence: u64) -> Result<u64, i64> {
+        match &self.what {
+            Regular::Disk(f) => {
+                let to = match whence {
+                    0 => SeekFrom::Start(off.max(0) as u64),
+                    1 => SeekFrom::Current(off),
+                    2 => {
+                        cache_drain(&self.name)?;
+                        SeekFrom::End(off)
+                    }
+                    _ => return Err(-EINVAL),
+                };
+                f.seek(to).map_err(|_| -EINVAL)
+            }
+            Regular::Ram(node, pos) => {
+                let mut p = pos.lock().expect("no error");
+                let base = match whence {
+                    0 => 0,
+                    1 => *p as i64,
+                    2 => node.size() as i64,
+                    _ => return Err(-EINVAL),
+                };
+                *p = u64::try_from(base + off).map_err(|_| -EINVAL)?;
+                Ok(*p)
+            }
+        }
+    }
+
+    /// What a mapping of it maps.
+    fn source(&self, shared: bool, writable: bool) -> Result<MapSrc, i64> {
+        if !self.readable || (shared && writable && !self.writable) {
+            return Err(-EACCES);
+        }
+        let f = match &self.what {
+            Regular::Ram(node, _) => return Ok(MapSrc::Ram(Arc::clone(node))),
+            Regular::Disk(f) => f,
+        };
+        cache_release(&self.name)?;
+        // The append handle does not work for a writable section.
+        let own = if self.append && self.writable {
+            self.open_again(OpenOptions::new().read(true).write(true))
+                .map(Opened::new)
+        } else {
+            f.duplicate()
+        };
+        own.map(MapSrc::File).map_err(|e| io_errno(&e))
+    }
+
+    /// None: its handle does not allow the query, which is left to the name.
+    fn stat(&self) -> Result<Option<Stat>, i64> {
+        Ok(match &self.what {
+            Regular::Disk(f) => {
+                cache_drain(&self.name)?;
+                disk::stat_handle(f).ok()
+            }
+            Regular::Ram(node, _) if overlay::eh(node) => Some(overlay::stat(node)),
+            Regular::Ram(node, _) => {
+                let size = node.size();
+                Some(node.meta.stat(size))
+            }
+        })
+    }
+}
+
 /// Windows also cuts dots and spaces off the end of a name ("..  " would even be ".."), so
 /// those are replaced too.
 const TRAILING: &[char] = &['.', ' '];
@@ -821,7 +1219,6 @@ fn host_name(name: &str) -> String {
         .collect()
 }
 
-/// The folder the guest sees as `/`, for [`guest_of_host`].
 /// The mount points of the NFS volumes and what each mounts.
 static NFS_SOURCES: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
 
@@ -922,11 +1319,11 @@ pub fn crosses_link(root: &Path, guest: &str, follow: bool) -> bool {
 /// Whether it is certain that `guest`, an absolute path without "..", has no link in it: then
 /// looking for one name at a time would end at the same path. `false` also when only that walk
 /// can tell.
-fn link_free(t: &Table, guest: &str, follow: bool) -> bool {
+fn link_free(t: &Names, guest: &str, follow: bool) -> bool {
     way(t, guest, follow) != Way::Unsure
 }
 
-fn way(t: &Table, guest: &str, follow: bool) -> Way {
+fn way(t: &Names, guest: &str, follow: bool) -> Way {
     if is_proc(guest) || ram_key(t, guest).is_some() {
         return Way::Unsure;
     }
@@ -952,7 +1349,7 @@ fn way(t: &Table, guest: &str, follow: bool) -> Way {
 
 /// Whether a ".." may leave the directory `dir`, already without the links of /proc and of the RAM
 /// layer, for the name above it: no link on disk leads to it.
-fn way_up(t: &Table, dir: &str) -> Way {
+fn way_up(t: &Names, dir: &str) -> Way {
     if is_proc(dir) || ram_key(t, dir).is_some() {
         Way::Clear
     } else {
@@ -962,7 +1359,7 @@ fn way_up(t: &Table, dir: &str) -> Way {
 
 /// Whether no name of the directory `dir` of the RAM layer is a link. `None`: the layer is not in
 /// RAM there, and only the disk can tell.
-fn ram_link_free(t: &Table, dir: &str) -> Option<bool> {
+fn ram_link_free(t: &Names, dir: &str) -> Option<bool> {
     let ends = dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]);
     for end in ends.filter(|&end| end != 0) {
         let key = ram_key(t, &dir[..end])?;
@@ -1474,7 +1871,7 @@ fn device_folder(guest: &str) -> Option<Vec<Listed>> {
         names.insert("ptmx".to_string(), DT_CHR);
         names.insert("pts".to_string(), DT_DIR);
         // What the container has in /dev besides the devices: shm and the links.
-        with(|t| {
+        apart(|t| {
             for p in t.ram.paths("/dev/") {
                 let name = &p["/dev/".len()..];
                 if !name.contains('/') {
@@ -1528,7 +1925,7 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             name: guest.to_string(),
         }
     };
-    Some(with(|t| install(&mut t.fds, input)))
+    Some(put(input))
 }
 
 pub fn is_dxg(fd: u64) -> bool {
@@ -1687,9 +2084,9 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
     {
         return e;
     }
-    // A FIFO waits for the other end outside the table.
+    // A FIFO waits for the other end once it is in the table.
     let mut fifo = None;
-    let r = with(|t| {
+    let r = installed(|t| {
         let perm = mode & 0o7777 & !t.umask;
         if let Some(key) = ram_key(t, guest) {
             return open_ram(t, &key, flags, perm, &mut fifo);
@@ -1697,19 +2094,16 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         // A synchronous file goes straight to disk: it is neither born in the RAM layer nor cached
         // (`resolve` writes out what is already pending).
         let sync = flags & O_DSYNC != 0 && flags & O_ACCMODE != 0;
-        if !sync && let Some(r) = overlay::open(t, guest, flags, perm) {
+        if !sync && let Some(r) = overlay::open(guest, flags, perm) {
             return r;
         }
-        let path = match resolve(&t.root, guest) {
-            Ok(p) => p,
-            Err(e) => return e,
-        };
+        let path = resolve(&t.root, guest)?;
         // The native Windows link would be followed by the open; Linux refuses with ELOOP.
         if flags & O_NOFOLLOW != 0 && disk::stat(&path).is_ok_and(|s| s.mode & S_IFMT == S_IFLNK) {
-            return -ELOOP;
+            return Err(-ELOOP);
         }
-        if sync && let Err(e) = cache_release(guest) {
-            return e;
+        if sync {
+            cache_release(guest)?;
         }
         match open_disk(&path, flags, perm) {
             Ok(f) => {
@@ -1720,33 +2114,29 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
                     return open_folder(t, guest, flags, &path, Some(&f));
                 }
                 if flags & O_DIRECTORY != 0 {
-                    return -ENOTDIR;
+                    return Err(-ENOTDIR);
                 }
                 if let Ok(st) = st
                     && st.mode & S_IFMT == S_IFIFO
                 {
                     drop(f);
-                    return open_fifo(t, st.ino, None, guest, flags, &mut fifo);
+                    return open_fifo(st.ino, None, guest, flags, &mut fifo);
                 }
-                let name = name_guest(guest);
-                install(
-                    &mut t.fds,
-                    Fd::File {
-                        mark: locks::Mark::disk(&f),
-                        f,
-                        name,
-                        append: flags & O_APPEND != 0,
-                        readable: acc != O_WRONLY,
-                        writable: acc != 0,
-                    },
-                )
+                Ok(Fd::File {
+                    mark: locks::Mark::disk(&f),
+                    f: Opened::new(f),
+                    name: name_guest(guest),
+                    append: flags & O_APPEND != 0,
+                    readable: acc != O_WRONLY,
+                    writable: acc != 0,
+                })
             }
             // To write, a directory does not open on Windows: is_dir is only queried after the
             // failure, to avoid paying an extra stat on every regular-file open.
             Err(e) if e.kind() != io::ErrorKind::NotFound && crate::hostfs::is_dir(&path) => {
                 open_folder(t, guest, flags, &path, None)
             }
-            Err(e) => io_errno(&e),
+            Err(e) => Err(io_errno(&e)),
         }
     });
     if let Some((o, gens)) = fifo
@@ -1757,42 +2147,38 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         return e;
     }
     match etc::generated(guest) {
-        Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => with(|t| {
-            install(
-                &mut t.fds,
-                Fd::Mem {
-                    data,
-                    pos: 0,
-                    name: name_guest(guest),
-                },
-            )
+        Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => put(Fd::Mem {
+            data,
+            pos: 0,
+            name: name_guest(guest),
         }),
         _ => r,
     }
 }
 
-/// Installs a descriptor of the directory `guest`, at `path` on disk; `open`: its handle, if it
-/// opened to read.
-fn open_folder(t: &mut Table, guest: &str, flags: u64, path: &Path, open: Option<&File>) -> i64 {
+/// A descriptor of the directory `guest`, at `path` on disk; `open`: its handle, if it opened to
+/// read.
+fn open_folder(
+    t: &Names,
+    guest: &str,
+    flags: u64,
+    path: &Path,
+    open: Option<&File>,
+) -> Result<Fd, i64> {
     if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-        return -EEXIST;
+        return Err(-EEXIST);
     }
     if flags & O_ACCMODE != 0 || flags & O_CREAT != 0 {
-        return -EISDIR;
+        return Err(-EISDIR);
     }
     let name = name_guest(guest);
-    let anchor = match follow::Anchor::found(t, &name) {
-        Ok(anchor) => anchor,
-        Err(e) => return e,
-    };
+    let anchor = follow::Anchor::found(t, &name)?;
     let read = Seen {
         time: disk::listing_time(path),
         ..Seen::after(follow::changes())
     };
-    match list_dir(t, guest, path, open) {
-        Ok(entries) => install(&mut t.fds, folder(name, entries, read, anchor)),
-        Err(e) => io_errno(&e),
-    }
+    let entries = list_dir(t, guest, path, open).map_err(|e| io_errno(&e))?;
+    Ok(folder(name, entries, read, anchor))
 }
 
 /// O_TMPFILE: a file no name leads to, gone with its last descriptor unless `linkat` names it.
@@ -1802,7 +2188,7 @@ fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
     if acc == 0 || flags & O_CREAT != 0 {
         return Some(-EINVAL);
     }
-    let in_memory = with(|t| ram_key(t, guest));
+    let in_memory = apart(|t| ram_key(t, guest));
     if in_memory
         .as_deref()
         .is_some_and(crate::nfs::client::is_remote)
@@ -1816,38 +2202,37 @@ fn open_unnamed(guest: &str, flags: u64, mode: u32) -> Option<i64> {
         S_IFLNK => Err(-ELOOP),
         _ => Err(-ENOTDIR),
     });
-    let opened = made.and_then(|()| {
-        with(|t| {
-            if in_memory.is_none() {
-                return open_unnamed_disk(t, guest, flags, mode & 0o7777 & !t.umask);
-            }
-            let key = ram_key(t, guest).ok_or(-ENOENT)?;
-            let _step = ops::step(t, &key)?;
-            t.ram.look(&key).ok_or(-ENOENT)?;
-            let node = t
-                .ram
-                .node(&inside(&key, "#"), S_IFREG | mode & 0o7777 & !t.umask)?;
-            node.meta.change(|a| a.nlink = 0);
-            node.define_unnamed(flags & O_EXCL == 0);
-            let entry = Fd::Ram {
-                mark: locks::Mark::ram(node.meta.ino),
-                pos: node.cursor()?,
-                readable: acc != O_WRONLY,
-                writable: true,
-                append: flags & O_APPEND != 0,
-                name: inside(&key, &format!("#{}", node.meta.ino)),
-                node,
-            };
-            Ok(install(&mut t.fds, entry))
+    if let Err(e) = made {
+        return Some(e);
+    }
+    Some(installed(|t| {
+        if in_memory.is_none() {
+            return open_unnamed_disk(t, guest, flags, mode & 0o7777 & !t.umask);
+        }
+        let key = ram_key(t, guest).ok_or(-ENOENT)?;
+        let _step = ops::step(t, &key)?;
+        t.ram.look(&key).ok_or(-ENOENT)?;
+        let node = t
+            .ram
+            .node(&inside(&key, "#"), S_IFREG | mode & 0o7777 & !t.umask)?;
+        node.meta.change(|a| a.nlink = 0);
+        node.define_unnamed(flags & O_EXCL == 0);
+        Ok(Fd::Ram {
+            mark: locks::Mark::ram(node.meta.ino),
+            pos: node.cursor()?,
+            readable: acc != O_WRONLY,
+            writable: true,
+            append: flags & O_APPEND != 0,
+            name: inside(&key, &format!("#{}", node.meta.ino)),
+            node,
         })
-    });
-    Some(opened.unwrap_or_else(|e| e))
+    }))
 }
 
 /// The same on disk. Windows has no file without a name: it is one at the top of the volume that
 /// the guest is not shown, which Windows itself removes once nobody has it open, however the
 /// processes ended.
-fn open_unnamed_disk(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Result<i64, i64> {
+fn open_unnamed_disk(t: &Names, guest: &str, flags: u64, perm: u32) -> Result<Fd, i64> {
     let error = |e: io::Error| io_errno(&e);
     resolve(&t.root, guest)?;
     let what = disk::Use::Write {
@@ -1864,15 +2249,14 @@ fn open_unnamed_disk(t: &mut Table, guest: &str, flags: u64, perm: u32) -> Resul
     let (uid, gid) = (crate::cred::fsuid(), crate::cred::fsgid());
     disk::write_attributes(&place, &f, S_IFREG | perm, uid, gid).map_err(error)?;
     let ino = disk::stat_handle(&f).map_err(error)?.ino;
-    let entry = Fd::File {
+    Ok(Fd::File {
         mark: locks::Mark::disk(&f),
-        f,
+        f: Opened::new(f),
         name: format!("{}/#{ino}", name_guest(guest).trim_end_matches('/')),
         append: flags & O_APPEND != 0,
         readable: flags & O_ACCMODE != O_WRONLY,
         writable: true,
-    };
-    Ok(install(&mut t.fds, entry))
+    })
 }
 
 /// O_PATH: needs no permission on the file itself, only the search of its folders. None for a
@@ -1895,17 +2279,14 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
             let name = name_guest(guest);
             let flags = flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW);
             let cred = crate::cred::stamp();
-            Some(with(|t| {
+            Some(installed(|t| {
                 let anchor = follow::Anchor::of(t, &name);
-                install(
-                    &mut t.fds,
-                    Fd::Path {
-                        name,
-                        flags,
-                        cred,
-                        anchor,
-                    },
-                )
+                Ok(Fd::Path {
+                    name,
+                    flags,
+                    cred,
+                    anchor,
+                })
             }))
         }
     }
@@ -1913,12 +2294,10 @@ fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
 
 /// Guest path behind an O_PATH descriptor of kind `Fd::Path`.
 pub fn path_only(fd: u64) -> Option<String> {
-    with(|t| {
-        follow::settle_fd(t, fd);
-        match t.fds.get(fd as usize) {
-            Some(Some(Fd::Path { name, .. })) => Some(name.clone()),
-            _ => None,
-        }
+    follow::settle_fd(fd);
+    with(|t| match t.fds.get(fd as usize) {
+        Some(Some(Fd::Path { name, .. })) => Some(name.clone()),
+        _ => None,
     })
 }
 
@@ -2049,34 +2428,28 @@ fn open_existing(path: &Path, flags: u64) -> io::Result<File> {
     crate::mm::with_disk_loose(|| o.open(path))
 }
 
-/// Open of a RAM path (see `ram_key`).
-/// Installs a FIFO descriptor; the caller waits for the other end after releasing the table.
+/// A FIFO descriptor; the caller waits for the other end once it is in the table.
 fn open_fifo(
-    t: &mut Table,
     key: u64,
     no: Option<Node>,
     name: &str,
     flags: u64,
     wait: &mut Option<(Arc<Object>, [u64; 2])>,
-) -> i64 {
-    match Object::fifo(
+) -> Result<Fd, i64> {
+    let (o, gens) = Object::fifo(
         key,
         no,
         name.to_string(),
         flags & O_ACCMODE,
         flags & O_NONBLOCK != 0,
-    ) {
-        Ok((o, gens)) => {
-            *wait = Some((Arc::clone(&o), gens));
-            install(&mut t.fds, Fd::Object(o))
-        }
-        Err(e) => e,
-    }
+    )?;
+    *wait = Some((Arc::clone(&o), gens));
+    Ok(Fd::Object(o))
 }
 
 /// Creates the file of a RAM path that had none; EEXIST if another process was first.
 /// On a server the look and the creation are not one step.
-fn create_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> Result<Arc<RamNode>, i64> {
+fn create_ram(t: &Names, key: &str, flags: u64, perm: u32) -> Result<Arc<RamNode>, i64> {
     ops::require_parent(t, key)?;
     if flags & O_CREAT == 0 {
         return Err(-ENOENT);
@@ -2094,46 +2467,42 @@ fn create_ram(t: &mut Table, key: &str, flags: u64, perm: u32) -> Result<Arc<Ram
     Ok(n)
 }
 
+/// Open of a RAM path (see `ram_key`).
 fn open_ram(
-    t: &mut Table,
+    t: &Names,
     key: &str,
     flags: u64,
     perm: u32,
     fifo: &mut Option<(Arc<Object>, [u64; 2])>,
-) -> i64 {
+) -> Result<Fd, i64> {
     let acc = flags & O_ACCMODE;
     let writing = acc != 0;
-    let step = match ops::step(t, key) {
-        Ok(step) => step,
-        Err(e) => return e,
-    };
+    let step = ops::step(t, key)?;
     let (mut found, mut made) = (t.ram.get(key), None);
     while found.is_none() && made.is_none() {
         match create_ram(t, key, flags, perm) {
             Ok(n) => made = Some(n),
             // Another process created it in between.
             Err(e) if e == -EEXIST && flags & O_EXCL == 0 => found = t.ram.get(key),
-            Err(e) => return e,
+            Err(e) => return Err(e),
         }
     }
     let node = match found {
         Some(e) => {
             if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                return -EEXIST;
+                return Err(-EEXIST);
             }
             match e {
-                RamEntry::Link(..) => return -ELOOP,
+                RamEntry::Link(..) => return Err(-ELOOP),
                 RamEntry::Dir(_) => {
                     if writing || flags & O_CREAT != 0 {
-                        return -EISDIR;
+                        return Err(-EISDIR);
                     }
                     let changes = follow::changes();
                     let entries = ram_list(t, key);
                     let anchor = follow::Anchor::of(t, key);
-                    return install(
-                        &mut t.fds,
-                        folder(key.to_string(), entries, Seen::after(changes), anchor),
-                    );
+                    let read = Seen::after(changes);
+                    return Ok(folder(key.to_string(), entries, read, anchor));
                 }
                 RamEntry::File(n) => n,
             }
@@ -2143,51 +2512,37 @@ fn open_ram(
     // From here on it is the file, whatever becomes of the name.
     drop(step);
     if flags & O_DIRECTORY != 0 {
-        return -ENOTDIR;
+        return Err(-ENOTDIR);
     }
     if node.meta.stat(0).mode & S_IFMT == S_IFIFO {
         let id = identity(key, node.meta.ino);
-        return open_fifo(t, id, Some(Arc::clone(&node)), key, flags, fifo);
+        return open_fifo(id, Some(Arc::clone(&node)), key, flags, fifo);
     }
-    if writing
-        && flags & O_TRUNC != 0
-        && let Err(e) = node.set_len(0)
-    {
-        return e;
+    if writing && flags & O_TRUNC != 0 {
+        node.set_len(0)?;
     }
-    let pos = match node.cursor() {
-        Ok(pos) => pos,
-        Err(e) => return e,
-    };
-    install(
-        &mut t.fds,
-        Fd::Ram {
-            mark: locks::Mark::ram(node.meta.ino),
-            pos,
-            node,
-            readable: acc != O_WRONLY,
-            writable: writing,
-            append: flags & O_APPEND != 0,
-            name: key.to_string(),
-        },
-    )
+    Ok(Fd::Ram {
+        mark: locks::Mark::ram(node.meta.ino),
+        pos: node.cursor()?,
+        node,
+        readable: acc != O_WRONLY,
+        writable: writing,
+        append: flags & O_APPEND != 0,
+        name: key.to_string(),
+    })
 }
 
 /// Reads from a RAM file starting at `*pos` and advances the cursor.
-fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> i64 {
+fn ram_read(node: &Node, pos: &Cursor, buf: &mut [u8]) -> Result<usize, i64> {
     let mut p = pos.lock().expect("no error");
-    match node.read_checked(*p, buf) {
-        Ok(n) => {
-            *p += n as u64;
-            n as i64
-        }
-        Err(e) => e,
-    }
+    let n = node.read_checked(*p, buf)?;
+    *p += n as u64;
+    Ok(n)
 }
 
 /// Lists a disk directory with "." and ".." first (like Linux), then by name. The
 /// virtual mount points appear even if they do not exist on disk.
-fn list_dir(t: &Table, guest: &str, path: &Path, open: Option<&File>) -> io::Result<Vec<Listed>> {
+fn list_dir(t: &Names, guest: &str, path: &Path, open: Option<&File>) -> io::Result<Vec<Listed>> {
     // New files that exist only in RAM must show up.
     overlay::before_dir(path).map_err(|_| io::Error::other("overlay layer"))?;
     cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
@@ -2279,7 +2634,7 @@ fn read_again(fd: u64) -> Result<(), i64> {
     // The name now and when it was read, if it has to be again; with a time, only if it is not
     // the one on disk.
     let to_read = |changes| {
-        with(|t| follow::settle_fd(t, fd));
+        follow::settle_fd(fd);
         let found = with_fd(fd, |entry| match entry {
             Fd::Dir { anchor, .. } if anchor.gone() => None,
             Fd::Dir {
@@ -2337,7 +2692,7 @@ fn time_of(name: &str) -> i64 {
     if is_proc(name) || name.starts_with("/dev") {
         return 0;
     }
-    with(|t| match resolve(&t.root, name) {
+    apart(|t| match resolve(&t.root, name) {
         Ok(path) if ram_key(t, name).is_none() => disk::listing_time(&path),
         _ => 0,
     })
@@ -2354,7 +2709,7 @@ fn list_name(name: &str) -> Result<Vec<Listed>, i64> {
     if let Some(entries) = device_folder(name) {
         return Ok(entries);
     }
-    with(|t| {
+    apart(|t| {
         if let Some(key) = ram_key(t, name) {
             return Ok(ram_list(t, &key));
         }
@@ -3217,6 +3572,9 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 }
 
 fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
+    if let Some(r) = on_file(fd, |h| h.read(None, buf)) {
+        return r.map_or_else(|e| e, |n| n as i64);
+    }
     let signals_of = with_fd(fd, |e| match e {
         Fd::Signals(m, n) => Some((Arc::clone(m), n.load(Ordering::Relaxed))),
         _ => None,
@@ -3249,39 +3607,11 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
         _ => {}
     }
     with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            readable: true,
-            ..
-        } => match cache_drain(name) {
-            Err(e) => e,
-            Ok(()) => f.read(buf).map_or_else(
-                |e| io_errno(&e),
-                |n| {
-                    disk_read(n);
-                    n as i64
-                },
-            ),
-        },
         Fd::Mem { data, pos, .. } => {
             let n = buf.len().min(data.len().saturating_sub(*pos));
             buf[..n].copy_from_slice(&data[*pos..*pos + n]);
             *pos += n;
             n as i64
-        }
-        Fd::Ram {
-            node,
-            pos,
-            readable: true,
-            name,
-            ..
-        } => {
-            let n = ram_read(node, pos, buf);
-            if sized_tmpfs(name).is_none() {
-                disk_read(n.max(0) as usize);
-            }
-            n
         }
         Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
         Fd::Dir { mark, .. } if !mark.path() => -EISDIR,
@@ -3350,6 +3680,9 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     if let Err(e) = ram_gate(fd, None, data.len()) {
         return e;
     }
+    if let Some(r) = on_file(fd, |h| h.write(None, data)) {
+        return r.map_or_else(|e| e, |n| n as i64);
+    }
     if let Some(o) = object(fd) {
         return o.write(data);
     }
@@ -3377,43 +3710,6 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
         return procfs::set_comm(&name, data);
     }
     with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            append,
-            writable: true,
-            ..
-        } => {
-            if let Err(e) = disk_gate(f, *append, None, data.len()) {
-                return e;
-            }
-            match write_in_cache(f, name, *append, None, data) {
-                Some(r) => r.map_or_else(|e| io_errno(&e), |n| n as i64),
-                None => f.write(data).map_or_else(|e| io_errno(&e), |n| n as i64),
-            }
-        }
-        Fd::Ram {
-            node,
-            pos,
-            writable: true,
-            append,
-            ..
-        } => {
-            let mut p = pos.lock().expect("no error");
-            crate::limits::throttle(data.len() as u64, true);
-            let wrote = if *append {
-                node.append(data)
-            } else {
-                node.write_at(*p, data).map(|n| (*p, n))
-            };
-            match wrote {
-                Ok((at, n)) => {
-                    *p = at + n as u64;
-                    n as i64
-                }
-                Err(e) => e,
-            }
-        }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()).map_or_else(|e| e, |n| n as i64),
         Fd::Mem { name, .. } if name.starts_with("/proc/sys/") => {
             let key = name.trim_start_matches("/proc/sys/").replace('/', ".");
@@ -3469,42 +3765,10 @@ pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 
 fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     ram_gate(fd, Some(off), data.len())?;
+    if let Some(r) = on_file(fd, |h| h.write(Some(off), data)) {
+        return r;
+    }
     with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            writable: true,
-            append,
-            ..
-        } => {
-            disk_gate(f, *append, Some(off), data.len())?;
-            if let Some(r) = write_in_cache(f, name, *append, (!*append).then_some(off), data) {
-                return r.map_err(|e| io_errno(&e));
-            }
-            // On Linux, pwrite with O_APPEND appends at the end.
-            if *append {
-                f.write(data).map_err(|e| io_errno(&e))
-            } else {
-                // seek_write moves the file's cursor; pwrite must not move it.
-                let before = f.stream_position().map_err(|e| io_errno(&e))?;
-                let n = f.seek_write(data, off).map_err(|e| io_errno(&e))?;
-                f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
-                Ok(n)
-            }
-        }
-        Fd::Ram {
-            node,
-            writable: true,
-            append,
-            ..
-        } => {
-            crate::limits::throttle(data.len() as u64, true);
-            if *append {
-                node.append(data).map(|(_, n)| n)
-            } else {
-                node.write_at(off, data)
-            }
-        }
         Fd::Dev { dev, .. } => write_device(*dev, data.len()),
         _ => Err(-EBADF),
     })?
@@ -3521,37 +3785,10 @@ pub fn truncate(fd: u64, len: u64) -> i64 {
 }
 
 fn truncate_fd(fd: u64, len: u64) -> i64 {
-    let root = with(|t| t.root.clone());
-    with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            writable: true,
-            append,
-            ..
-        } => {
-            if let Err(e) = cache_drain(name) {
-                return e;
-            }
-            // The append handle has no access to change the size.
-            let r = if *append {
-                resolve(&root, name)
-                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-                    .and_then(|p| OpenOptions::new().write(true).open(p))
-                    .and_then(|f| crate::mm::with_disk_loose(|| f.set_len(len)))
-            } else {
-                crate::mm::with_disk_loose(|| f.set_len(len))
-            };
-            r.map_or_else(|e| io_errno(&e), |()| 0)
-        }
-        Fd::Ram {
-            node,
-            writable: true,
-            ..
-        } => node.set_len(len).map_or_else(|e| e, |()| 0),
-        _ => -EINVAL,
-    })
-    .unwrap_or_else(|e| e)
+    let resized = on_file(fd, |h| h.resize(len));
+    // Anything else has no size to change.
+    let none = || with_fd(fd, |_| ()).and(Err(-EINVAL));
+    resized.unwrap_or_else(none).map_or_else(|e| e, |()| 0)
 }
 
 /// `FLUSH_FLAGS_FILE_DATA_SYNC_ONLY`: the data and the metadata needed to read it back, then the
@@ -3596,22 +3833,12 @@ pub fn fsync(fd: u64, data_only: bool) -> i64 {
     if let Err(e) = overlay::ensure(fd) {
         return e;
     }
+    if let Some(r) = on_file(fd, |h| h.flush(data_only)) {
+        return r.map_or_else(|e| e, |()| 0);
+    }
     with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            writable: true,
-            ..
-        } => match cache_drain(name) {
-            Err(e) => e,
-            Ok(()) => flush(f, data_only).map_or_else(|e| io_errno(&e), |()| 0),
-        },
-        // Without write access Windows does not flush; what there is to write went out through another
-        // descriptor. RAM and devices have nothing to persist.
-        Fd::Ram { node, .. } if node.remote() != 0 => {
-            crate::nfs::client::flush_node(node).map_or_else(|e| e, |()| 0)
-        }
-        Fd::File { .. } | Fd::Ram { .. } | Fd::Dir { .. } | Fd::Dev { .. } => 0,
+        // They have nothing to persist.
+        Fd::Dir { .. } | Fd::Dev { .. } => 0,
         _ => -EINVAL,
     })
     .unwrap_or_else(|e| e)
@@ -3637,47 +3864,9 @@ pub fn fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64 {
     if !(punch || mode == 0 || mode == FALLOC_KEEP_SIZE) {
         return -EOPNOTSUPP;
     }
-    let end = off.saturating_add(len);
-    let root = with(|t| t.root.clone());
-    with_fd(fd, |entry| match entry {
-        Fd::Ram {
-            node,
-            writable: true,
-            ..
-        } => {
-            let r = if punch {
-                node.punch(off, len)
-            } else if mode == 0 && end > node.size() {
-                node.set_len(end)
-            } else {
-                Ok(())
-            };
-            r.map_or_else(|e| e, |()| 0)
-        }
-        // On disk NTFS returns the blocks (sparse file); the size does not change.
-        Fd::File {
-            name,
-            writable: true,
-            ..
-        } if punch => resolve(&root, name)
-            .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-            .and_then(|p| crate::mm::with_disk_loose(|| disk::punch(&p, off, len)))
-            .map_or_else(|e| io_errno(&e), |()| 0),
-        Fd::File {
-            f,
-            name,
-            writable: true,
-            ..
-        } => match cache_drain(name).and_then(|()| f.metadata().map_err(|e| io_errno(&e))) {
-            Ok(m) if mode == 0 && end > m.len() => {
-                f.set_len(end).map_or_else(|e| io_errno(&e), |()| 0)
-            }
-            Ok(_) => 0,
-            Err(e) => e,
-        },
-        _ => -EBADF,
-    })
-    .unwrap_or_else(|e| e)
+    on_file(fd, |h| h.reserve(punch, mode == 0, off, len))
+        .unwrap_or(Err(-EBADF))
+        .map_or_else(|e| e, |()| 0)
 }
 
 /// Normalized guest name (without "." or repeated slashes), for /proc/<pid>/fd.
@@ -3712,23 +3901,20 @@ fn name_of(e: &Fd) -> String {
 
 /// Guest name of descriptor `n`; None if it is not open.
 pub fn fd_guest_name(n: u64) -> Option<String> {
-    with(|t| {
-        follow::settle_fd(t, n);
-        match t.fds.get(n as usize) {
-            Some(Some(Fd::Dir { name, anchor, .. })) if anchor.gone() => {
-                Some(format!("{} (deleted)", t.root_outside(name)))
-            }
-            Some(Some(Fd::Ram { name, node, .. })) if node.meta.attr().nlink == 0 => {
-                Some(format!("{} (deleted)", t.root_outside(name)))
-            }
-            Some(Some(Fd::File { name, f, .. }))
-                if disk::stat_handle(f).is_ok_and(|s| s.nlink == 0) =>
-            {
-                Some(format!("{} (deleted)", t.root_outside(name)))
-            }
-            Some(Some(e)) => Some(t.root_outside(&name_of(e))),
-            _ => None,
+    follow::settle_fd(n);
+    let gone = on_file(n, |h| match &h.what {
+        Regular::Disk(f) => disk::stat_handle(f).is_ok_and(|s| s.nlink == 0),
+        Regular::Ram(node, _) => node.meta.attr().nlink == 0,
+    }) == Some(true);
+    with(|t| match t.fds.get(n as usize) {
+        Some(Some(Fd::Dir { name, anchor, .. })) if anchor.gone() => {
+            Some(format!("{} (deleted)", t.root_outside(name)))
         }
+        Some(Some(Fd::File { name, .. } | Fd::Ram { name, .. })) if gone => {
+            Some(format!("{} (deleted)", t.root_outside(name)))
+        }
+        Some(Some(e)) => Some(t.root_outside(&name_of(e))),
+        _ => None,
     })
 }
 
@@ -3839,7 +4025,7 @@ fn used_under(root: &str) -> u64 {
 }
 
 fn sum_under(root: &str, bytes: impl Fn(&Arc<RamNode>) -> u64) -> u64 {
-    with(|t| {
+    apart(|t| {
         t.ram
             .paths(&format!("{root}/"))
             .iter()
@@ -3951,12 +4137,12 @@ pub fn tell_files(last: bool) {
 }
 
 /// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.
-fn disk_gate(f: &mut File, append: bool, off: Option<u64>, len: usize) -> Result<(), i64> {
+fn disk_gate(f: &Opened, append: bool, off: Option<u64>, len: usize) -> Result<(), i64> {
     if crate::limits::fsize() != crate::limits::INFINITY {
         let at = match off {
             Some(o) => o,
             None if append => f.metadata().map_or(0, |m| m.len()),
-            None => f.stream_position().unwrap_or(0),
+            None => f.position().unwrap_or(0),
         };
         if at + len as u64 > crate::limits::fsize() {
             return Err(-EFBIG);
@@ -4067,11 +4253,9 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
         // Reopening an O_PATH descriptor opens what it names; a link cannot be opened.
         Some(procfs::Entry::Fd(n)) if flags & O_PATH == 0 && is_path(n) => {
-            let name = with(|t| {
-                follow::settle_fd(t, n);
-                t.fds.get(n as usize).and_then(Option::as_ref).map(name_of)
-            })
-            .unwrap_or_default();
+            follow::settle_fd(n);
+            let name = with(|t| t.fds.get(n as usize).and_then(Option::as_ref).map(name_of))
+                .unwrap_or_default();
             match ops::stat_guest(&name) {
                 Ok(s) if s.mode & S_IFMT == S_IFLNK => -ELOOP,
                 Ok(_) => open_mode(&name, flags, 0),
@@ -4121,7 +4305,7 @@ fn reopen(n: u64, flags: u64) -> i64 {
             append: flags & O_APPEND != 0,
             name,
         };
-        return with(|t| install(&mut t.fds, entry));
+        return put(entry);
     }
     let named = with(|t| match t.fds.get(n as usize) {
         Some(Some(e @ (Fd::File { .. } | Fd::Ram { .. }))) => Some(name_of(e)),
@@ -4150,20 +4334,21 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     enum Where {
         Ready(Stat),
         Path(String),
-        Error(i64),
+        Again,
     }
-    with(|t| follow::settle_fd(t, fd));
+    if let Some((stat, name)) = on_file(fd, |h| (h.stat(), h.name.clone())) {
+        let Some(s) = stat? else {
+            return ops::stat_guest(&name);
+        };
+        return Ok(match mounts::dev(&name) {
+            0 => s,
+            dev => Stat { dev, ..s },
+        });
+    }
+    follow::settle_fd(fd);
     let location = with_fd(fd, |entry| match entry {
-        // A file open only for writing may not allow the query through its own handle.
-        Fd::File { f, name, .. } => match cache_drain(name) {
-            Err(e) => Where::Error(e),
-            Ok(()) => disk::stat_handle(f).map_or_else(|_| Where::Path(name.clone()), Where::Ready),
-        },
-        Fd::Ram { node, .. } if overlay::eh(node) => Where::Ready(overlay::stat(node)),
-        Fd::Ram { node, .. } => {
-            let size = node.size();
-            Where::Ready(node.meta.stat(size))
-        }
+        // Another thread put a file there since.
+        Fd::File { .. } | Fd::Ram { .. } => Where::Again,
         Fd::Mem { data, name, .. } => {
             let (mode, uid, gid) = procfs::permission(name).unwrap_or((0o444, 0, 0));
             Where::Ready(Stat {
@@ -4211,9 +4396,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
     let mut dev = 0;
     let _ = with_fd(fd, |entry| {
         match entry {
-            Fd::File { .. } | Fd::Ram { .. } | Fd::Mem { .. } => {
-                dev = mounts::dev(name_of(entry).as_ref());
-            }
+            Fd::Mem { name, .. } => dev = mounts::dev(name),
             // The same device `stat` of the name gives: `ttyname` compares the two.
             Fd::Pty(p) if p.master => dev = mounts::dev("/dev/ptmx"),
             Fd::Pty(_) => dev = mounts::dev("/dev/pts/0"),
@@ -4224,7 +4407,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Where::Ready(s) if dev != 0 => Ok(Stat { dev, ..s }),
         Where::Ready(s) => Ok(s),
         Where::Path(c) => ops::stat_guest(&c),
-        Where::Error(e) => Err(e),
+        Where::Again => fstat(fd),
     }
 }
 
@@ -4401,10 +4584,7 @@ fn request_of(e: &Fd, f: &Flock, ofd: bool, query: bool) -> Result<locks::Reques
     }
     let base = match (f.from_where, e) {
         (0, _) => 0,
-        (1, Fd::File { f: file, .. }) => {
-            let mut file = file;
-            file.stream_position().map_err(|e| io_errno(&e))? as i64
-        }
+        (1, Fd::File { f: file, .. }) => file.position().map_err(|e| io_errno(&e))? as i64,
         (1, Fd::Ram { pos, .. }) => *pos.lock().expect("no error") as i64,
         (2, Fd::File { f: file, .. }) => file.metadata().map_err(|e| io_errno(&e))?.len() as i64,
         (2, Fd::Ram { node, .. }) => node.size() as i64,
@@ -4473,7 +4653,7 @@ pub fn query_registry(fd: u64, f: &mut Flock, ofd: bool) -> i64 {
 /// Source of a file mapping: NT section of the file itself, or the temp FS node.
 #[derive(Clone)]
 pub enum MapSrc {
-    File(Arc<File>),
+    File(Arc<Opened>),
     Ram(Arc<RamNode>),
 }
 
@@ -4481,45 +4661,10 @@ pub enum MapSrc {
 /// stays valid after `close` (`shared && writable` requires write access, as on Linux: EACCES).
 pub fn map_source(fd: u64, shared: bool, writable: bool) -> Result<MapSrc, i64> {
     overlay::ensure(fd)?;
-    let root = with(|t| t.root.clone());
-    with_fd(fd, |entry| match entry {
-        e if path_fd(e) => Err(-EBADF),
-        Fd::File {
-            f,
-            readable,
-            writable: can,
-            append,
-            name,
-            ..
-        } => {
-            if !*readable || (shared && writable && !*can) {
-                return Err(-EACCES);
-            }
-            cache_release(name)?;
-            // The append handle does not work for a writable section.
-            let own = if *append && *can {
-                resolve(&root, name)
-                    .map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied))
-                    .and_then(|p| OpenOptions::new().read(true).write(true).open(p))
-            } else {
-                f.try_clone()
-            };
-            own.map(|f| MapSrc::File(Arc::new(f)))
-                .map_err(|e| io_errno(&e))
-        }
-        Fd::Ram {
-            node,
-            readable,
-            writable: can,
-            ..
-        } => {
-            if !*readable || (shared && writable && !*can) {
-                return Err(-EACCES);
-            }
-            Ok(MapSrc::Ram(Arc::clone(node)))
-        }
-        _ => Err(-EBADF),
-    })?
+    if is_path(fd) {
+        return Err(-EBADF);
+    }
+    on_file(fd, |h| h.source(shared, writable)).unwrap_or(Err(-EBADF))
 }
 
 /// `MADV_REMOVE` on a disk file: returns the blocks of the range, which then reads as zeros.
@@ -4536,7 +4681,7 @@ pub fn punch_mapped(f: &File, off: u64, n: u64) -> Result<(), i64> {
 /// Where a private copy of a file came from. Valid after the descriptor's `close`, like the
 /// mapping on Linux, which holds the file.
 pub enum Source {
-    Disk(File),
+    Disk(Arc<Opened>),
     Ram(Arc<RamNode>),
     Generated(Vec<u8>),
 }
@@ -4548,16 +4693,7 @@ impl Source {
         while done < buf.len() {
             let pos = off + done as u64;
             let n = match self {
-                Source::Disk(f) => {
-                    // The cursor is the same as the duplicated descriptor's: puts it back where it was.
-                    let mut f = f;
-                    let before = f.stream_position().map_err(|e| io_errno(&e))?;
-                    let n = f
-                        .seek_read(&mut buf[done..], pos)
-                        .map_err(|e| io_errno(&e))?;
-                    f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
-                    n
-                }
+                Source::Disk(f) => f.read_at(pos, &mut buf[done..]).map_err(|e| io_errno(&e))?,
                 Source::Ram(node) => node.read_checked(pos, &mut buf[done..])?,
                 Source::Generated(data) => {
                     let start = (pos as usize).min(data.len());
@@ -4577,21 +4713,18 @@ impl Source {
 
 /// Read source of a descriptor, for the private mmap.
 pub fn source(fd: u64) -> Result<Source, i64> {
-    with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            readable: true,
-            ..
-        } => {
-            cache_release(name)?;
-            f.try_clone().map(Source::Disk).map_err(|e| io_errno(&e))
+    let of_file = on_file(fd, |h| match &h.what {
+        _ if !h.readable => Err(-EBADF),
+        Regular::Disk(f) => {
+            cache_release(&h.name)?;
+            f.duplicate().map(Source::Disk).map_err(|e| io_errno(&e))
         }
-        Fd::Ram {
-            node,
-            readable: true,
-            ..
-        } => Ok(Source::Ram(Arc::clone(node))),
+        Regular::Ram(node, _) => Ok(Source::Ram(Arc::clone(node))),
+    });
+    if let Some(r) = of_file {
+        return r;
+    }
+    with_fd(fd, |entry| match entry {
         Fd::Mem { data, .. } => Ok(Source::Generated(data.clone())),
         Fd::Dev { .. } => Err(-ENODEV),
         _ => Err(-EBADF),
@@ -4614,33 +4747,10 @@ pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
 }
 
 fn pread_fd(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
+    if let Some(r) = on_file(fd, |h| h.read(Some(off), buf)) {
+        return r;
+    }
     with_fd(fd, |entry| match entry {
-        Fd::File {
-            f,
-            name,
-            readable: true,
-            ..
-        } => {
-            cache_drain(name)?;
-            // seek_read moves the file's cursor; pread must not move it.
-            let before = f.stream_position().map_err(|e| io_errno(&e))?;
-            let n = f.seek_read(buf, off).map_err(|e| io_errno(&e))?;
-            f.seek(SeekFrom::Start(before)).map_err(|e| io_errno(&e))?;
-            disk_read(n);
-            Ok(n)
-        }
-        Fd::Ram {
-            node,
-            readable: true,
-            name,
-            ..
-        } => {
-            let n = node.read_checked(off, buf)?;
-            if sized_tmpfs(name).is_none() {
-                disk_read(n);
-            }
-            Ok(n)
-        }
         Fd::Dev { dev, .. } => Ok(read_device(*dev, buf)),
         Fd::Mem { data, .. } => {
             let start = (off as usize).min(data.len());
@@ -4670,36 +4780,10 @@ pub fn discardable(out_fd: u64, in_fd: u64) -> Option<u64> {
 }
 
 pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
+    if let Some(r) = on_file(fd, |h| h.seek(off, whence)) {
+        return r.map_or_else(|e| e, |p| p as i64);
+    }
     with_fd(fd, |entry| match entry {
-        Fd::File { f, name, .. } => {
-            let pos = match whence {
-                0 => SeekFrom::Start(off.max(0) as u64),
-                1 => SeekFrom::Current(off),
-                2 => {
-                    if let Err(e) = cache_drain(name) {
-                        return e;
-                    }
-                    SeekFrom::End(off)
-                }
-                _ => return -EINVAL,
-            };
-            f.seek(pos).map_or(-EINVAL, |p| p as i64)
-        }
-        Fd::Ram { node, pos, .. } => {
-            let mut p = pos.lock().expect("no error");
-            let base = match whence {
-                0 => 0i64,
-                1 => *p as i64,
-                2 => node.size() as i64,
-                _ => return -EINVAL,
-            };
-            let np = base + off;
-            if np < 0 {
-                return -EINVAL;
-            }
-            *p = np as u64;
-            np
-        }
         Fd::Mem { data, pos, .. } => {
             let base = match whence {
                 0 => 0i64,
@@ -4775,7 +4859,7 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
             readable,
             writable,
         } => {
-            let f = f.try_clone()?;
+            let f = f.duplicate()?;
             Fd::File {
                 mark: mark.duplicate(Some(&f)),
                 f,
@@ -5103,7 +5187,7 @@ mod tests {
         let pos = Cursor::new().unwrap();
         *pos.lock().unwrap() = 3;
         let mut one = [0u8; 4];
-        assert_eq!(ram_read(&n, &pos, &mut one), 1);
+        assert_eq!(ram_read(&n, &pos, &mut one), Ok(1));
         assert_eq!(one[0], b'b');
         assert_eq!(*pos.lock().unwrap(), 4);
     }

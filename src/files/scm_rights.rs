@@ -7,7 +7,7 @@ use super::follow::Anchor;
 use super::pipe::PipeFile;
 use super::socket::Socket;
 use super::wait;
-use super::{Dev, Fd, Listed, RamNode, locks};
+use super::{Dev, Fd, Listed, Opened, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
 use crate::sys::errno::*;
 use crate::tree;
@@ -943,7 +943,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             mark.set_cred(e.n());
             Fd::File {
                 mark,
-                f,
+                f: Opened::new(f),
                 name,
                 append,
                 readable,

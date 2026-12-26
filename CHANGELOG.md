@@ -9,6 +9,9 @@ All notable changes to this project are written here. The format follows
 ### Changed
 
 - The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
+- The threads of one process no longer wait for each other to open, read, write, look up and close files: only
+  the table of descriptors is locked, not the way to the disk. 8 threads reading the files of a named volume went
+  from 4,115 files per second to 20,067, and 16 from 3,512 to 26,642.
 
 ### Added
 
