@@ -389,14 +389,29 @@ pub fn all_fields(id: u32) -> Fields {
 }
 
 /// `docker kill`: SIGKILL ends the container at once; any other signal is handed to its first
-/// process like `stop` does, without the grace period and without marking it stopped.
+/// process like `stop` does, without the grace period and without marking it stopped. A paused
+/// container goes on, to get it, unless it says which signal stops it and this is another one:
+/// that waits for `unpause` (`killWithSignal` of the daemon).
 pub fn signal_id(id: u32, signal: u32) {
     if signal == 9 {
         set(id, "stopped", "1");
         kill_by_force(id);
-    } else if let Some(d) = get(id, "ctl_dir") {
+        return;
+    }
+    if let Some(d) = get(id, "ctl_dir") {
         post_signal(&d, id, signal);
     }
+    let stops = get(id, "stop_signal").and_then(|s| s.parse::<u32>().ok());
+    if stops.is_none_or(|s| s == signal)
+        && unpause(id)
+        && let Some(name) = record_of(&read_fields(&file(id)))
+    {
+        crate::resources::container_event(name, "unpause");
+    }
+}
+
+pub fn paused(id: u32) -> bool {
+    get(id, "paused").is_some()
 }
 
 pub fn set(id: u32, key: &str, value: &str) {

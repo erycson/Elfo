@@ -57,7 +57,7 @@ Um processo cujo pai terminou passa a ser filho do pid 1 (ou do `PR_SET_CHILD_SU
 | `kill [-s SIG]` | O sinal padrão é 9. `SIGKILL` encerra o contêiner imediatamente e o marca como parado. Outros sinais vão para o primeiro processo sem período de tolerância. |
 | `restart` | `stop` seguido de `start`; um contêiner `--rm` fica, com os seus arquivos, e sai quando termina por si |
 | `rm [-f] [-v] [-l]` | Um contêiner em execução exige `-f`, que o para com período de tolerância 0 |
-| `pause` / `unpause` | Param e retomam todas as threads do programa. Um contêiner pausado continua respondendo a leituras do seu `/proc`, a `top` e `cp`; `exec` é recusado, nenhum teste de saúde roda, e `stop` o despausa para entregar o sinal |
+| `pause` / `unpause` | Param e retomam todas as threads do programa. Um contêiner pausado continua respondendo a leituras do seu `/proc`, a `top` e `cp`; `exec`, `attach` e `start` são recusados, nenhum teste de saúde roda, e `stop` o despausa para entregar o sinal. `kill` também, a não ser que o contêiner tenha um sinal de parada próprio (`--stop-signal`, `STOPSIGNAL`) e este seja outro: esse sinal espera o `unpause` |
 | `rename` | Também um contêiner em execução; os outros o encontram pelo nome novo |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. `--details` é aceita e não tem efeito. |

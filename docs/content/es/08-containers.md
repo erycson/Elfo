@@ -57,7 +57,7 @@ Un proceso cuyo padre terminó pasa a ser hijo del pid 1 (o del `PR_SET_CHILD_SU
 | `kill [-s SIG]` | La señal por defecto es 9. `SIGKILL` termina el contenedor de inmediato y lo marca como detenido. Las demás señales van al primer proceso sin período de gracia. |
 | `restart` | `stop` seguido de `start`; un contenedor `--rm` se queda, con sus archivos, y desaparece cuando termina por sí mismo |
 | `rm [-f] [-v] [-l]` | Un contenedor en ejecución necesita `-f`, que lo detiene con un período de gracia de 0 |
-| `pause` / `unpause` | Detienen y reanudan todos los hilos del programa. Un contenedor en pausa sigue respondiendo a lecturas de su `/proc`, a `top` y `cp`; `exec` se rechaza, no se ejecuta ninguna prueba de salud, y `stop` quita la pausa para entregar la señal |
+| `pause` / `unpause` | Detienen y reanudan todos los hilos del programa. Un contenedor en pausa sigue respondiendo a lecturas de su `/proc`, a `top` y `cp`; `exec`, `attach` y `start` se rechazan, no se ejecuta ninguna prueba de salud, y `stop` quita la pausa para entregar la señal. `kill` también, salvo que el contenedor tenga su propia señal de parada (`--stop-signal`, `STOPSIGNAL`) y esta sea otra: esa señal espera a `unpause` |
 | `rename` | También un contenedor en ejecución; los demás lo encuentran por el nombre nuevo |
 | `wait` | Sondea cada 100 ms e imprime el código de salida |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo registra cuándo se escribe cada línea, y `-t` y los filtros de tiempo usan esa hora. `--details` se acepta y no tiene efecto. |

@@ -546,7 +546,10 @@ fn launch(state: &State, name: &str) -> Result<(), Failure> {
 }
 
 fn start(state: &State, name: &str, s: &Stream) -> Reply {
-    if c::running(name).is_some() {
+    if let Some(id) = c::running(name) {
+        if crate::status::paused(id) {
+            return Err(Failure(409, engine::START_PAUSED.into()));
+        }
         return done(s, 304);
     }
     launch(state, name)?;
@@ -1034,6 +1037,9 @@ fn follow(run: &Started, name: &str, s: &Stream, tail: &mut Tail, tty: bool, gon
 }
 
 fn attach(state: &State, req: &Request, conn: &mut Connection, s: &Stream, name: &str) -> Reply {
+    if c::running(name).is_some_and(crate::status::paused) {
+        return Err(Failure(409, engine::attach_paused(name)));
+    }
     let tty = tty_of(name);
     let run = current(state, name);
     let path = c::log_path(name);
@@ -1329,7 +1335,7 @@ fn exec_create(
     let Some(pid) = c::running(name) else {
         return Err(Failure(409, format!("container {name} is not running")));
     };
-    if crate::status::get(pid, "paused").is_some() {
+    if crate::status::paused(pid) {
         return Err(Failure(409, engine::exec_paused(name)));
     }
     let cmd = strings(&body["Cmd"]);

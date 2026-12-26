@@ -2464,6 +2464,91 @@ fn a_paused_container_is_read_and_listed_and_refuses_exec() {
     ok(&["rm", "p"]);
 }
 
+/// `attach`, `start` and `kill` of a paused container, as the client and the daemon do them.
+#[test]
+fn a_paused_container_refuses_attach_and_gets_its_signals() {
+    let (home, ctx) = (folder("home-held"), folder("ctx-held"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let run = |args: &[&str]| {
+        let o = elfo(&home, args);
+        let err = String::from_utf8_lossy(&o.stderr).replace('\r', "");
+        (o.status.code(), text(&o), err)
+    };
+    let ok = |args: &[&str]| {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        out
+    };
+    let state = |name: &str| {
+        let status = ok(&["inspect", "-f", "{{.State.Status}}", name]);
+        status.trim().to_string()
+    };
+    let wait_for = |name: &str, what: &str| {
+        let begin = std::time::Instant::now();
+        while !ok(&["logs", name]).contains(what) {
+            assert!(begin.elapsed().as_secs() < 60, "no {what} from {name}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let script = "trap 'echo one' USR1; trap 'echo two; exit 7' USR2; echo up; \
+                  while :; do /bin/busybox sleep 0.1; done";
+    // `free` says nothing of the signal that stops it; `told` does.
+    ok(&["run", "-d", "--name", "free", "bb", "sh", "-c", script]);
+    let stop = "--stop-signal=USR2";
+    ok(&[
+        "run", "-d", stop, "--name", "told", "bb", "sh", "-c", script,
+    ]);
+    for name in ["free", "told"] {
+        wait_for(name, "up");
+        ok(&["pause", name]);
+        assert_eq!(state(name), "paused");
+    }
+    let refused = |args: &[&str], what: &str| {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(1), "{args:?}: {out}{err}");
+        assert!(err.contains(what), "{args:?}: {err}");
+    };
+    refused(
+        &["attach", "free"],
+        "You cannot attach to a paused container, unpause it first",
+    );
+    refused(
+        &["start", "-a", "free"],
+        "container free is paused, unpause the container before attach",
+    );
+    refused(
+        &["start", "free"],
+        "cannot start a paused container, try unpause instead",
+    );
+    assert_eq!(state("free"), "paused");
+
+    ok(&["kill", "-s", "USR1", "free"]);
+    assert_eq!(state("free"), "running");
+    wait_for("free", "one");
+
+    // Not the signal that stops it: it waits.
+    ok(&["kill", "-s", "USR1", "told"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(state("told"), "paused");
+    assert!(!ok(&["logs", "told"]).contains("one"));
+    ok(&["unpause", "told"]);
+    wait_for("told", "one");
+    ok(&["pause", "told"]);
+    ok(&["kill", "-s", "USR2", "told"]);
+    assert_eq!(ok(&["wait", "told"]).trim(), "7");
+
+    ok(&["pause", "free"]);
+    ok(&["kill", "free"]);
+    assert_eq!(ok(&["wait", "free"]).trim(), "137");
+    refused(
+        &["attach", "free"],
+        "You cannot attach to a stopped container, start it first",
+    );
+    ok(&["rm", "free", "told"]);
+}
+
 /// What the record of the run of container `name` is, and the number of the run.
 fn record(home: &Path, name: &str) -> (PathBuf, u32) {
     let wanted = format!("name={name}");

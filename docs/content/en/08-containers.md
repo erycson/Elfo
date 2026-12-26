@@ -57,7 +57,7 @@ A process whose parent ended becomes a child of pid 1 (or of the nearest `PR_SET
 | `kill [-s SIG]` | Default signal is 9. `SIGKILL` ends the container at once and marks it stopped. Other signals go to the first process without a grace period. |
 | `restart` | `stop` followed by `start`; a `--rm` container stays, with its files, and goes when it exits by itself |
 | `rm [-f] [-v] [-l]` | A running container needs `-f`, which stops it with a grace period of 0 |
-| `pause` / `unpause` | Hold and resume every thread of the program. A paused container keeps answering reads of its `/proc`, `top` and `cp`; `exec` is refused, no health test runs, and `stop` unpauses it to deliver the signal |
+| `pause` / `unpause` | Hold and resume every thread of the program. A paused container keeps answering reads of its `/proc`, `top` and `cp`; `exec`, `attach` and `start` are refused, no health test runs, and `stop` unpauses it to deliver the signal. So does `kill`, unless the container has a stop signal of its own (`--stop-signal`, `STOPSIGNAL`) and this is another one: that signal waits for `unpause` |
 | `rename` | Also a running container; other containers find it by the new name |
 | `wait` | Polls every 100 ms and prints the exit code |
 | `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. `--details` is accepted and has no effect. |

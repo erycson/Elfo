@@ -28,6 +28,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `attach` and `start` of a paused container are refused with the messages of Docker, and `kill` of one
+  resumes it to deliver the signal; one that is not the container's own stop signal waits for `unpause`.
 - The terminal of `run -it`, `exec -it` and `start -ai` is one, shared by the processes of the container.
   A program that a shell started could not read it (`cat`, `vi`, `less`, `read` in a subshell), what
   `stty` or an editor set was seen by no other process, and the shell had no job control: `^C`, `^\` and

@@ -394,6 +394,9 @@ pub fn start(args: &[String]) -> i32 {
     let mut failed = Vec::new();
     let code = each(&names, |n| {
         let started = target(n).and_then(|name| match c::running(&name) {
+            Some(p) if status::paused(p) => {
+                Err(format!("Error response from daemon: {START_PAUSED}"))
+            }
             Some(_) => Ok(()),
             None => c::start(&name, true).map(|_| ()),
         });
@@ -408,13 +411,23 @@ pub fn start(args: &[String]) -> i32 {
     code
 }
 
+/// What the daemon says to `start` of a paused container.
+pub const START_PAUSED: &str = "cannot start a paused container, try unpause instead";
+/// What the client says to `attach` to one, and to one that does not run.
+const ATTACH_PAUSED: &str = "You cannot attach to a paused container, unpause it first";
+const ATTACH_STOPPED: &str = "You cannot attach to a stopped container, start it first";
+
 /// `start -a`/`-i`: the output of the run it starts, and with `-i` the input.
 fn start_attached(n: &str, input: bool, proxy: bool) -> i32 {
     let name = match target(n) {
         Ok(n) => n,
         Err(e) => return fail(e),
     };
-    if c::running(&name).is_some() {
+    if let Some(p) = c::running(&name) {
+        if status::paused(p) {
+            let why = attach_paused(&name);
+            return fail(format!("Error response from daemon: {why}"));
+        }
         return attach_output(&name, proxy, Attached::new(&name, None));
     }
     let open = c::spec(&name).get("stdin").is_some_and(|v| v == "1");
@@ -2179,6 +2192,11 @@ pub fn exec_paused(name: &str) -> String {
     format!("Container {name} is paused, unpause the container before exec")
 }
 
+/// What the daemon says to `attach` to a paused container.
+pub fn attach_paused(name: &str) -> String {
+    format!("container {name} is paused, unpause the container before attach")
+}
+
 pub fn exec(args: &[String]) -> i32 {
     let with = [
         "-e",
@@ -2244,7 +2262,7 @@ pub fn exec(args: &[String]) -> i32 {
                 false => std::env::var(&e).ok().map(|v| format!("{e}={v}")),
             }),
     );
-    if c::running(&name).is_some_and(|p| status::get(p, "paused").is_some()) {
+    if c::running(&name).is_some_and(status::paused) {
         return fail(format!(
             "Error response from daemon: {}",
             exec_paused(&name)
@@ -2586,12 +2604,14 @@ pub fn attach(args: &[String]) -> i32 {
     let [name] = names.as_slice() else {
         return fail("attach needs a container");
     };
-    match target(name) {
-        Ok(n) if c::running(&n).is_some() => {
-            attach_output(&n, sig_proxy(args), Attached::new(&n, None))
-        }
-        Ok(n) => fail(format!("container {n} is not running")),
-        Err(e) => fail(e),
+    let name = match target(name) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    match c::running(&name) {
+        Some(p) if status::paused(p) => fail(ATTACH_PAUSED),
+        Some(_) => attach_output(&name, sig_proxy(args), Attached::new(&name, None)),
+        None => fail(ATTACH_STOPPED),
     }
 }
 
