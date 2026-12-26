@@ -79,6 +79,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `pause` and `stats` no longer take in a program of Windows that is not of the container: one whose parent had ended,
+  when Windows gave the number of that parent to a process of the container. `pause` stopped it.
 - Reading the `/proc` or the memory of a process that was just killed no longer waits for Windows to take it down, which
   took more than a second with the processors busy.
 - An `exec` whose command ends the container answers with the code of the command and all of its output, not with 137 now

@@ -38,15 +38,37 @@ fn all() -> Vec<(u32, u32)> {
     v
 }
 
+/// When the process started, and the processor time it used, in 100 ns units.
+fn times(pid: u32) -> Option<(u64, u64)> {
+    let of = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // SAFETY: handle opened and closed here; the outputs are valid.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut t;
+        let ok = GetProcessTimes(h, created, exited, kernel, user);
+        CloseHandle(h);
+        (ok != 0).then(|| (of(t[0]), of(t[2]) + of(t[3])))
+    }
+}
+
 /// The process and all its descendants.
 pub fn tree(root: u32) -> Vec<u32> {
-    let all = all();
+    descendants(root, &all(), |pid| times(pid).map(|t| t.0))
+}
+
+/// Windows gives the number of a process that ended to another one, and who the first had started
+/// keeps it as its parent: one older than its parent is not its child.
+fn descendants(root: u32, all: &[(u32, u32)], started: impl Fn(u32) -> Option<u64>) -> Vec<u32> {
     let mut ids = vec![root];
     let mut i = 0;
     while i < ids.len() {
         let p = ids[i];
-        for (pid, ppid) in &all {
-            if *ppid == p && !ids.contains(pid) {
+        for (pid, ppid) in all {
+            if *ppid == p && !ids.contains(pid) && started(*pid) >= started(p) {
                 ids.push(*pid);
             }
         }
@@ -68,41 +90,9 @@ pub fn container(root: u32) -> Vec<u32> {
 
 /// Total CPU time (kernel + user) of the process and its descendants, in 100 ns units.
 pub fn cpu_time(root: u32) -> u64 {
-    let mut total = 0u64;
-    for p in tree(root) {
-        // SAFETY: handle opened and closed here.
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p);
-            if h.is_null() {
-                continue;
-            }
-            let (mut c, mut e, mut k, mut u) = (
-                FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                },
-                FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                },
-                FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                },
-                FILETIME {
-                    dwLowDateTime: 0,
-                    dwHighDateTime: 0,
-                },
-            );
-            if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-                let f =
-                    |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
-                total += f(k) + f(u);
-            }
-            CloseHandle(h);
-        }
-    }
-    total
+    (tree(root).into_iter().filter_map(times))
+        .map(|t| t.1)
+        .sum()
 }
 
 fn suspend(pid: u32, on: bool) {
@@ -140,4 +130,17 @@ pub fn freeze_tree(id: u32) -> Vec<u32> {
 pub fn thaw_tree(id: u32, suspended: &[u32]) {
     suspended.iter().for_each(|&p| suspend(p, false));
     crate::status::ask_freezer(id, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_is_older_than_its_parent_is_not_its_child() {
+        // 10 was the number of the process that started 3 and 4; 5 cannot be asked.
+        let all = [(10, 1), (11, 10), (12, 11), (3, 10), (4, 3), (5, 10)];
+        let started = |pid| (pid != 5).then_some(u64::from(pid));
+        assert_eq!(descendants(10, &all, started), [10, 11, 12]);
+    }
 }
