@@ -50,6 +50,9 @@ All notable changes to this project are written here. The format follows
 - The OOM killer waits for the memory of the process it killed, up to a second as on Linux, before it
   takes another. On a busy machine it could end every process of the container, one after the
   other, for memory the first had held.
+- On a busy machine the memory of a container is counted as soon as on an idle one. A third of the looks
+  at it came late, and memory taken out of a process while the limit was shared out again was missed,
+  so that a container over its limit could go on.
 - Small writes to a pipe cost what they did before 0.2.4, 40 % less than in it: Windows was asked
   for the room of the pipe before each one.
 - `sendfile` from a pipe, a socket or a terminal fails with `EINVAL`, as on Linux, and programs go on

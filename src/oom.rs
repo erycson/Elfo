@@ -47,12 +47,12 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
-    INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
+    GetCurrentThread, INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
     PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetEvent, SetProcessInformation,
-    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
-    WaitForSingleObject,
+    SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 #[link(name = "ntdll")]
@@ -1066,6 +1066,8 @@ impl Monitor {
             p.private = c.PrivateWorkingSetSize;
             p.shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
             peak = peak.max(c.PeakWorkingSetSize);
+            // It reached a maximum it had, also one that `share` has raised since.
+            p.trimmed |= p.lowest != 0 && c.PeakWorkingSetSize + p.lowest / 8 >= p.lowest;
             p.commit = c.PrivateUsage;
             p.shared_commit = c.SharedCommitUsage as usize;
             p.new_faults = c.PageFaultCount.wrapping_sub(p.faults);
@@ -1745,6 +1747,10 @@ pub fn wait(
         )
     };
     let mut m = Monitor::new(job, port, group, id, folder);
+    // Linux charges memory as it is touched. This looks from outside, woken by a timer, and would
+    // wait for the turns of the programs it looks after.
+    // SAFETY: pseudo-handle of the current thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     // SAFETY: an unnamed timer, closed below.
     let timer = unsafe {
         CreateWaitableTimerExW(
