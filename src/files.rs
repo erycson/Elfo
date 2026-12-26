@@ -3322,8 +3322,8 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
     if let Some(s) = socket(fd) {
         return s.send(data, 0, None).map_or_else(|e| e, |n| n as i64);
     }
-    if let Some(End::Pipe(f, true, without_wait, ino)) = pipe_end(fd) {
-        return pipe::write(&f, ino, without_wait, data);
+    if let Some(End::Pipe(f, true, without_wait, _)) = pipe_end(fd) {
+        return f.write(without_wait, data);
     }
     // A game controller takes force feedback through the descriptor it reports events on.
     if let Some(ino) = pipe_ino(fd).filter(|&i| crate::input::Node::of_ino(i).is_some()) {

@@ -13,8 +13,8 @@ use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, HANDLE,
@@ -32,6 +32,7 @@ use windows_sys::Win32::System::Pipes::{
 
 const READ: u32 = POLLIN | 0x40;
 const WRITE: u32 = POLLOUT | 0x100;
+const FILE_PIPE_INFORMATION: u32 = 23;
 const FILE_PIPE_LOCAL_INFORMATION: u32 = 24;
 const PIPE_CONNECTED: u32 = 3;
 
@@ -47,6 +48,8 @@ static NUMBER: AtomicU64 = AtomicU64::new(1);
 pub struct PipeFile {
     file: Option<File>,
     ino: u64,
+    /// Whether a write that does not fit returns at once, asked for at the first write.
+    no_wait: OnceLock<bool>,
 }
 
 impl PipeFile {
@@ -54,7 +57,16 @@ impl PipeFile {
         Arc::new(PipeFile {
             file: Some(file),
             ino,
+            no_wait: OnceLock::new(),
         })
+    }
+
+    /// `write` of the guest; see [`write`].
+    pub fn write(&self, without_wait: bool, data: &[u8]) -> i64 {
+        let no_wait = *self
+            .no_wait
+            .get_or_init(|| returns_at_once(self.as_raw_handle()));
+        write(self, self.ino, without_wait, no_wait, data)
     }
 }
 
@@ -96,9 +108,9 @@ pub fn adopt(f: File, write: bool) -> i64 {
     })
 }
 
-/// An anonymous pipe `(read, write)` whose read end does not block: the loader does the waiting,
-/// so it can be interrupted by a signal and does not leave a pending request on the object (which
-/// would delay the other threads).
+/// An anonymous pipe `(read, write)` whose ends do not block: the loader does the waiting, so it can
+/// be interrupted by a signal and does not leave a pending request on the object (which would delay
+/// the other threads). A write that does not fit whole then writes nothing and says so.
 pub fn raw_pipe() -> Result<(File, File), i64> {
     let (mut r, mut w): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
     // SAFETY: two valid output pointers; no security attributes.
@@ -112,17 +124,19 @@ pub fn raw_pipe() -> Result<(File, File), i64> {
             File::from(OwnedHandle::from_raw_handle(w)),
         )
     };
-    // SAFETY: handle of the freshly created pipe.
-    if unsafe {
-        SetNamedPipeHandleState(
-            r.as_raw_handle(),
-            &PIPE_NOWAIT,
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    } == 0
-    {
-        return Err(io_errno(&std::io::Error::last_os_error()));
+    for end in [&r, &w] {
+        // SAFETY: handle of the freshly created pipe.
+        let ok = unsafe {
+            SetNamedPipeHandleState(
+                end.as_raw_handle(),
+                &PIPE_NOWAIT,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(io_errno(&std::io::Error::last_os_error()));
+        }
     }
     Ok((r, w))
 }
@@ -289,11 +303,21 @@ pub fn ready_read(h: HANDLE) -> u32 {
     }
 }
 
+/// Whether the end is in `PIPE_NOWAIT` mode, which goes with it to whoever inherits it.
+fn returns_at_once(h: HANDLE) -> bool {
+    // The mode of the reads, and that of the operations.
+    query::<2>(h, FILE_PIPE_INFORMATION).is_some_and(|info| info[1] == PIPE_NOWAIT)
+}
+
 /// `FILE_PIPE_LOCAL_INFORMATION` of an end: ten ULONGs, of which [1] is the direction, [5] the
 /// bytes to read, [6] the capacity for what is written, [7] the room to write, [8] the state and
 /// [9] which end this is.
 fn local_information(h: HANDLE) -> Option<[u32; 10]> {
-    let mut info = [0u32; 10];
+    query(h, FILE_PIPE_LOCAL_INFORMATION)
+}
+
+fn query<const N: usize>(h: HANDLE, class: u32) -> Option<[u32; N]> {
+    let mut info = [0u32; N];
     // SAFETY: output structure, all zeroes is valid.
     let mut state: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
     // SAFETY: buffers of the size the class asks for; IO_STATUS_BLOCK of two pointers.
@@ -303,7 +327,7 @@ fn local_information(h: HANDLE) -> Option<[u32; 10]> {
             &mut state,
             info.as_mut_ptr().cast(),
             size_of_val(&info) as u32,
-            FILE_PIPE_LOCAL_INFORMATION,
+            class,
         )
     };
     (st >= 0).then_some(info)
@@ -354,24 +378,54 @@ pub fn ready_input() -> u32 {
     }
 }
 
-/// Writes; with no reader returns -EPIPE (the caller handles SIGPIPE). `ino` as in [`read`].
-pub fn write(f: &File, ino: u64, without_wait: bool, mut data: &[u8]) -> i64 {
+/// Writes; with no reader returns -EPIPE (the caller handles SIGPIPE). `ino` as in [`read`];
+/// `no_wait` says that the end returns at once, as those of [`raw_pipe`].
+pub fn write(f: &File, ino: u64, without_wait: bool, no_wait: bool, data: &[u8]) -> i64 {
+    // Nearly every write fits, and Windows tells by itself when one does not: asking for the room
+    // first costs as much as the write.
+    if no_wait && !data.is_empty() && data.len() <= CAPACITY as usize {
+        match write_now(f, data) {
+            Ok(0) => {}
+            r => return written(r, ino),
+        }
+    }
+    if !without_wait {
+        return written_all(write_all(f, ino, no_wait, data), ino);
+    }
     // O_NONBLOCK: only what there is room for, so the host call does not wait. Up to `PIPE_BUF`
     // is all or nothing, as on Linux.
-    if without_wait
-        && !data.is_empty()
-        && let Some(room) = room(f.as_raw_handle())
-    {
-        if room == 0 || (data.len() <= PIPE_BUF && room < data.len()) {
-            return -EAGAIN;
-        }
-        data = &data[..data.len().min(room)];
+    let Some(room) = room(f.as_raw_handle()).filter(|_| !data.is_empty()) else {
+        return written(write_now(f, data), ino);
+    };
+    if room == 0 || (data.len() <= PIPE_BUF && room < data.len()) {
+        return -EAGAIN;
     }
-    let n = write_all(f, ino, data);
+    match write_now(f, &data[..data.len().min(room)]) {
+        // Another writer was faster.
+        Ok(0) => -EAGAIN,
+        r => written(r, ino),
+    }
+}
+
+/// The answer of a write, once whoever reads knows of it.
+fn written(r: Result<usize, i64>, ino: u64) -> i64 {
+    written_all(r.map_or_else(|e| e, |n| n as i64), ino)
+}
+
+fn written_all(n: i64, ino: u64) -> i64 {
     if ino != 0 && n > 0 {
         bell::ring(ino);
     }
     n
+}
+
+fn write_now(mut f: &File, data: &[u8]) -> Result<usize, i64> {
+    f.write(data).map_err(|e| match e.raw_os_error() {
+        Some(c) if matches!(c as u32, ERROR_BROKEN_PIPE | ERROR_NO_DATA) => -EPIPE,
+        // By a signal, on an end that waits.
+        Some(c) if c as u32 == ERROR_OPERATION_ABORTED => -ERESTART,
+        _ => io_errno(&e),
+    })
 }
 
 /// How much of `len` bytes to write now; None to wait for `enough` room. Windows takes a write bigger than
@@ -390,7 +444,7 @@ fn part(h: HANDLE, len: usize, enough: usize) -> Option<usize> {
     (room >= len.min(enough)).then_some(len.min(room))
 }
 
-fn write_all(mut f: &File, ino: u64, data: &[u8]) -> i64 {
+fn write_all(f: &File, ino: u64, no_wait: bool, data: &[u8]) -> i64 {
     let mut done = 0;
     let mut turns = 0u32;
     let mut listening: Option<bell::Listening> = None;
@@ -404,41 +458,36 @@ fn write_all(mut f: &File, ino: u64, data: &[u8]) -> i64 {
         } else {
             PIPE_BUF
         };
-        let Some(size) = part(f.as_raw_handle(), data.len() - done, enough) else {
-            if signals::delivery() || threads::dying() {
-                return if done > 0 { done as i64 } else { -ERESTART };
-            }
-            // Whoever reads learns of what is there before this waits for it.
-            if turns == 0 && ino != 0 && done > 0 {
-                bell::ring(ino);
-            }
-            wait_turn(ino, &mut turns, &mut listening);
-            continue;
-        };
-        match threads::run_blocking(|| f.write(&data[done..done + size])) {
-            Ok(n) => {
-                done += n;
-                if done >= data.len() {
-                    return done as i64;
+        let part = part(f.as_raw_handle(), data.len() - done, enough);
+        if let Some(size) = part {
+            let piece = &data[done..done + size];
+            let r = match no_wait {
+                true => write_now(f, piece),
+                false => threads::run_blocking(|| write_now(f, piece)),
+            };
+            match r {
+                // Another writer took the room.
+                Ok(0) if size > 0 => {}
+                Err(e) if e == -ERESTART => {}
+                Ok(n) => {
+                    done += n;
+                    if done >= data.len() {
+                        return done as i64;
+                    }
+                    turns = 0;
+                    continue;
                 }
-                turns = 0;
+                Err(e) => return e,
             }
-            // A signal cancelled the write: as on Linux, what was already written counts.
-            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
-                if signals::delivery() || threads::dying() {
-                    return if done > 0 { done as i64 } else { -ERESTART };
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.raw_os_error().map(|c| c as u32),
-                    Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA)
-                ) =>
-            {
-                return -EPIPE;
-            }
-            Err(e) => return io_errno(&e),
         }
+        if signals::delivery() || threads::dying() {
+            return if done > 0 { done as i64 } else { -ERESTART };
+        }
+        // Whoever reads learns of what is there before this waits for it.
+        if turns == 0 && ino != 0 && done > 0 {
+            bell::ring(ino);
+        }
+        wait_turn(ino, &mut turns, &mut listening);
     }
 }
 
@@ -504,6 +553,33 @@ fn read_host_input(buf: &mut [u8]) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mode of the end is found again by whoever gets the handle from another process.
+    #[test]
+    fn a_write_that_does_not_fit_is_not_split() {
+        let (mut r, w) = raw_pipe().expect("pipe");
+        let w = PipeFile::new(w, 0);
+        assert!(returns_at_once(w.as_raw_handle()));
+        let data = vec![7; 70_000];
+        // Without a wait: what fits of a large one, all or nothing of a small one.
+        assert_eq!(w.write(true, &data), 65_536);
+        assert_eq!(w.write(true, &data[..1]), -EAGAIN);
+        let mut buf = vec![0; 70_000];
+        assert_eq!(r.read(&mut buf[..100]).expect("read"), 100);
+        assert_eq!(w.write(true, &data[..101]), -EAGAIN);
+        assert_eq!(w.write(true, &data[..100]), 100);
+        // One that waits goes on as the other end reads, and loses nothing.
+        let writer = std::thread::spawn(move || w.write(false, &data));
+        let mut got = 0;
+        while got < 65_536 + 70_000 {
+            match read_raw(&r, &mut buf) {
+                Ok(n) => got += n,
+                Err(_) => std::thread::yield_now(),
+            }
+        }
+        assert_eq!(writer.join().expect("writer"), 70_000);
+        assert_eq!(got, 65_536 + 70_000);
+    }
 
     #[test]
     fn what_a_pipe_has_to_read() {

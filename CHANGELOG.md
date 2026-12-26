@@ -49,6 +49,8 @@ All notable changes to this project are written here. The format follows
   while the one that went over the limit still has it. It used to go by what was resident, could
   pick a helper after the process that had used the memory gave it back, and counted the console of
   Windows as a process of the container.
+- Small writes to a pipe cost what they did before 0.2.4, 40 % less than in it: Windows was asked
+  for the room of the pipe before each one.
 
 ## [0.2.4] - 2026-12-25
 

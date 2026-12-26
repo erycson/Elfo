@@ -389,7 +389,7 @@ impl End {
             (ready, eof, fed.signals)
         };
         if !ready.is_empty() {
-            let r = pipe::write(&self.tx, 0, false, &ready);
+            let r = pipe::write(&self.tx, 0, false, true, &ready);
             if r < 0 {
                 return if r == -crate::sys::errno::EPIPE {
                     -EIO
@@ -423,7 +423,7 @@ impl End {
         } else {
             data
         };
-        let r = pipe::write(&self.tx, 0, false, out);
+        let r = pipe::write(&self.tx, 0, false, true, out);
         match r {
             r if r == -crate::sys::errno::EPIPE => -EIO,
             r if r < 0 => r,
