@@ -30,14 +30,47 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(SeqCst)
 }
 
+/// What Docker's client puts before an error of the daemon.
+pub const DAEMON: &str = "Error response from daemon: ";
+
+/// `msg` as an error that in Docker comes from the daemon.
+pub fn daemon(msg: impl std::fmt::Display) -> String {
+    let msg = msg.to_string();
+    if msg.starts_with(DAEMON) {
+        msg
+    } else {
+        format!("{DAEMON}{msg}")
+    }
+}
+
+pub fn no_container(name: &str) -> String {
+    daemon(format!("No such container: {name}"))
+}
+
+/// Writes an error: those of Docker's daemon as Docker shows them, the others as Elfo's own.
+pub fn say(msg: impl std::fmt::Display) {
+    let msg = msg.to_string();
+    if msg.starts_with(DAEMON) {
+        eprintln!("{msg}");
+    } else {
+        eprintln!("[loader] {msg}");
+    }
+}
+
 pub fn fail(msg: impl std::fmt::Display) -> i32 {
-    eprintln!("[loader] {msg}");
+    say(msg);
+    1
+}
+
+/// An error in the words of Docker's client, which writes nothing before them.
+pub fn client_fail(msg: impl std::fmt::Display) -> i32 {
+    eprintln!("{msg}");
     1
 }
 
 /// The record a user-given name, id or pid stands for.
 pub fn target(s: &str) -> Result<String, String> {
-    c::resolve(s).ok_or_else(|| format!("no such container: {s}"))
+    c::resolve(s).ok_or_else(|| no_container(s))
 }
 
 /// Runs `f` for each name; the exit status is 1 if any failed (as Docker does).
@@ -122,7 +155,7 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     let mut text = crate::cli::compose_text(&r, &name);
     for n in &r.networks {
         if !crate::resources::network_exists(n) {
-            return Err(format!("network {n} not found"));
+            return Err(daemon(format!("network {n} not found")));
         }
     }
     // Checked now, so that a mistake is reported by `run` and not by a later `start`.
@@ -256,7 +289,7 @@ fn fetch_image(image: &str, policy: &str) -> Result<(), String> {
         return Ok(());
     }
     if policy == "never" {
-        return Err(format!("No such image: {image}"));
+        return Err(daemon(format!("No such image: {image}")));
     }
     if !here {
         let (repo, tag) = crate::images::split_name(image);
@@ -354,7 +387,7 @@ pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
         if c::spec(&name).get("rm").is_some_and(|r| r == "1") {
             c::remove(&name);
         }
-        return Err(e);
+        return Err(daemon(e));
     }
     // SAFETY: still a single thread, before any loader work.
     unsafe {
@@ -396,7 +429,7 @@ pub fn run_attached(args: &[String]) -> i32 {
         Ok(session)
     };
     let session = match begin() {
-        Ok(s) if s.name.is_empty() => return fail("the input device is not a TTY"),
+        Ok(s) if s.name.is_empty() => return client_fail("the input device is not a TTY"),
         Ok(s) => s,
         Err(e) => return not_created(args, &e),
     };
@@ -454,15 +487,13 @@ pub fn start(args: &[String]) -> i32 {
     if input || has(&flags, &["-a", "--attach"]) {
         return match names.as_slice() {
             [n] => start_attached(n, input, val(&flags, &["--detach-keys"]).unwrap_or("")),
-            _ => fail("you cannot start and attach multiple containers at once"),
+            _ => client_fail("you cannot start and attach multiple containers at once"),
         };
     }
     let mut failed = Vec::new();
     let code = each(&names, |n| {
         let started = target(n).and_then(|name| match c::running(&name) {
-            Some(p) if status::paused(p) => {
-                Err(format!("Error response from daemon: {START_PAUSED}"))
-            }
+            Some(p) if status::paused(p) => Err(daemon(START_PAUSED)),
             Some(_) => Ok(()),
             None => c::start(&name, true).map(|_| ()),
         });
@@ -472,7 +503,10 @@ pub fn start(args: &[String]) -> i32 {
         started
     });
     if !failed.is_empty() {
-        fail(format!("failed to start containers: {}", failed.join(", ")));
+        client_fail(format!(
+            "Error: failed to start containers: {}",
+            failed.join(", ")
+        ));
     }
     code
 }
@@ -505,10 +539,7 @@ fn start_attached(n: &str, input: bool, keys: &str) -> i32 {
         Err(e) => return fail(e),
     };
     match c::running(&session.name) {
-        Some(p) if status::paused(p) => {
-            let why = attach_paused(&session.name);
-            fail(format!("Error response from daemon: {why}"))
-        }
+        Some(p) if status::paused(p) => fail(daemon(attach_paused(&session.name))),
         Some(p) => session.join(p),
         None => session.start().unwrap_or_else(fail),
     }
@@ -605,7 +636,7 @@ impl Session {
         let ran = status::get(pid, "run_end");
         // Between two runs of a restart policy.
         if status::get(pid, "died").is_some() {
-            return fail(ATTACH_RESTARTING);
+            return client_fail(ATTACH_RESTARTING);
         }
         let limit = Instant::now() + Duration::from_secs(10);
         let attachment = loop {
@@ -910,7 +941,7 @@ pub fn stop(args: &[String]) -> i32 {
             .map(|pid| {
                 status::stop_id(pid);
             })
-            .ok_or_else(|| format!("no such container: {n}")),
+            .ok_or_else(|| no_container(n)),
     })
 }
 
@@ -928,10 +959,10 @@ pub fn kill(args: &[String]) -> i32 {
     };
     each(&names, |n| {
         let pid = match c::resolve(n) {
-            Some(r) => c::running(&r),
-            None => status::resolve(n),
+            Some(r) => c::running(&r).ok_or(format!("container {r} is not running")),
+            None => status::resolve(n).ok_or(format!("No such container: {n}")),
         }
-        .ok_or_else(|| format!("container {n} is not running"))?;
+        .map_err(|e| daemon(format!("cannot kill container: {n}: {e}")))?;
         status::signal_id(pid, signal);
         if let Some(r) = c::resolve(n) {
             announce_with(Some(&r), "kill", &[("signal", &signal.to_string())]);
@@ -960,6 +991,15 @@ pub fn restart(args: &[String]) -> i32 {
     })
 }
 
+/// What the daemon says to `rm` of a container that runs in `pid`.
+pub fn removal_refused(name: &str, pid: u32) -> String {
+    let what = match status::paused(pid) {
+        true => "is paused and must be unpaused first",
+        false => "is running: stop the container before removing or force remove",
+    };
+    format!("cannot remove container \"/{name}\": container {what}")
+}
+
 pub fn rm(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &[]);
     if let Err(e) = unknown(
@@ -975,15 +1015,13 @@ pub fn rm(args: &[String]) -> i32 {
             Some(r) => r,
             None if force => continue,
             None => {
-                code = fail(format!("no such container: {n}"));
+                code = fail(no_container(n));
                 continue;
             }
         };
-        if c::running(&r).is_some() {
+        if let Some(pid) = c::running(&r) {
             if !force {
-                code = fail(format!(
-                    "cannot remove container \"{r}\": it is running (stop it or use -f)"
-                ));
+                code = fail(daemon(removal_refused(&r, pid)));
                 continue;
             }
             stop_one(&r, Some(0), None);
@@ -1020,13 +1058,17 @@ pub fn wait(args: &[String]) -> i32 {
     code
 }
 
+fn not_running(name: &str) -> String {
+    daemon(format!("container {name} is not running"))
+}
+
 pub fn pause(args: &[String], on: bool) -> i32 {
     each(args, |n| {
         let r = target(n)?;
-        let pid = c::running(&r).ok_or_else(|| format!("container {r} is not running"))?;
+        let pid = c::running(&r).ok_or_else(|| not_running(&r))?;
         if on {
             if status::get(pid, "paused").is_some() {
-                return Err(format!("Container {r} is already paused"));
+                return Err(daemon(format!("Container {r} is already paused")));
             }
             // Said first: nothing is to be started in it from here on.
             status::set(pid, "paused", "-");
@@ -1037,7 +1079,7 @@ pub fn pause(args: &[String], on: bool) -> i32 {
                 status::set(pid, "paused", &suspended.join(","));
             }
         } else if !status::unpause(pid) {
-            return Err(format!("Container {r} is not paused"));
+            return Err(daemon(format!("Container {r} is not paused")));
         }
         crate::resources::container_event(&r, if on { "pause" } else { "unpause" });
         Ok(())
@@ -1054,7 +1096,7 @@ pub fn rename(args: &[String]) -> i32 {
     };
     let running = c::running(&r);
     if let Err(e) = c::rename(&r, new) {
-        return fail(e);
+        return fail(daemon(e));
     }
     // A running container goes by the name in the registry, which others look it up in.
     if let Some(pid) = running {
@@ -1841,7 +1883,7 @@ pub fn inspect(args: &[String]) -> i32 {
         };
         match found {
             Some(j) => out.push(j),
-            None => code = fail(format!("No such object: {n}")),
+            None => code = client_fail(format!("Error: No such object: {n}")),
         }
     }
     match format {
@@ -1937,9 +1979,7 @@ pub fn logs(args: &[String]) -> i32 {
         Err(e) => return fail(e),
     };
     if c::unreadable(&c::read(&name)) {
-        return fail(
-            "Error response from daemon: configured logging driver does not support reading",
-        );
+        return fail(daemon("configured logging driver does not support reading"));
     }
     let stamps = has(&flags, &["-t", "--timestamps"]);
     let window = match Window::parse(val(&flags, &["--since"]), val(&flags, &["--until"])) {
@@ -1977,7 +2017,7 @@ pub fn port(args: &[String]) -> i32 {
         return fail("usage: elfo port <container> [port]");
     };
     let Some(j) = inspect_json(n) else {
-        return fail(format!("no such container: {n}"));
+        return fail(no_container(n));
     };
     let want = args.get(1).cloned();
     let Some(map) = j["HostConfig"]["PortBindings"].as_object() else {
@@ -2005,7 +2045,10 @@ pub fn port(args: &[String]) -> i32 {
         }
     }
     if !found && let Some(w) = want {
-        return fail(format!("no public port '{w}' published for {n}"));
+        let proto = if w.contains('/') { "" } else { "/tcp" };
+        return client_fail(format!(
+            "Error: No public port '{w}{proto}' published for {n}"
+        ));
     }
     0
 }
@@ -2019,7 +2062,7 @@ pub fn processes(name: &str, options: &str) -> Result<crate::top::Table, String>
         options
     };
     crate::top::check(options)?;
-    let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
+    let pid = c::running(name).ok_or_else(|| not_running(name))?;
     let other = || {
         format!(
             "cannot tell the processes of {name}: {}",
@@ -2088,9 +2131,12 @@ pub fn stats(args: &[String]) -> i32 {
             }
         } else {
             for n in &names {
-                match target(n).ok().and_then(|r| c::running(&r).map(|p| (r, p))) {
-                    Some(t) => targets.push(t),
-                    None => eprintln!("[loader] no running container: {n}"),
+                match target(n).and_then(|r| {
+                    let pid = c::running(&r).ok_or_else(|| not_running(&r))?;
+                    Ok((r, pid))
+                }) {
+                    Ok(t) => targets.push(t),
+                    Err(e) => say(e),
                 }
             }
         }
@@ -2361,7 +2407,7 @@ pub fn resize(name: &str, rows: u64, cols: u64) {
 
 /// Sends a request to the running container `name` (`input` goes in first, for `-i` and `cp`).
 pub fn ask(name: &str, req: serde_json::Value, input: Option<&[u8]>) -> Result<Pending, String> {
-    let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
+    let pid = c::running(name).ok_or_else(|| not_running(name))?;
     // The container publishes its control folder a moment after it is registered.
     let mut dir = status::get(pid, "ctl_dir");
     for _ in 0..200 {
@@ -2522,10 +2568,7 @@ pub fn exec(args: &[String]) -> i32 {
             }),
     );
     if c::running(&name).is_some_and(status::paused) {
-        return fail(format!(
-            "Error response from daemon: {}",
-            exec_paused(&name)
-        ));
+        return fail(daemon(exec_paused(&name)));
     }
     let keys = match detach_keys(val(&flags, &["--detach-keys"]).unwrap_or("")) {
         Ok(k) => k,
@@ -2538,7 +2581,7 @@ pub fn exec(args: &[String]) -> i32 {
     // `ELFO_TTY=1`: the caller is the terminal, over pipes (a gateway frontend).
     let piped = std::env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
     if tty && interactive && !piped && !crate::tty::stdin_is_console() {
-        return fail("the input device is not a TTY");
+        return client_fail("the input device is not a TTY");
     }
     let req = json!({
         "kind": "exec",
@@ -2672,7 +2715,7 @@ fn request(
         return Ok((code, out));
     }
     if !c::exists(name) {
-        return Err(format!("no such container: {name}"));
+        return Err(no_container(name));
     }
     let (code, out, err) = crate::layer::serve_stopped(name, &req, input)?;
     eprint!("{err}");
@@ -2907,16 +2950,16 @@ pub fn attach(args: &[String]) -> i32 {
         Err(e) => return fail(e),
     };
     let pid = match c::running(&name) {
-        Some(p) if status::paused(p) => return fail(ATTACH_PAUSED),
+        Some(p) if status::paused(p) => return client_fail(ATTACH_PAUSED),
         Some(p) => p,
-        None => return fail(ATTACH_STOPPED),
+        None => return client_fail(ATTACH_STOPPED),
     };
     let tty = service_doc(&name)["tty"] == true;
     let input = !is_on(&flags, "--no-stdin", false) && c::takes_input(&name);
     // `ELFO_TTY=1`: the caller is the terminal, over pipes.
     let piped = std::env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
     if tty && input && !piped && !crate::tty::stdin_is_console() {
-        return fail(
+        return client_fail(
             "cannot attach stdin to a TTY-enabled container because stdin is not a terminal",
         );
     }
@@ -2935,7 +2978,7 @@ pub fn attach(args: &[String]) -> i32 {
 pub fn container_volumes(name: &str) -> Result<Vec<crate::yaml::Value>, String> {
     use crate::yaml::Value;
     let path = c::dir(name).join("compose.json");
-    let text = std::fs::read_to_string(&path).map_err(|_| format!("no such container: {name}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|_| no_container(name))?;
     let doc = crate::yaml::parse(&text)?;
     let services = doc
         .map()

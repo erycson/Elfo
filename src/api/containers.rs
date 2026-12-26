@@ -75,7 +75,10 @@ pub fn route(
         ("POST", [id, "kill"]) => {
             let name = find(id)?;
             if c::running(&name).is_none() {
-                return Err(Failure(409, format!("container {name} is not running")));
+                return Err(Failure(
+                    409,
+                    format!("cannot kill container: {id}: container {name} is not running"),
+                ));
             }
             let signal = req.param("signal").unwrap_or("KILL");
             run(&["kill", "--signal", signal, &name])?;
@@ -96,13 +99,8 @@ pub fn route(
         ("POST", [id, "wait"]) => wait(state, req, &find(id)?, s),
         ("DELETE", [id]) => {
             let name = find(id)?;
-            if c::running(&name).is_some() && !req.flag("force") {
-                return Err(Failure(
-                    409,
-                    format!(
-                        "cannot remove container \"/{name}\": container is running: stop the container before removing or force remove"
-                    ),
-                ));
+            if let Some(pid) = c::running(&name).filter(|_| !req.flag("force")) {
+                return Err(Failure(409, engine::removal_refused(&name, pid)));
             }
             let mut args = vec!["rm"];
             if req.flag("force") {

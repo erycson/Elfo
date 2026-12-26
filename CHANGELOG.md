@@ -85,6 +85,9 @@ All notable changes to this project are written here. The format follows
   one: what that one left behind is removed.
 - Of two TCP sockets bound to one port with `SO_REUSEADDR`, connections reach the one that listens, also when it is
   not the last one bound.
+- The errors that Docker's daemon gives are written as Docker's client writes them, `Error response from daemon: ...`, and no
+  longer with `[loader]` before them, and those of the client itself, as of `attach` to a paused container, have nothing
+  before them. `rm` of a running container, `kill` of a stopped one, `rename`, and a name that is taken have Docker's texts.
 - `run` and `create` refuse `--rm` with a restart policy, and `--no-healthcheck` with `--health-*`, with Docker's messages,
   and the API refuses `AutoRemove` with a restart policy. A `run` that is refused before it makes its container ends with
   125, as in Docker, and no longer with 1, and so does a `create` with options that make no sense.

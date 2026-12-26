@@ -2532,6 +2532,10 @@ fn a_paused_container_refuses_attach_and_gets_its_signals() {
         assert!(err.contains(what), "{args:?}: {err}");
     };
     refused(
+        &["rm", "free"],
+        "Error response from daemon: cannot remove container \"/free\": container is paused and must be unpaused first",
+    );
+    refused(
         &["attach", "free"],
         "You cannot attach to a paused container, unpause it first",
     );
@@ -2568,6 +2572,93 @@ fn a_paused_container_refuses_attach_and_gets_its_signals() {
         "You cannot attach to a stopped container, start it first",
     );
     ok(&["rm", "free", "told"]);
+}
+
+/// What Docker's daemon refuses is written as its client does, and what the client itself refuses
+/// has nothing before it.
+#[test]
+fn refusals_are_written_as_docker_does() {
+    let (home, ctx) = (folder("home-refusals"), folder("ctx-refusals"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    ok(&["run", "-d", "--name", "up", "bb", "sleep", "600"]);
+    ok(&["create", "--name", "down", "bb", "true"]);
+    let id = ok(&["inspect", "-f", "{{.Id}}", "up"]);
+    let check = |args: &[&str], code: i32, said: &[&str]| {
+        let o = elfo(&home, args);
+        let err = String::from_utf8_lossy(&o.stderr).replace('\r', "");
+        assert_eq!(err.lines().collect::<Vec<_>>(), said, "{args:?}");
+        assert_eq!(o.status.code(), Some(code), "{args:?}: {err}");
+    };
+    let daemon = |args: &[&str], code: i32, said: &str| {
+        check(
+            args,
+            code,
+            &[&format!("Error response from daemon: {said}")],
+        );
+    };
+    for command in ["stop", "rm", "pause", "logs", "top", "attach", "restart"] {
+        daemon(&[command, "none"], 1, "No such container: none");
+    }
+    daemon(&["exec", "none", "true"], 1, "No such container: none");
+    daemon(
+        &["exec", "down", "true"],
+        1,
+        "container down is not running",
+    );
+    daemon(&["top", "down"], 1, "container down is not running");
+    daemon(&["unpause", "up"], 1, "Container up is not paused");
+    let said = "cannot kill container: down: container down is not running";
+    daemon(&["kill", "down"], 1, said);
+    let said = "cannot remove container \"/up\": container is running: stop the container before \
+                removing or force remove";
+    daemon(&["rm", "up"], 1, said);
+    let taken = format!(
+        "Conflict. The container name \"/up\" is already in use by container \"{id}\". You have to \
+         remove (or rename) that container to be able to reuse that name."
+    );
+    daemon(&["create", "--name", "up", "bb"], 1, &taken);
+    daemon(&["run", "-d", "--name", "up", "bb"], 125, &taken);
+    let said = format!("Error when allocating new name: {taken}");
+    daemon(&["rename", "down", "up"], 1, &said);
+    let said = "Renaming a container with the same name as its current name";
+    daemon(&["rename", "up", "up"], 1, said);
+    daemon(&["image", "inspect", "none"], 1, "No such image: none");
+    daemon(&["rmi", "none"], 1, "No such image: none");
+    let said = "network none-such not found";
+    daemon(&["run", "--network=none-such", "bb"], 125, said);
+    check(
+        &["start", "none"],
+        1,
+        &[
+            "Error response from daemon: No such container: none",
+            "Error: failed to start containers: none",
+        ],
+    );
+    check(&["inspect", "none"], 1, &["Error: No such object: none"]);
+    let said = "Error: No public port '80/tcp' published for up";
+    check(&["port", "up", "80"], 1, &[said]);
+    let said = "You cannot attach to a stopped container, start it first";
+    check(&["attach", "down"], 1, &[said]);
+    // `State.Error` is what the daemon says, without the words of the client.
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "bad", "--entrypoint=/none", "bb"],
+    );
+    let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+    assert!(err.starts_with("Error response from daemon: "), "{err}");
+    let kept = ok(&["inspect", "-f", "{{.State.Error}}", "bad"]);
+    assert!(
+        !kept.is_empty() && !kept.contains("Error response"),
+        "{kept}"
+    );
+    ok(&["rm", "-f", "up", "down", "bad"]);
 }
 
 /// `top`, as the `ps` of the daemon's machine shows the processes of a container.

@@ -70,7 +70,7 @@ section: 参考
 | 0 到 255 | guest 的退出状态（`exit & 0xff`） |
 | 128 + n | guest 因信号 `n` 而终止 |
 | 137 | 进程在未报告的情况下消失的容器，被健康检查 supervisor 杀死的容器，或被 OOM killer 杀死的进程（128 + 9） |
-| 1 | 加载器错误。消息会以 `[loader] <message>` 的形式打印到 stderr。 |
+| 1 | 加载器错误。消息会以 `[loader] <message>` 的形式打印到 stderr。Docker 也有的消息按 Docker 的写法打印：`Error response from daemon: <message>`；如果是 Docker 客户端的消息，则只打印消息本身。 |
 | 2 | 用法错误 |
 
 ## 命令概览

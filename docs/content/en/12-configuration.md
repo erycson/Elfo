@@ -70,7 +70,7 @@ See [Storage](storage.md#elfo_home-layout) for the table of files and folders.
 | 0 to 255 | The guest's exit status (`exit & 0xff`) |
 | 128 + n | The guest died from signal `n` |
 | 137 | A container whose process disappeared without reporting, one killed by the health supervisor, or a process killed by the OOM killer (128 + 9) |
-| 1 | A loader error. The message is printed as `[loader] <message>` on stderr. |
+| 1 | A loader error. The message is printed as `[loader] <message>` on stderr. One that Docker has too is printed in Docker's words: `Error response from daemon: <message>`, or the message alone if it is of Docker's client. |
 | 2 | Usage error |
 
 ## Command overview

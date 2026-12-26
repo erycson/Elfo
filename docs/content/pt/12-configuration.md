@@ -70,7 +70,7 @@ Veja [Armazenamento](storage.md#estrutura-de-elfo_home) para a tabela de arquivo
 | 0 a 255 | O status de saída do convidado (`exit & 0xff`) |
 | 128 + n | O convidado morreu pelo sinal `n` |
 | 137 | Um contêiner cujo processo desapareceu sem reportar, um morto pelo supervisor de saúde, ou um processo morto pelo OOM killer (128 + 9) |
-| 1 | Um erro do loader. A mensagem é impressa como `[loader] <message>` no stderr. |
+| 1 | Um erro do loader. A mensagem é impressa como `[loader] <message>` no stderr. Uma que o Docker também tem é impressa nas palavras do Docker: `Error response from daemon: <message>`, ou só a mensagem se for do cliente do Docker. |
 | 2 | Erro de uso |
 
 ## Resumo dos comandos

@@ -37,13 +37,34 @@ fn name_in(folder: &std::path::Path, otherwise: &str) -> String {
     fs::read_to_string(folder.join("name")).unwrap_or_else(|_| otherwise.to_string())
 }
 
+/// What the daemon says of a name that it does not accept.
+fn invalid_name(name: &str) -> String {
+    format!("Invalid container name ({name}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed")
+}
+
+/// What it says of one that another container has.
+fn name_taken(name: &str) -> String {
+    let id = read(name).remove("id").unwrap_or_default();
+    format!(
+        "Conflict. The container name \"/{name}\" is already in use by container \"{id}\". \
+         You have to remove (or rename) that container to be able to reuse that name."
+    )
+}
+
 /// Gives the container `old` the name `new`, which must be free.
 pub fn rename(old: &str, new: &str) -> Result<(), String> {
-    if new.is_empty() || new.starts_with('.') || new.contains(['/', '\\', ':', '~']) {
-        return Err(format!("invalid container name: {new}"));
+    if new.is_empty() {
+        return Err("Neither old nor new names may be empty".into());
+    }
+    if new == old {
+        return Err("Renaming a container with the same name as its current name".into());
+    }
+    let refused = |why: String| Err(format!("Error when allocating new name: {why}"));
+    if new.starts_with('.') || new.contains(['/', '\\', ':', '~']) {
+        return refused(invalid_name(new));
     }
     if exists(new) {
-        return Err(format!("the container name \"{new}\" is already in use"));
+        return refused(name_taken(new));
     }
     let folder = dir(old);
     let io = |e: std::io::Error| format!("rename {old}: {e}");
@@ -523,7 +544,8 @@ pub fn start_error(st: &Fields) -> Option<String> {
 }
 
 pub fn set_start_error(name: &str, error: &str) {
-    // A field of the record is one line.
+    // Without what the client says before it. A field of the record is one line.
+    let error = error.strip_prefix(crate::engine::DAEMON).unwrap_or(error);
     let line = error.trim_end().replace('\r', "").replace('\n', "\u{1}");
     set(name, "error", &line);
 }
@@ -624,11 +646,9 @@ pub fn create(
     rm: bool,
 ) -> Result<(), String> {
     if name.is_empty() || name.contains(['/', '\\', ':']) {
-        return Err(format!("invalid container name: {name}"));
+        return Err(crate::engine::daemon(invalid_name(name)));
     }
-    let taken = || {
-        format!("the container name \"{name}\" is already in use (remove it with `elfo rm {name}`)")
-    };
+    let taken = || crate::engine::daemon(name_taken(name));
     if exists(name) {
         return Err(taken());
     }
@@ -777,6 +797,11 @@ pub fn start_awaited(
     hide_console: bool,
     awaited: Option<&str>,
 ) -> Result<Child, String> {
+    // In Docker it is the daemon that starts it.
+    launch(name, hide_console, awaited).map_err(crate::engine::daemon)
+}
+
+fn launch(name: &str, hide_console: bool, awaited: Option<&str>) -> Result<Child, String> {
     use std::os::windows::process::CommandExt;
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;

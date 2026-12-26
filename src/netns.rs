@@ -21,7 +21,7 @@ pub fn resolve(mode: &str) -> Result<String, String> {
         .then(|| c::resolve(given))
         .flatten()
         .and_then(|n| c::read(&n).remove("id"))
-        .ok_or_else(|| format!("No such container: {given}"))?;
+        .ok_or_else(|| crate::engine::no_container(given))?;
     Ok(format!("container:{id}"))
 }
 
@@ -148,9 +148,8 @@ pub fn join(name: &str) -> Result<(), String> {
     if target == name {
         return Err("cannot join own network".to_string());
     }
-    let pid = c::running(&target).ok_or_else(|| {
-        format!("Error response from daemon: cannot join network of a non running container: {id}")
-    })?;
+    let pid = c::running(&target)
+        .ok_or_else(|| format!("cannot join network of a non running container: {id}"))?;
     if status::get(pid, "died").is_some() {
         return Err(format!(
             "container {id} is restarting, wait until the container is running"

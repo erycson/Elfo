@@ -65,7 +65,7 @@ impl From<String> for Failure {
             .filter(|l| !l.starts_with("[loader] warning"))
             .map(|l| {
                 let l = l.strip_prefix("[loader] ").unwrap_or(l);
-                l.strip_prefix("Error response from daemon: ").unwrap_or(l)
+                l.strip_prefix(crate::engine::DAEMON).unwrap_or(l)
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -87,7 +87,10 @@ impl From<String> for Failure {
             || low.contains("being used")
         {
             409
-        } else if low.contains("invalid") || low.contains("unsupported") {
+        } else if ["invalid", "unsupported", "may be empty", "same name as"]
+            .iter()
+            .any(|w| low.contains(w))
+        {
             400
         } else {
             500

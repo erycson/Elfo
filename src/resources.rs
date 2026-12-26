@@ -7,7 +7,7 @@
 //!   networks resolve each other by name (`/etc/hosts` of the guest is refreshed while they run).
 //! * Every change is also written to `ELFO_HOME/events.jsonl`, which `events` reads.
 
-use crate::engine::{fail, has, iso8601, split_flags, unknown, val};
+use crate::engine::{daemon, fail, has, iso8601, split_flags, unknown, val};
 use crate::images::human;
 use crate::{containers as c, sha256, status, store, template};
 use serde_json::{Map, Value, json};
@@ -464,9 +464,10 @@ fn volume_create(args: &[String]) -> i32 {
     }
     let driver = val(&flags, &["-d", "--driver"]).unwrap_or("local");
     if driver != "local" {
-        return fail(format!(
-            "plugin \"{driver}\" not found: only the local driver exists"
-        ));
+        let name = ops.first().map_or("", String::as_str);
+        return fail(daemon(format!(
+            "create {name}: error looking up volume plugin {driver}: plugin \"{driver}\" not found"
+        )));
     }
     let labels = match labels_of(&flags, &["--label"]) {
         Ok(l) => l,
@@ -483,7 +484,7 @@ fn volume_create(args: &[String]) -> i32 {
         }
     }
     if let Err(e) = crate::volume_driver::check(&options) {
-        return fail(e);
+        return fail(daemon(e));
     }
     let name = ops.first().cloned().unwrap_or_else(|| random_id("volume"));
     if volume_names().contains(&name) {
@@ -492,7 +493,7 @@ fn volume_create(args: &[String]) -> i32 {
         return 0;
     }
     if let Err(e) = store::volume(&name) {
-        return fail(e);
+        return fail(daemon(e));
     }
     let meta = json!({"driver": "local", "labels": labels, "options": options, "created": iso8601(c::now())});
     if let Err(e) = write_json(&meta_dir("volumes").join(format!("{name}.json")), &meta) {

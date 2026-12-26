@@ -2,7 +2,7 @@
 //! prune and commit. An image is the tar kept under each of its names; what is expensive to know
 //! about it (ID, size) is cached next to the tar, in `<name>.meta`.
 
-use crate::engine::{fail, has, split_flags, unknown, val};
+use crate::engine::{client_fail, daemon, fail, has, split_flags, unknown, val};
 use crate::{containers as c, image, sha256, store, tar, template};
 use serde_json::{Value, json};
 use std::fs;
@@ -20,7 +20,8 @@ fn meta_path(name: &str) -> std::path::PathBuf {
 
 /// ID, creation time and size of the image stored under `name` (full name).
 pub fn meta(name: &str) -> Result<Meta, String> {
-    let tarfile = store::find_image(name).ok_or_else(|| format!("no such image: {name}"))?;
+    let tarfile =
+        store::find_image(name).ok_or_else(|| daemon(format!("No such image: {name}")))?;
     let mp = meta_path(name);
     let fresh = |a: &std::path::Path, b: &std::path::Path| {
         matches!((fs::metadata(a).and_then(|m| m.modified()), fs::metadata(b).and_then(|m| m.modified())),
@@ -72,7 +73,7 @@ pub fn resolve(arg: &str) -> Result<String, String> {
             return Ok(first.clone());
         }
     }
-    Err(format!("No such image: {arg}"))
+    Err(daemon(format!("No such image: {arg}")))
 }
 
 /// `repo` and `tag` of a full name (`host:5000/a/b:1` → `host:5000/a/b`, `1`).
@@ -366,10 +367,10 @@ pub fn rmi(args: &[String]) -> i32 {
             vec![full.clone()]
         } else {
             if siblings.len() > 1 && !force {
-                code = fail(format!(
+                code = fail(daemon(format!(
                     "conflict: unable to delete {} (must be forced) - image is referenced in multiple repositories",
                     short(&m.id)
-                ));
+                )));
                 continue;
             }
             siblings.clone()
@@ -377,10 +378,10 @@ pub fn rmi(args: &[String]) -> i32 {
         if let Some(cn) = targets.iter().find_map(|t| used_by(t, &m.id))
             && !force
         {
-            code = fail(format!(
+            code = fail(daemon(format!(
                 "conflict: unable to remove repository reference \"{arg}\" (must force) - container {cn} is using its referenced image {}",
                 short(&m.id)
-            ));
+            )));
             continue;
         }
         for t in &targets {
@@ -1061,7 +1062,7 @@ pub fn login(args: &[String]) -> i32 {
         read_line()
     };
     if user.is_empty() || pass.is_empty() {
-        return fail("Error: Cannot perform an interactive login from a non TTY device");
+        return client_fail("Error: Cannot perform an interactive login from a non TTY device");
     }
     match crate::registry::login(&server, &user, &pass) {
         Ok(()) => {

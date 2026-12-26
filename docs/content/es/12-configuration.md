@@ -70,7 +70,7 @@ Consulta [Almacenamiento](storage.md#estructura-de-elfo_home) para ver la tabla 
 | 0 a 255 | El estado de salida del invitado (`exit & 0xff`) |
 | 128 + n | El invitado murió por la señal `n` |
 | 137 | Un contenedor cuyo proceso desapareció sin informar, uno terminado por el supervisor de salud, o un proceso terminado por el OOM killer (128 + 9) |
-| 1 | Un error del cargador. El mensaje se imprime como `[loader] <message>` en stderr. |
+| 1 | Un error del cargador. El mensaje se imprime como `[loader] <message>` en stderr. Uno que Docker también tiene se imprime con las palabras de Docker: `Error response from daemon: <message>`, o solo el mensaje si es del cliente de Docker. |
 | 2 | Error de uso |
 
 ## Resumen de comandos

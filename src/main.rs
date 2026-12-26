@@ -191,7 +191,7 @@ fn main() {
                 args = a;
             }
             Err(e) => {
-                eprintln!("[loader] {e}");
+                engine::say(&e);
                 exit(1);
             }
         }
@@ -205,7 +205,7 @@ fn main() {
         && env::var_os(attach::VAR_HELD).is_none()
         && let Err(e) = engine::fetch_for_file(&args[1..])
     {
-        eprintln!("[loader] {e}");
+        engine::say(&e);
         exit(1);
     }
     let program = &args[0].clone();
@@ -220,7 +220,7 @@ fn main() {
         && c.restart != health::Restart::Never
     {
         if let Err(m) = fix_ports(&e, &mut c) {
-            eprintln!("[loader] {m}");
+            engine::say(&m);
             exit(1);
         }
         let image = e.image.clone().unwrap_or_else(|| c.image.clone());
@@ -239,7 +239,7 @@ fn main() {
         && let Ok(Some(c)) = e.compose()
     {
         exit(sandbox::hold(&c).unwrap_or_else(|e| {
-            eprintln!("[loader] {e}");
+            engine::say(&e);
             start_failed(&e)
         }));
     }
@@ -247,7 +247,7 @@ fn main() {
         match prepare_image(&args[1..]) {
             Ok(i) => Some(i),
             Err(e) => {
-                eprintln!("[loader] {e}");
+                engine::say(&e);
                 exit(start_failed(&e));
             }
         }
@@ -266,7 +266,7 @@ fn main() {
         match sandbox::run_child() {
             Ok(code) => exit(code as i32),
             Err(e) => {
-                eprintln!("[loader] {e}");
+                engine::say(&e);
                 exit(1);
             }
         }
@@ -278,7 +278,7 @@ fn main() {
         None => loader::run(Path::new(program), &args),
     };
     tty::finish();
-    eprintln!("[loader] {e}");
+    engine::say(&e);
     exit(start_failed(&e));
 }
 
@@ -480,7 +480,7 @@ fn command_store(cmd: &str, a: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("[loader] {e}");
+            engine::say(&e);
             1
         }
     }
@@ -521,7 +521,7 @@ fn command_build(a: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("[loader] {e}");
+            engine::say(&e);
             1
         }
     }
@@ -683,7 +683,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             .join("elfo-unix")
             .join(format!("api{}", std::process::id()));
         if let Err(e) = api::serve_guest(&socket) {
-            eprintln!("[loader] {e}");
+            engine::say(&e);
             exit(1);
         }
         // SAFETY: the server thread only reads the environment saved at start.
@@ -692,7 +692,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if !matches!(mode, sandbox::Mode::AppContainer)
         && let Err(e) = forward::serve()
     {
-        eprintln!("[loader] {e}");
+        engine::say(&e);
         exit(1);
     }
     match mode {

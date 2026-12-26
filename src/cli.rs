@@ -287,7 +287,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                         svc.insert("network_mode".into(), json!(n));
                     }
                     // No container has an empty name.
-                    "container:" => return Err("No such container: ".into()),
+                    "container:" => return Err(crate::engine::no_container("")),
                     _ if crate::netns::target_of(&n).is_some() => {
                         svc.insert("network_mode".into(), json!(n));
                     }
