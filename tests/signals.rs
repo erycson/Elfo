@@ -43,6 +43,18 @@ fn cpu_timers_count_the_work() {
     );
 }
 
+/// A signal is delivered to a thread that makes no call after it, wherever it was caught.
+#[test]
+fn a_signal_reaches_a_thread_that_only_computes() {
+    let out = run_loader(&fixture("musl/late"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "0 late of 2000\n",
+        "{}",
+        describe(&out)
+    );
+}
+
 /// A signal always ends the wait of a write in a full pipe, and what the reader took is counted.
 #[test]
 fn a_signal_ends_a_write_that_waits_in_a_pipe() {
