@@ -2195,7 +2195,9 @@ fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
         }
         drain(&mut kept);
         if c::running(&p.name) != Some(p.pid) {
-            break 137;
+            // It may have answered and ended since the code was looked at.
+            drain(&mut kept);
+            break p.code().unwrap_or(137);
         }
         if interrupted() {
             break 130;

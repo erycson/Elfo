@@ -100,6 +100,7 @@ All notable changes to this project are written here. The format follows
   timer of CPU time is no longer interrupted a hundred times per second to look at it.
 - Threads that open, close and remove the same files in memory at once no longer crash the program: a file could
   be let go of twice, and its memory given to two others.
+- `exec` gives the status of its command when the container ends right after it, instead of 137.
 
 ## [0.2.4] - 2026-12-25
 
