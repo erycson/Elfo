@@ -609,13 +609,13 @@ fn map_image(elf: &Elf, data: &Arc<Vec<u8>>, kept: &mut Vec<Loaded>) -> Result<u
         }
         None => {
             let base = elf_image::load(elf, data)?;
-            let blocks = rewrite::block_count();
+            let blocks = rewrite::blocks();
             let found = rewrite::rewrite(elf, base, data);
             veh::add_sites(found.sites);
             elf_image::protect(elf, base)?;
             mm::gate(&found.suspects);
             let mut ranges = vec![elf_image::extent(elf, base)];
-            ranges.extend(rewrite::blocks_from(blocks));
+            ranges.extend(rewrite::blocks().iter().filter(|b| !blocks.contains(b)));
             // A large file is not kept read, so no execve would find it again.
             match elf_image::data_pages(elf, base) {
                 Some(writable) if data.len() <= exec::LARGEST_KEPT => {

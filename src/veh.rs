@@ -60,6 +60,7 @@ pub fn site(ip: u64) -> Option<Instruction> {
 pub fn keep_sites(ranges: &[(u64, u64)]) {
     SITES.write().expect("sites table poisoned").keep(ranges);
     crate::rewrite::plain::keep(ranges);
+    crate::rewrite::keep_blocks(ranges);
 }
 
 /// Installs the handler (once, before jumping into the guest).

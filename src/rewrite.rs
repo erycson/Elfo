@@ -1005,16 +1005,9 @@ fn finish_in(t: &Tramp, at: u64, c: &mut Vec<u8>) {
     c.extend_from_slice(&(rel as i32).to_le_bytes());
 }
 
-/// How many stub blocks there are: with `blocks_from`, what one image added.
-pub fn block_count() -> usize {
-    BLOCKS.read().map_or(0, |b| b.len())
-}
-
-/// The stub blocks made after the first `n`.
-pub fn blocks_from(n: usize) -> Vec<(u64, u64)> {
-    BLOCKS
-        .read()
-        .map_or_else(|_| Vec::new(), |b| b[n..].to_vec())
+/// The stub blocks there are.
+pub fn blocks() -> Vec<(u64, u64)> {
+    BLOCKS.read().map_or_else(|_| Vec::new(), |b| b.clone())
 }
 
 /// Rewrites the executable sections of an image loaded at `base`, read from `file`, and returns
@@ -1425,6 +1418,20 @@ fn install(tramps: &[Tramp], end: u64, code: &[u8]) -> Option<Block> {
 /// Stub blocks: loader code outside any module.
 static BLOCKS: std::sync::RwLock<Vec<(u64, u64)>> = std::sync::RwLock::new(Vec::new());
 
+/// The stubs in `a..b` are gone: something else may be there next.
+pub fn forget_blocks(a: u64, b: u64) {
+    if let Ok(mut l) = BLOCKS.write() {
+        l.retain(|&(begin, _)| !(a..b).contains(&begin));
+    }
+}
+
+/// execve: the stubs of the old program are gone, except in these ranges.
+pub fn keep_blocks(ranges: &[(u64, u64)]) {
+    if let Ok(mut l) = BLOCKS.write() {
+        l.retain(|&(at, _)| ranges.iter().any(|&(a, b)| (a..b).contains(&at)));
+    }
+}
+
 /// Is `rip` in a trampoline, with the guest state half-way through?
 pub fn em_stub(rip: u64) -> bool {
     BLOCKS
@@ -1525,6 +1532,17 @@ pub fn in_range(block: u64, ips: &[u64]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_where_stubs_were_is_no_stub() {
+        let (a, b) = (0x10_0000, 0x11_0000);
+        BLOCKS.write().unwrap().push((a, b));
+        assert!(em_stub(a) && em_stub(b - 1) && !em_stub(b));
+        forget_blocks(b, b + GRAN);
+        assert!(em_stub(a));
+        forget_blocks(a, b);
+        assert!(!em_stub(a));
+    }
 
     /// The disassembly of `code`, whose first byte is known to be an instruction, as are the
     /// `functions`.

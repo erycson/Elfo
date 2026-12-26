@@ -818,6 +818,7 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
     crate::charge::freeing(a, b - a);
     st.images.retain(|i| !i.overlaps(a, b));
     forget_points(st, a, b);
+    rewrite::forget_blocks(a, b);
     divide_view(st, a)?;
     divide_view(st, b)?;
     divide_vma(st, a);
@@ -829,6 +830,7 @@ fn remove(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
         if let Some(v) = st.views.remove(&s) {
             if matches!(*v.origin, Origin::Stubs) {
                 stubs.push((s, s + v.len));
+                rewrite::forget_blocks(s, s + v.len);
             }
             let gone: Vec<u64> = st.dirty.range(s..s + v.len).copied().collect();
             for p in gone {
