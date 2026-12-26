@@ -184,6 +184,29 @@ pub fn written_in(no: u64, read: impl Fn(u64, *mut c_void, usize) -> bool) -> Ve
     out
 }
 
+/// Whether the file at `no` is still there for process `pid`, which ended: it counts as one that has it,
+/// or the file is being deleted. For the OOM killer: `read` copies memory of a process of the
+/// container.
+pub fn keeps(no: u64, pid: u32, read: impl Fn(u64, *mut c_void, usize) -> bool) -> bool {
+    let (mut known, mut owners) = (Known::default(), Vector::EMPTY);
+    let at = no + offset_of!(Node, owners) as u64;
+    if !read(no, (&raw mut known).cast(), size_of::<Known>())
+        || known.ino == 0
+        || !read(at, (&raw mut owners).cast(), size_of::<Vector>())
+    {
+        return false;
+    }
+    if owners.len() == 0 {
+        let mut names = 0u64;
+        let at = no + offset_of!(Node, names) as u64;
+        return read(at, (&raw mut names).cast(), 8) && names == 0;
+    }
+    // Read while it may change: no more than the processes there can be.
+    let mut all = vec![0u32; owners.len().min(4096)];
+    let bytes = size_of_val(&all[..]);
+    read(owners.home(), all.as_mut_ptr().cast(), bytes) && all.contains(&pid)
+}
+
 /// The file, in the common memory.
 #[repr(C)]
 struct Node {

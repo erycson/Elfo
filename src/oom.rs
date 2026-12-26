@@ -49,9 +49,10 @@ use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
     INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE, ProcessMemoryPriority, SetEvent, SetProcessInformation, SetWaitableTimer,
-    TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetEvent, SetProcessInformation,
+    SetWaitableTimer, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 #[link(name = "ntdll")]
@@ -932,6 +933,10 @@ fn shares(limit: usize, all: &[(usize, bool)]) -> Vec<usize> {
         .collect()
 }
 
+/// How long a kill waits for the memory of the one before: on Linux the reaper tries ten times
+/// (`MAX_OOM_REAP_RETRIES`), a tenth of a second apart, and then another process may go.
+const REAP: Duration = Duration::from_secs(1);
+
 struct Monitor {
     job: HANDLE,
     /// The last kill of `rescue`.
@@ -953,6 +958,8 @@ struct Monitor {
     /// After a kill, what was still charged: tmpfs pages outlive their writer, and only new
     /// charges kill again, as on Linux.
     held: usize,
+    /// The last process killed, the files in memory it had mapped, and when: see [`Monitor::reaping`].
+    reaped: Option<(u32, Vec<u64>, Instant)>,
     reported: Report,
     /// Looks in a row at which nothing moved: the pause grows while they pile up.
     calm: u32,
@@ -990,6 +997,7 @@ impl Monitor {
             peak_after: Instant::now(),
             now: Report::default(),
             held: 0,
+            reaped: None,
             reported: Report::default(),
             calm: 0,
             written: (0, 0),
@@ -1027,6 +1035,8 @@ impl Monitor {
                 | PROCESS_SET_INFORMATION
                 | PROCESS_TERMINATE
                 | PROCESS_SUSPEND_RESUME
+                // The end of one killed is waited for.
+                | PROCESS_SYNCHRONIZE
                 | PROCESS_DUP_HANDLE;
             // SAFETY: closed by `Process::drop`.
             let handle = unsafe { OpenProcess(access, 0, pid) };
@@ -1460,7 +1470,7 @@ impl Monitor {
             self.resume();
             return;
         }
-        if used <= self.held {
+        if used <= self.held || self.reaping() {
             return;
         }
         let Some((pid, v)) = self.victim(&all, bound) else {
@@ -1481,6 +1491,30 @@ impl Monitor {
             false => used - v.min(used),
         };
         self.kill(pid, killed);
+    }
+
+    /// Whether the last process killed still has memory to give back: nobody else is killed
+    /// meanwhile, as on Linux. What it had mapped to share stays charged until its parent, or who
+    /// watches in its place, notes its end.
+    fn reaping(&mut self) -> bool {
+        let Some((pid, files, at)) = &self.reaped else {
+            return false;
+        };
+        let any = self.processes.values().find(|p| p.account != 0);
+        let there = at.elapsed() < REAP
+            && any.is_some_and(|p| {
+                let has = |&file: &u64| {
+                    crate::ram::keeps(file, *pid, |from, to, n| read_into(p.handle, from, to, n))
+                };
+                files.iter().any(has)
+            });
+        if !there {
+            // What was counted before this may still have it: the next look decides.
+            self.reaped = None;
+            self.looked = None;
+            self.whole = true;
+        }
+        true
     }
 
     /// Whom Linux would kill (`oom_badness`), and the bytes it has: the most of its memory, resident or
@@ -1522,7 +1556,9 @@ impl Monitor {
         let Some(p) = self.processes.remove(&pid) else {
             return;
         };
-        // SAFETY: a handle with the right to terminate.
+        let mut files: Vec<u64> = views(p.handle, p.account).iter().map(|v| v[2]).collect();
+        files.retain(|&file| file != 0);
+        // SAFETY: a handle with the right to terminate, and to wait for the end.
         unsafe {
             let code = crate::process::killed_code(crate::signals::SIGKILL);
             crate::files::socket::closing::close_of(p.handle);
@@ -1532,6 +1568,7 @@ impl Monitor {
             // Gone before the next look, or it would be counted again.
             WaitForSingleObject(p.handle, 1000);
         }
+        self.reaped = Some((pid, files, Instant::now()));
         self.now.kills += 1;
         self.rebalance = true;
         killed();

@@ -47,6 +47,9 @@ All notable changes to this project are written here. The format follows
   while the one that went over the limit still has it. It used to go by what was resident, could
   pick a helper after the process that had used the memory gave it back, and counted the console of
   Windows as a process of the container.
+- The OOM killer waits for the memory of the process it killed, up to a second as on Linux, before it
+  takes another. On a busy machine it could end every process of the container, one after the
+  other, for memory the first had held.
 - Small writes to a pipe cost what they did before 0.2.4, 40 % less than in it: Windows was asked
   for the room of the pipe before each one.
 - `sendfile` from a pipe, a socket or a terminal fails with `EINVAL`, as on Linux, and programs go on
