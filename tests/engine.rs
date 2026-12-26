@@ -2956,3 +2956,356 @@ fn each_run_of_a_restart_policy_has_its_input() {
     }
     assert!(elfo(&home, &["rm", "-f", "r"]).status.success());
 }
+
+/// A published host port that is free now.
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    l.local_addr().expect("address").port()
+}
+
+/// What the server behind the host's `port` says, within the deadline.
+fn fetched(port: u16) -> String {
+    use std::io::Read;
+    let wait = std::time::Duration::from_secs(10);
+    let begin = std::time::Instant::now();
+    loop {
+        let mut answer = String::new();
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(wait));
+            let _ = s.read_to_string(&mut answer);
+        }
+        if !answer.is_empty() || begin.elapsed() > wait * 3 {
+            return answer;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// A server on `ip:port` that says `word` to whoever connects.
+fn server(word: &str, ip: &str, port: u16) -> String {
+    format!(
+        "exec /bin/busybox timeout -k 5 100 \
+         /bin/busybox nc -lk -s {ip} -p {port} -e /bin/busybox echo {word}"
+    )
+}
+
+/// What the server on `ip:port` says, asked until it is served.
+fn get(ip: &str, port: u16) -> String {
+    format!(
+        "i=0; until said=$(/bin/busybox nc -w 5 {ip} {port} </dev/null) && [ -n \"$said\" ]; do \
+         i=$((i+1)); [ $i -lt 300 ] || exit 1; /bin/busybox sleep 0.1; done; echo \"$said\""
+    )
+}
+
+#[test]
+fn network_of_another_container() {
+    let (home, ctx) = (folder("home-netns"), folder("ctx-netns"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    let port = free_port();
+    let publish = format!("{port}:8000");
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "elfonc-t",
+        "-h",
+        "shared-host",
+        "--add-host",
+        "db:10.1.2.3",
+        "-p",
+        &publish,
+        "bb",
+        "sh",
+        "-c",
+        // It serves on its loopback, and asks what a joined container serves there.
+        &format!(
+            "{{ {}; }} & {}; wait",
+            server("target", "127.0.0.1", 7000),
+            get("127.0.0.1", 8000)
+        ),
+    ]);
+    let id = ok(&["inspect", "-f", "{{.Id}}", "elfonc-t"]);
+    let id = id.trim();
+
+    // Its loopback, names and interfaces.
+    let script = format!(
+        "{}; /bin/busybox hostname; /bin/busybox cat /etc/hosts /etc/resolv.conf; \
+         /bin/busybox ip addr",
+        get("127.0.0.1", 7000)
+    );
+    let own = ok(&["exec", "elfonc-t", "/bin/busybox", "ip", "addr"]);
+    let seen = ok(&[
+        "run",
+        "--rm",
+        "--name",
+        "elfonc-a",
+        "--network",
+        "container:elfonc-t",
+        "bb",
+        "sh",
+        "-c",
+        &script,
+    ]);
+    assert!(seen.starts_with("target\nshared-host\n"), "{seen}");
+    assert!(seen.contains("10.1.2.3\tdb"), "{seen}");
+    for line in own.lines().filter(|l| l.contains("inet ")) {
+        assert!(seen.contains(line), "{line:?} is not in {seen}");
+    }
+
+    // The other way, and the port the target publishes leads to whoever listens in it.
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "elfonc-b",
+        "--net=container:elfonc-t",
+        "bb",
+        "sh",
+        "-c",
+        &server("joined", "0.0.0.0", 8000),
+    ]);
+    let got = until(&home, &["logs", "elfonc-t"], |o| text(o).contains("joined"));
+    assert_eq!(text(&got), "joined\n", "{}", describe(&got));
+    let answer = fetched(port);
+    assert!(answer.contains("joined"), "{answer:?}");
+
+    // One that joins a joined container is in the same namespace.
+    let got = ok(&[
+        "run",
+        "--rm",
+        "--name",
+        "elfonc-c",
+        "--network",
+        "container:elfonc-b",
+        "bb",
+        "sh",
+        "-c",
+        &get("127.0.0.1", 7000),
+    ]);
+    assert_eq!(got, "target\n");
+
+    for name in ["elfonc-t", "elfonc-b"] {
+        let mode = ok(&["inspect", "-f", "{{.HostConfig.NetworkMode}}", name]);
+        let wanted = if name == "elfonc-t" {
+            "bridge".to_string()
+        } else {
+            format!("container:{id}")
+        };
+        assert_eq!(mode.trim(), wanted, "{name}");
+    }
+    let o = elfo(&home, &["network", "connect", "bridge", "elfonc-b"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("cannot be connected to any other network"),
+        "{}",
+        describe(&o)
+    );
+    ok(&["rm", "-f", "elfonc-b", "elfonc-t"]);
+}
+
+/// Without an interface, or with the machine's.
+#[test]
+fn network_of_a_container_without_networks() {
+    let (home, ctx) = (folder("home-netns2"), folder("ctx-netns2"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    for mode in ["none", "host"] {
+        let target = format!("elfonc-{mode}");
+        let port = free_port();
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            &target,
+            "--network",
+            mode,
+            "bb",
+            "sh",
+            "-c",
+            &server(mode, "127.0.0.1", port),
+        ]);
+        let network = format!("container:{target}");
+        let script = format!("{}; /bin/busybox ip -o link", get("127.0.0.1", port));
+        let seen = ok(&[
+            "run",
+            "--rm",
+            "--network",
+            &network,
+            "bb",
+            "sh",
+            "-c",
+            &script,
+        ]);
+        assert!(seen.starts_with(&format!("{mode}\n")), "{seen}");
+        assert_eq!(seen.contains("eth0"), mode == "host", "{seen}");
+        ok(&["rm", "-f", &target]);
+    }
+}
+
+#[test]
+fn network_of_another_container_refusals() {
+    let (home, ctx) = (folder("home-netns3"), folder("ctx-netns3"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    let told = |args: &[&str], message: &str| {
+        let o = elfo(&home, args);
+        assert!(!o.status.success(), "{args:?}: {}", describe(&o));
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(said.contains(message), "{args:?}: {said}");
+    };
+    let joined = "--network=container:elfonc-s";
+    told(&["create", joined, "bb"], "No such container: elfonc-s");
+    told(
+        &["create", "--network=container:", "bb"],
+        "invalid container format container:<name|id>",
+    );
+    ok(&["create", "--name", "elfonc-s", "bb", "true"]);
+    let id = ok(&["inspect", "-f", "{{.Id}}", "elfonc-s"]);
+    let not_running = format!(
+        "cannot join network of a non running container: {}",
+        id.trim()
+    );
+    for (option, message) in [
+        (
+            "-p=8080:80",
+            "port publishing and the container type network mode",
+        ),
+        ("-P", "port publishing and the container type network mode"),
+        (
+            "--expose=80",
+            "port exposing and the container type network mode",
+        ),
+        ("--hostname=h", "hostname and the network mode"),
+        (
+            "--add-host=a:1.2.3.4",
+            "custom host-to-IP mapping and the network mode",
+        ),
+        ("--dns=1.1.1.1", "dns and the network mode"),
+        (
+            "--mac-address=02:42:ac:11:00:09",
+            "mac-address and the network mode",
+        ),
+        (
+            "--link=elfonc-s:x",
+            "container type network can't be used with links",
+        ),
+        (
+            "--network-alias=x",
+            "network-scoped alias is supported only",
+        ),
+        (
+            "--ip=172.17.0.9",
+            "user specified IP address is supported on user defined",
+        ),
+        (
+            "--network=mine",
+            "cannot attach both user-defined and non-user-defined",
+        ),
+    ] {
+        told(&["create", joined, option, "bb"], message);
+    }
+    // The creation succeeds, as in Docker; the start does not.
+    told(
+        &["run", "--name", "elfonc-r", joined, "bb", "true"],
+        &not_running,
+    );
+    told(&["start", "elfonc-r"], &not_running);
+    told(
+        &["run", "-d", "--name", "elfonc-d", joined, "bb", "true"],
+        &not_running,
+    );
+    let status = ok(&["inspect", "-f", "{{.State.Status}}", "elfonc-r"]);
+    assert_eq!(status.trim(), "created");
+
+    // A target that another version of Elfo started.
+    ok(&["rm", "elfonc-s"]);
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "elfonc-s",
+        "bb",
+        "timeout",
+        "-k",
+        "5",
+        "100",
+        "/bin/busybox",
+        "sleep",
+        "90",
+    ]);
+    let (path, _) = record(&home, "elfonc-s");
+    let other = "cannot join network of container elfonc-s: \
+                 another version of Elfo started it, restart it with this one";
+    forget(&path, "netns");
+    told(&["run", "--rm", joined, "bb", "true"], other);
+    ok(&["restart", "-t", "1", "elfonc-s"]);
+    let (path, _) = record(&home, "elfonc-s");
+    of_another_shape(&path);
+    told(&["run", "--rm", joined, "bb", "true"], other);
+    ok(&["rm", "-f", "elfonc-s", "elfonc-r", "elfonc-d"]);
+}
+
+/// Compose reaches it the same way, and recreates who joined a container it recreated.
+#[test]
+fn compose_network_of_another_service() {
+    let (home, ctx) = (folder("home-netns4"), folder("ctx-netns4"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let file = ctx.join("compose.yaml");
+    let yaml = format!(
+        "name: elfonc\nservices:\n  web:\n    image: bb\n    entrypoint: [\"/bin/busybox\", \"sh\", \"-c\"]\n    \
+         command: ['{}']\n  side:\n    image: bb\n    network_mode: service:web\n    \
+         entrypoint: [\"/bin/busybox\", \"sh\", \"-c\"]\n    command: ['{}; exec /bin/busybox sleep 90']\n",
+        server("web", "127.0.0.1", 7000).replace('$', "$$"),
+        get("127.0.0.1", 7000).replace('$', "$$"),
+    );
+    std::fs::write(&file, yaml).expect("write");
+    let f = file.to_str().expect("utf8");
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    let joined = |web: &str| {
+        let mode = ok(&[
+            "inspect",
+            "-f",
+            "{{.HostConfig.NetworkMode}}",
+            "elfonc-side-1",
+        ]);
+        assert_eq!(mode.trim(), format!("container:{}", web.trim()));
+        let logs = until(&home, &["logs", "elfonc-side-1"], |o| {
+            text(o).contains("web")
+        });
+        assert!(text(&logs).contains("web"), "{}", describe(&logs));
+    };
+    let web = || ok(&["inspect", "-f", "{{.Id}}", "elfonc-web-1"]);
+    ok(&["compose", "-f", f, "up", "-d"]);
+    let first = web();
+    joined(&first);
+    ok(&["compose", "-f", f, "up", "-d", "--force-recreate", "web"]);
+    ok(&["compose", "-f", f, "up", "-d"]);
+    let second = web();
+    assert_ne!(first, second);
+    joined(&second);
+    ok(&["compose", "-f", f, "down", "-t", "1"]);
+}

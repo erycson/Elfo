@@ -1776,7 +1776,7 @@ impl Socket {
             let (mut private, mut shown) = (false, None);
             if let Some((ip, _)) = crate::ports::address_of(&h) {
                 if ip.is_loopback() {
-                    private = !crate::ports::nics().is_empty();
+                    private = !crate::ports::nics().is_empty() || crate::ports::isolated();
                 } else if crate::ports::is_own(ip) {
                     shown = Some(ip);
                     if h.len() >= 24 {

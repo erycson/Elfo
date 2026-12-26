@@ -270,6 +270,12 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                     "none" | "host" | "bridge" | "default" => {
                         svc.insert("network_mode".into(), json!(n));
                     }
+                    "container:" => {
+                        return Err("invalid container format container:<name|id>".into());
+                    }
+                    _ if crate::netns::target_of(&n).is_some() => {
+                        svc.insert("network_mode".into(), json!(n));
+                    }
                     _ => networks.push(n),
                 }
             }
@@ -517,6 +523,34 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
         }
     }
     let image = image.ok_or("`run` needs an image")?;
+    if svc
+        .get("network_mode")
+        .and_then(Value::as_str)
+        .and_then(crate::netns::target_of)
+        .is_some()
+    {
+        if !networks.is_empty() {
+            return Err(
+                "conflicting options: cannot attach both user-defined and non-user-defined \
+                 network-modes"
+                    .into(),
+            );
+        }
+        if !aliases.is_empty() {
+            return Err(
+                "network-scoped alias is supported only for containers in user defined networks"
+                    .into(),
+            );
+        }
+        if user_ip {
+            return Err(
+                "user specified IP address is supported on user defined networks only".into(),
+            );
+        }
+        if let Some(refused) = crate::netns::conflict(&svc) {
+            return Err(refused.into());
+        }
+    }
     if user_ip && networks.is_empty() {
         return Err(
             "invalid config for network bridge: invalid endpoint settings:

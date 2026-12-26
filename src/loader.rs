@@ -277,9 +277,11 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     let container = crate::status::current_id().and_then(|id| crate::status::field(id, "name"));
     let rules = container
         .as_deref()
-        .map(crate::resources::network_rules)
+        .map(|c| crate::resources::network_rules(&crate::netns::owner(c)))
         .unwrap_or_default();
     let mut ports = m.ports.clone();
+    // A port published by the joined container leads to whoever listens on it in the namespace.
+    ports.extend(crate::ports::from_field(&m.netns_ports));
     if let Some(host_ip) = &rules.host_ip {
         for p in ports.iter_mut().filter(|p| p.ip.is_empty()) {
             p.ip.clone_from(host_ip);
@@ -293,13 +295,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         crate::ports::close();
     }
     // Two stores may hold projects of the same name: their services never meet.
-    let home = crate::store::home();
-    let project = if m.project.is_empty() {
-        String::new()
-    } else {
-        format!("{}|{}", home.to_string_lossy().to_lowercase(), m.project)
-    };
-    crate::ports::join_project(&project, m.service_index);
+    crate::ports::join_project(&crate::ports::project_key(&m.project), m.service_index);
     // Docker names a container after its id when no `hostname` is given.
     let hostname = if m.hostname.is_empty() {
         std::env::var(VAR_HOSTNAME).unwrap_or_default()

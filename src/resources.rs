@@ -1473,6 +1473,14 @@ fn network_connect(args: &[String]) -> i32 {
     let [net, ctr] = ops.as_slice() else {
         return fail("network connect: requires exactly 2 arguments");
     };
+    if c::resolve(ctr)
+        .is_some_and(|c| crate::netns::target_of(&crate::netns::mode_of(&c)).is_some())
+    {
+        return fail(
+            "Error response from daemon: container sharing network namespace with another \
+             container or host cannot be connected to any other network",
+        );
+    }
     let Some(n) = network_resolve(net) else {
         return fail(format!(
             "Error response from daemon: network {net} not found"
@@ -1916,10 +1924,12 @@ fn publish_running() {
         let Some(name) = f.get("name") else {
             continue;
         };
-        if !c::spec(name).contains_key("networks") {
+        // A container that joined another has that other's network.
+        let owner = crate::netns::owner(name);
+        if !c::spec(&owner).contains_key("networks") {
             continue;
         }
-        let text: String = hosts_of(name, &peers)
+        let text: String = hosts_of(&owner, &peers)
             .iter()
             .map(|(h, ip)| format!("{ip}\t{h}\n"))
             .collect();

@@ -171,6 +171,9 @@ struct Network {
     service: u32,
     project: u64,
     frame: *const Frame,
+    /// The listeners on the loopback, which only the containers of one namespace reach: a
+    /// section of its own, with the same layout.
+    local: *const Frame,
 }
 
 // SAFETY: the shared memory is only touched through atomics and lives as long as the process.
@@ -185,21 +188,55 @@ fn project_name_hash(project: &str) -> u64 {
     })
 }
 
+/// The name of `project`'s network: two stores may hold projects of the same name, whose
+/// services never meet.
+pub fn project_key(project: &str) -> String {
+    if project.is_empty() {
+        return String::new();
+    }
+    let home = crate::store::home();
+    format!("{}|{project}", home.to_string_lossy().to_lowercase())
+}
+
+fn share(name: &str) -> Option<*const Frame> {
+    let name = Name::fixed(&format!("net-{:016x}", project_name_hash(name)));
+    section::share::<Frame>(&name).map(|(frame, _)| frame)
+}
+
 /// Joins the project's network as service number `service` (from 1); 0 means no project.
 pub fn join_project(project: &str, service: u32) {
     if project.is_empty() || service == 0 {
         *NETWORK.lock().expect("ports") = None;
         return;
     }
-    let name = Name::fixed(&format!("net-{:016x}", project_name_hash(project)));
-    let Some((frame, _)) = section::share::<Frame>(&name) else {
+    let (Some(frame), Some(local)) = (share(project), share(&format!("{project}\0lo"))) else {
         return;
     };
     *NETWORK.lock().expect("ports") = Some(Network {
         service,
         project: project_name_hash(project),
         frame,
+        local,
     });
+}
+
+/// Before the container that owns number `service` starts: nothing listens in its namespace.
+/// The sections stay open in this process, which lives as long as the container.
+pub fn forget(project: &str, service: u32) {
+    if project.is_empty() || service == 0 {
+        return;
+    }
+    for frame in [share(project), share(&format!("{project}\0lo"))]
+        .into_iter()
+        .flatten()
+    {
+        // SAFETY: a view of a frame, never unmapped.
+        for e in unsafe { &(*frame).entries } {
+            if e.key.load(Ordering::SeqCst) >> 16 & 0x3fff == service {
+                e.real.store(0, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 fn sources(n: &Network) -> &[AtomicU16] {
@@ -210,6 +247,11 @@ fn sources(n: &Network) -> &[AtomicU16] {
 fn entries(n: &Network) -> &[Entry] {
     // SAFETY: as in `sources`.
     unsafe { &(*n.frame).entries }
+}
+
+fn local_entries(n: &Network) -> &[Entry] {
+    // SAFETY: as in `sources`.
+    unsafe { &(*n.local).entries }
 }
 
 thread_local! {
@@ -234,14 +276,24 @@ fn sctp() -> bool {
     SCTP.get()
 }
 
-/// Publishes that this service's guest port `guest` is the host port `real`.
-fn publish(guest: u16, real: u16, udp: bool) {
+/// Publishes that this service's guest port `guest` is the host port `real`, to the others or,
+/// for a `private` one, to the containers of its namespace.
+fn publish(guest: u16, real: u16, udp: bool, private: bool) {
     let guard = NETWORK.lock().expect("ports");
     let Some(n) = guard.as_ref() else { return };
     // A server's port is nobody's source port.
     sources(n)[usize::from(udp) << 16 | usize::from(real)].store(0, Ordering::SeqCst);
     let key = table_key(n.service, guest, udp);
-    for e in entries(n) {
+    let (table, other) = if private {
+        (local_entries(n), entries(n))
+    } else {
+        (entries(n), local_entries(n))
+    };
+    // It listens in one way or the other.
+    if let Some(e) = other.iter().find(|e| e.key.load(Ordering::SeqCst) == key) {
+        e.real.store(0, Ordering::SeqCst);
+    }
+    for e in table {
         let k = e.key.load(Ordering::SeqCst);
         if k == key
             || (k == 0
@@ -264,8 +316,11 @@ fn table_key(service: u32, guest: u16, udp: bool) -> u32 {
 fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
     let guard = NETWORK.lock().expect("ports");
     let n = guard.as_ref()?;
-    let key = table_key(service, guest, udp);
-    entries(n)
+    listening(entries(n), table_key(service, guest, udp))
+}
+
+fn listening(table: &[Entry], key: u32) -> Option<u16> {
+    table
         .iter()
         .find(|e| e.key.load(Ordering::SeqCst) == key)
         .map(|e| e.real.load(Ordering::SeqCst))
@@ -273,11 +328,23 @@ fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
         .map(|r| r as u16)
 }
 
+/// Host port of what listens on `guest` in this container's network namespace, in whichever of
+/// its containers.
+fn in_namespace(guest: u16, udp: bool) -> Option<u16> {
+    if HOST.load(Relaxed) {
+        return None;
+    }
+    let guard = NETWORK.lock().expect("ports");
+    let n = guard.as_ref()?;
+    let key = table_key(n.service, guest, udp);
+    listening(local_entries(n), key).or_else(|| listening(entries(n), key))
+}
+
 /// The container and guest port that listen on the host port `real`.
 fn served_by(real: u16, udp: bool) -> Option<(u32, u16)> {
     let guard = NETWORK.lock().expect("ports");
     let n = guard.as_ref()?;
-    entries(n).iter().find_map(|e| {
+    entries(n).iter().chain(local_entries(n)).find_map(|e| {
         let key = e.key.load(Ordering::SeqCst);
         let same = key != 0
             && (key >> 30 & 1 != 0) == udp
@@ -312,7 +379,7 @@ pub fn source(real: u16, udp: bool, flags: u16) {
     sources(n)[usize::from(udp) << 16 | usize::from(real)]
         .store(n.service as u16 | flags, Ordering::SeqCst);
     // A server that had this port is gone.
-    for e in entries(n) {
+    for e in entries(n).iter().chain(local_entries(n)) {
         let key = e.key.load(Ordering::SeqCst);
         if key != 0 && (key >> 30 & 1 != 0) == udp {
             let _ = e
@@ -422,6 +489,7 @@ pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
     if let Some(service) = numbered.or_else(|| crate::files::etc::peer_at(ip))
         && !own
         && my_service() != 0
+        && !isolated()
     {
         // A published port, or the port a peer used to write to us.
         let real = lookup(service, port, udp).unwrap_or_else(|| {
@@ -536,8 +604,9 @@ pub fn seen(h: &[u8], local: u16, udp: bool) -> Option<(IpAddr, u16, Option<IpAd
     };
     // A reply from a server: its real port is one of the table's.
     if udp && let Some((service, guest)) = served_by(port, true) {
+        // Another process of the namespace, on the loopback: its guest port.
         if service == mine {
-            return None;
+            return Some((ip, guest, None));
         }
         return Some((of(service, ip)?, guest, own_address(ip)));
     }
@@ -779,9 +848,7 @@ pub fn alias(real: u16, guest: u16, udp: bool) {
 /// The `bind` succeeded: `real` is the host port the guest sees as `guest`.
 pub fn register(guest: u16, real: u16, udp: bool, private: bool) {
     // A server bound to the loopback is not reached by the other containers.
-    if !private {
-        publish(guest, real, udp);
-    }
+    publish(guest, real, udp, private);
     cell(guest, udp).store(real, Relaxed);
     if guest != real {
         BACK.lock()
@@ -793,7 +860,9 @@ pub fn register(guest: u16, real: u16, udp: bool, private: bool) {
 
 /// Host port to look up when the guest connects to `guest` in its own container.
 pub fn for_connection(guest: u16, udp: bool) -> u16 {
-    real_known(guest, udp).unwrap_or(guest)
+    real_known(guest, udp)
+        .or_else(|| in_namespace(guest, udp))
+        .unwrap_or(guest)
 }
 
 /// Port the guest sees for a real host port.

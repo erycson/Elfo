@@ -329,6 +329,8 @@ fn broker_ports(compose: Option<&crate::compose::Manifest>) -> Option<Vec<(u16, 
         Some(c) if c.network == crate::compose::Network::Host => None,
         Some(c) => Some(
             (c.ports.iter().filter(|p| !p.sctp))
+                // And those of the container whose network this one joined.
+                .chain(&crate::ports::from_field(&c.netns_ports))
                 .map(|p| (p.host, p.udp))
                 .collect(),
         ),

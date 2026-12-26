@@ -39,7 +39,7 @@ Toda flag do Docker é mapeada, aceita sem efeito ou um erro:
 - Aceitas sem efeito: `--disable-content-trust`; o valor de `-a`/`--attach` é ignorado. `--pull` (`missing` por padrão, `always`, `never`) decide se a imagem é baixada antes, `--cidfile` grava o id do contêiner em um arquivo, e `--log-driver` e `--log-opt` são mapeadas para `logging` (`max-size`, `max-file`; `none` não guarda log).
 - Uma flag desconhecida interrompe com `unknown option: X (see `elfo run --help`)`.
 
-`-P` publica as portas expostas da imagem em portas livres do host. `--network` aceita `none`, `host`, `bridge` e `default`, ou o nome de uma rede de usuário existente.
+`-P` publica as portas expostas da imagem em portas livres do host. `--network` aceita `none`, `host`, `bridge`, `default` e `container:<nome ou id>` (a rede de outro contêiner), ou o nome de uma rede de usuário existente.
 
 `-p` aceita `[ip:]host:container[/tcp|udp]`; TCP e UDP são tabelas separadas, e o `ip` limita o endereço em que a porta do host escuta.
 
@@ -227,7 +227,7 @@ Os drivers que enviam o log para fora também guardam uma cópia local para o `l
 
 Depois de uma atualização, os contêineres que o Elfo antigo iniciou continuam rodando com ele, e a linha de comando nova funciona com eles. `stop`, `kill`, `rm`, `restart`, `pause`, `unpause`, `exec`, `cp`, `diff`, `logs`, `inspect`, `port`, `ps`, `compose ps`, `compose stop` e `compose down` agem como em qualquer outro contêiner.
 
-O que precisa das estruturas que a outra versão guarda na memória é recusado com uma mensagem que termina em `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, um volume `tmpfs` que o contêiner monta e o `top` de um contêiner da 0.2.4 ou anterior. O `stats` mostra `--` em `PIDS` com a mesma mensagem, e a API deixa `pids_stats` vazio. O `--pid host` e o `--ipc host` iniciam sem os contêineres da outra versão e dizem o nome deles uma vez no stderr. Sockets Unix, por caminho ou por nome abstrato, não se encontram entre versões, nem com `network_mode: container:x`. O `elfo restart` inicia o contêiner de novo com a versão nova.
+O que precisa das estruturas que a outra versão guarda na memória é recusado com uma mensagem que termina em `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, `--network container:x`, um volume `tmpfs` que o contêiner monta e o `top` de um contêiner da 0.2.4 ou anterior. O `stats` mostra `--` em `PIDS` com a mesma mensagem, e a API deixa `pids_stats` vazio. O `--pid host` e o `--ipc host` iniciam sem os contêineres da outra versão e dizem o nome deles uma vez no stderr. Sockets Unix, por caminho ou por nome abstrato, não se encontram entre versões. O `elfo restart` inicia o contêiner de novo com a versão nova.
 
 ## API do Docker
 

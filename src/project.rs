@@ -958,17 +958,11 @@ fn create_unit(
     if text_of(&s, "network_mode") == Some("bridge") {
         nets = vec![("bridge".to_string(), Vec::new())];
     }
-    let share: Option<String> = text_of(&s, "network_mode")
-        .and_then(|m| m.strip_prefix("service:"))
-        .map(str::to_string);
     let image = text_of(&s, "image").unwrap_or("").to_string();
     let doc_service = {
         let mut m = s.clone();
-        if share.is_some() {
-            m.retain(|(k, _)| k != "network_mode");
-        }
         // `service:x` is the namespace of that service's first container.
-        for key in ["pid", "ipc"] {
+        for key in ["pid", "ipc", "network_mode"] {
             if let Some(other) = text_of(&s, key).and_then(|p| p.strip_prefix("service:")) {
                 let first = units(ctx)
                     .into_iter()
@@ -979,7 +973,18 @@ fn create_unit(
                 set(&mut m, key, text(&format!("container:{}", first.name)));
             }
         }
-        resolve::to_typed_json(&Value::Map(m), "service")
+        let mut typed = resolve::to_typed_json(&Value::Map(m), "service");
+        if let Some(mode) = typed["network_mode"]
+            .as_str()
+            .filter(|m| crate::netns::target_of(m).is_some())
+        {
+            let mode = crate::netns::resolve(mode).map_err(|e| format!("service {svc}: {e}"))?;
+            if let Some(refused) = typed.as_object().and_then(crate::netns::conflict) {
+                return Err(format!("service {svc}: {refused}"));
+            }
+            typed["network_mode"] = serde_json::json!(mode);
+        }
+        typed
     };
     let mut doc = serde_json::json!({"services": {}});
     doc["services"][svc] = doc_service;
@@ -1009,23 +1014,9 @@ fn create_unit(
                 }
             }
         }
+        // With `none` there is no network, but a namespace that others may join.
         let mut index = None;
-        if let Some(other) = &share {
-            // Same network as another service: its networks and its address.
-            let first = units(ctx)
-                .into_iter()
-                .find(|u| &u.service == other && !u.oneoff)
-                .ok_or_else(|| {
-                    format!("service {svc}: network_mode: service:{other} is not created")
-                })?;
-            let theirs = c::spec(&first.name);
-            for k in ["networks", "index"] {
-                if let Some(v) = theirs.get(k) {
-                    c::set_spec(name, k, v);
-                }
-            }
-            index = theirs.get("index").and_then(|i| i.parse::<u32>().ok());
-        } else if !nets.is_empty() {
+        if !nets.is_empty() || text_of(&s, "network_mode") == Some("none") {
             index = Some(resources::container_index(name)?);
         }
         if let Some(i) = index {
@@ -1681,7 +1672,9 @@ fn up(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
             let mut recreate = false;
             if let Some(u) = &mine {
                 let old = c::spec(&u.name).get("hash").cloned().unwrap_or_default();
-                recreate = force || ((old != hash || renew) && !no_recreate);
+                // Also one whose `network_mode` names a container that was recreated.
+                let stale = crate::netns::stale(&u.name);
+                recreate = force || ((old != hash || renew || stale) && !no_recreate);
                 if recreate {
                     if ctx.g.dry {
                         say(ctx, &format!("Container {}  Recreated (dry run)", u.name));

@@ -39,7 +39,7 @@ Every Docker flag is either mapped, accepted with no effect, or an error:
 - Accepted with no effect: `--disable-content-trust`; the value of `-a`/`--attach` is ignored. `--pull` (`missing` by default, `always`, `never`) decides whether the image is downloaded first, `--cidfile` writes the container id to a file, and `--log-driver` and `--log-opt` map to `logging` (`max-size`, `max-file`; `none` keeps no log).
 - An unknown flag stops with `unknown option: X (see `elfo run --help`)`.
 
-`-P` publishes the image's exposed ports on free host ports. `--network` accepts `none`, `host`, `bridge` and `default`, or the name of an existing user network.
+`-P` publishes the image's exposed ports on free host ports. `--network` accepts `none`, `host`, `bridge`, `default` and `container:<name or id>` (the network of another container), or the name of an existing user network.
 
 `-p` takes `[ip:]host:container[/tcp|udp]`; TCP and UDP are separate tables, and the `ip` limits the address the host port listens on.
 
@@ -227,7 +227,7 @@ The drivers that send the log elsewhere also keep a local copy for `logs` (dual 
 
 After an update, the containers that the older Elfo started keep running with it, and the new command line works on them. `stop`, `kill`, `rm`, `restart`, `pause`, `unpause`, `exec`, `cp`, `diff`, `logs`, `inspect`, `port`, `ps`, `compose ps`, `compose stop` and `compose down` are as for any other container.
 
-What needs the structures that the other version keeps in memory is refused with a message that ends in `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, a `tmpfs` volume that the container mounts, and `top` of a container of 0.2.4 or before. `stats` shows `--` in `PIDS` with the same message, and the API leaves `pids_stats` empty. `--pid host` and `--ipc host` start without the containers of the other version and name them once on stderr. Unix sockets, by path or by abstract name, do not meet between versions, also with `network_mode: container:x`. `elfo restart` starts the container again with the new version.
+What needs the structures that the other version keeps in memory is refused with a message that ends in `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, `--network container:x`, a `tmpfs` volume that the container mounts, and `top` of a container of 0.2.4 or before. `stats` shows `--` in `PIDS` with the same message, and the API leaves `pids_stats` empty. `--pid host` and `--ipc host` start without the containers of the other version and name them once on stderr. Unix sockets, by path or by abstract name, do not meet between versions. `elfo restart` starts the container again with the new version.
 
 ## Docker API
 

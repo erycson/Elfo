@@ -943,3 +943,48 @@ fn attaching_over_the_api() {
     }
     assert_eq!(api.call("DELETE", "/containers/r?force=1", b"").0, 204);
 }
+
+#[test]
+fn network_of_another_container_over_the_api() {
+    let (home, ctx) = (folder("home-apinet"), folder("ctx-apinet"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let server = Server::start(&home);
+    let joined =
+        r#"{"Image":"bb","Cmd":["true"],"HostConfig":{"NetworkMode":"container:elfonc-api"}}"#;
+    let (status, v) = server.json("POST", "/containers/create?name=elfonc-apij", joined);
+    assert!(status >= 400, "{status} {v}");
+    assert!(
+        v.to_string().contains("No such container: elfonc-api"),
+        "{v}"
+    );
+    let target = r#"{"Image":"bb","Cmd":["timeout","-k","5","100","/bin/busybox","sleep","90"]}"#;
+    let (status, v) = server.json("POST", "/containers/create?name=elfonc-api", target);
+    assert_eq!(status, 201, "{v}");
+    let id = v["Id"].as_str().expect("id").to_string();
+    let (status, v) = server.json("POST", "/containers/create?name=elfonc-apij", joined);
+    assert_eq!(status, 201, "{v}");
+    let (status, body) = server.call("POST", "/containers/elfonc-apij/start", b"");
+    let said = String::from_utf8_lossy(&body);
+    assert!(
+        status >= 400 && said.contains("cannot join network of a non running container"),
+        "{status} {said}"
+    );
+    let with_port = r#"{"Image":"bb","HostConfig":{"NetworkMode":"container:elfonc-api",
+        "PortBindings":{"80/tcp":[{"HostPort":"8080"}]}}}"#;
+    let (status, v) = server.json("POST", "/containers/create?name=elfonc-apip", with_port);
+    assert!(status >= 400, "{status} {v}");
+    assert!(v.to_string().contains("port publishing"), "{v}");
+    let (status, body) = server.call("POST", "/containers/elfonc-api/start", b"");
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    let (status, body) = server.call("POST", "/containers/elfonc-apij/start", b"");
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    let (_, v) = server.json("GET", "/containers/elfonc-apij/json", "");
+    assert_eq!(v["HostConfig"]["NetworkMode"], format!("container:{id}"));
+    assert_eq!(v["NetworkSettings"]["Networks"], serde_json::json!({}));
+    let (status, _) = server.call("DELETE", "/containers/elfonc-apij?force=1", b"");
+    assert_eq!(status, 204);
+    let (status, _) = server.call("DELETE", "/containers/elfonc-api?force=1", b"");
+    assert_eq!(status, 204);
+}

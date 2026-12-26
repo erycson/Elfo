@@ -203,6 +203,8 @@ pub struct Manifest {
     pub dns_opt: Vec<String>,
     /// `network_mode: service:x` or `container:x`: the name it shares the network with.
     pub share_network: String,
+    /// `x-elfo-netns-ports`: what the container whose network this one joined publishes.
+    pub netns_ports: String,
     /// `logging.driver` (empty: the default).
     pub logging: String,
     /// `max-size` and `max-file` of the log (size 0: never rotated).
@@ -2150,6 +2152,13 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
                 r.service_index = scalar(v, k)?.parse().map_err(|_| "x-elfo-index: invalid")?
             }
             "x-elfo-project" => r.project = scalar(v, k)?.to_string(),
+            // Written by `netns::join`: the network of the container it joined.
+            "x-elfo-netmode" => match scalar(v, k)? {
+                "host" => r.network = Network::Host,
+                "none" => r.network = Network::None,
+                _ => return Err("x-elfo-netmode: invalid".to_string()),
+            },
+            "x-elfo-netns-ports" => r.netns_ports = scalar(v, k)?.to_string(),
             x if x.starts_with("x-") => {}
             other => return Err(format!("service key not supported yet: {other}")),
         }

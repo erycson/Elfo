@@ -57,6 +57,7 @@ mod maps;
 mod mem;
 mod mm;
 mod neighbors;
+mod netns;
 mod nfs;
 mod oci_hooks;
 mod oom;
@@ -580,6 +581,11 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             &c.share_network,
             &c.project,
         );
+        // What a container that had this number listened on is gone. Not on a restart of the
+        // policy, and not for one that joins: the namespace is the other's.
+        if c.share_network.is_empty() && env::var_os(health::VAR_SUPERVISED).is_none() {
+            ports::forget(&ports::project_key(&c.project), c.service_index);
+        }
     }
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.

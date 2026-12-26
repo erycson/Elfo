@@ -74,6 +74,10 @@ All notable changes to this project are written here. The format follows
   reserve for itself.
 - A thread that a program may not make (`EAGAIN` for the limit of processes of its user) no longer takes a
   place among the threads and the `--pids-limit` of the container for good.
+- `run`, `create` and the Engine API accept `--network container:x` (`--net`, `HostConfig.NetworkMode`), which only
+  Compose's `network_mode` accepted: the container joins the network of `x`, which has to be running, `inspect`
+  shows `container:<id>`, and the options Docker refuses with it are refused with its messages. A program of the
+  joined container is reached on the ports that `x` publishes.
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
   were always 0.
 - A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an

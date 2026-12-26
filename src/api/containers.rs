@@ -759,7 +759,9 @@ pub fn inspect(name: &str) -> Result<Value, Failure> {
         "Aliases": [],
         "NetworkID": "",
     });
-    let listed = if networks.is_empty() {
+    let listed = if crate::netns::target_of(&mode).is_some() {
+        Vec::new()
+    } else if networks.is_empty() {
         vec![mode.clone()]
     } else {
         networks

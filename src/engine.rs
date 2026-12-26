@@ -156,6 +156,18 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
         c::set_spec(&name, "links", &links.join(","));
     }
     let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    if let Some(mode) = doc["services"]["app"]["network_mode"].as_str() {
+        // The other container by its id, which a rename does not change.
+        let mode = match crate::netns::resolve(mode) {
+            Ok(mode) => mode,
+            Err(e) => {
+                c::remove(&name);
+                return Err(e);
+            }
+        };
+        doc["services"]["app"]["network_mode"] = serde_json::json!(mode);
+        text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    }
     // `-i`: a later `start -ai` or `attach` has an input to write to.
     if doc["services"]["app"]["stdin_open"] == true {
         c::set_spec(&name, "stdin", "1");
@@ -184,6 +196,9 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
             "networks",
             &serde_json::Value::Array(list).to_string(),
         );
+    }
+    // With `none` there is no network, but a namespace that others may join.
+    if !networks.is_empty() || doc["services"]["app"]["network_mode"] == "none" {
         let index = crate::resources::container_index(&name)?;
         doc["services"]["app"]["x-elfo-index"] = serde_json::json!(index.to_string());
         doc["services"]["app"]["x-elfo-project"] = serde_json::json!("elfo-net");
@@ -316,6 +331,13 @@ pub fn run_detached(args: &[String]) -> i32 {
 /// caller carries on in this process (so the terminal and signals reach the container).
 pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     let (name, _) = create_from(args)?;
+    // As Docker, a start that fails leaves the container created.
+    if let Err(e) = crate::netns::join(&name) {
+        if c::spec(&name).get("rm").is_some_and(|r| r == "1") {
+            c::remove(&name);
+        }
+        return Err(e);
+    }
     // SAFETY: still a single thread, before any loader work.
     unsafe {
         std::env::set_var("ELFO_NAME", &name);
@@ -1623,6 +1645,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         }
     }
     let mut host = json!({
+        "NetworkMode": crate::netns::mode_of(&cname),
         "RestartPolicy": {"Name": reg.get("restart").cloned().unwrap_or_else(|| "no".into())},
         "AutoRemove": spec.get("rm").is_some_and(|r| r == "1"),
         "PortBindings": bindings,

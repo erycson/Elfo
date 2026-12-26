@@ -695,6 +695,7 @@ pub fn start_awaited(
     if running(name).is_some() {
         return Err(format!("container {name} is already running"));
     }
+    crate::netns::join(name)?;
     let log = OpenOptions::new()
         .create(true)
         .append(true)
