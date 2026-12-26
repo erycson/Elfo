@@ -26,6 +26,9 @@ All notable changes to this project are written here. The format follows
   a program writes in memory is opened before the lock all the processes of the container share, which who waits
   for no longer sleeps at once. 16 processes that open, read and close files mapped before went from 16,542
   files per second to 86,503, files they wrote from 16,574 to 40,241, and writing files anew from 7,943 to 13,703.
+- Only the files somebody watches with inotify pay for it. While a program watched 2,000 folders, every open, read
+  and close in all the containers looked through them one by one: an open in memory went from 48 us to 5, a
+  read from 45 to 3, a close from 42 to under 1, and a new file from 250 to 85.
 
 ### Added
 

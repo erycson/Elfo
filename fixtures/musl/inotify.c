@@ -61,6 +61,12 @@ static int heir(const char *dir) {
     pid_t a = fork();
     if (a == 0) {
         int ino = inotify_init1(0);
+        // Watched before, and let go of for long enough to be forgotten.
+        struct inotify_event last;
+        if (inotify_rm_watch(ino, inotify_add_watch(ino, dir, IN_CREATE)) ||
+            read(ino, &last, sizeof last) != sizeof last || last.mask != IN_IGNORED)
+            _exit(2);
+        usleep(300000);
         if (inotify_add_watch(ino, dir, IN_CREATE) < 0)
             _exit(1);
         if (fork() != 0)
@@ -196,6 +202,45 @@ int main(int argc, char **argv) {
     write_file(g, "y");
     k = read_events(ino);
     check("oneshot", w1 > 0 && k == 2 && evs[0].mask == IN_CREATE && evs[1].mask == IN_IGNORED);
+    // What nobody watches is told by counters: they follow a change of mask and a move.
+    char h[256], sub[256], moved[256], in[300];
+    snprintf(h, sizeof h, "%s/h", dir);
+    snprintf(sub, sizeof sub, "%s/h/sub", dir);
+    snprintf(moved, sizeof moved, "%s/i", dir);
+    mkdir(h, 0755);
+    mkdir(sub, 0755);
+    int ws = inotify_add_watch(ino, sub, IN_DELETE);
+    snprintf(in, sizeof in, "%s/one", sub);
+    write_file(in, "x");
+    check("not_wanted", read_events(ino) == -1 && errno == EAGAIN);
+    check("other_mask", inotify_add_watch(ino, sub, IN_CREATE) == ws);
+    unlink(in);
+    check("no_longer_wanted", read_events(ino) == -1 && errno == EAGAIN);
+    write_file(in, "x");
+    k = read_events(ino);
+    check("wanted_now", k == 1 && has(k, IN_CREATE, "one"));
+    check("added_to_mask", inotify_add_watch(ino, sub, IN_DELETE | IN_MASK_ADD) == ws);
+    check("rename_above", rename(h, moved) == 0);
+    snprintf(in, sizeof in, "%s/i/sub/one", dir);
+    unlink(in);
+    write_file(in, "x");
+    k = read_events(ino);
+    check("follows_the_move", k == 2 && has(k, IN_DELETE, "one") && has(k, IN_CREATE, "one") && evs[0].wd == ws);
+    mkdir(h, 0755);
+    mkdir(sub, 0755);
+    snprintf(in, sizeof in, "%s/two", sub);
+    write_file(in, "x");
+    check("not_at_the_old_name", read_events(ino) == -1 && errno == EAGAIN);
+    unlink(in);
+    rmdir(sub);
+    rmdir(h);
+    snprintf(in, sizeof in, "%s/i/sub/one", dir);
+    unlink(in);
+    snprintf(in, sizeof in, "%s/i/sub", dir);
+    rmdir(in);
+    k = read_events(ino);
+    check("ends_with_the_folder", k == 2 && has(k, IN_DELETE, "one") && has(k, IN_IGNORED, ""));
+    rmdir(moved);
     unlink(f);
     unlink(g);
     rmdir(dir);

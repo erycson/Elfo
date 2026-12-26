@@ -254,6 +254,17 @@ pub fn listing_time(path: &Path) -> i64 {
     if settled { s.change } else { 0 }
 }
 
+/// The size of the file at `path` and when it was last written, as Windows keeps them; of a link,
+/// its own.
+pub fn size_and_time(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    if let Some((0.., s)) = ask_name(path) {
+        return Some((s.size as u64, s.write as u64));
+    }
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.file_size(), m.last_write_time()))
+}
+
 /// Asks about a name without opening it: the status and the answer.
 fn ask_name(path: &Path) -> Option<(NTSTATUS, StatLx)> {
     let dos: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();

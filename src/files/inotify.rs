@@ -2,8 +2,9 @@
 //! each instance watching the path. The queues live in the bus. The watches on what only this
 //! container sees are in its common memory; those on what other containers also mount (volumes,
 //! binds) are in the bus, under a name they all agree on, so that their changes are seen too.
-//! A process only pays for this after the first `inotify_init` in the tree, or while another
-//! container watches something shared.
+//! What nobody watches costs a look at a few counters ([`Lists::cares`]), without a lock: a
+//! program that watches a folder does not slow down the files elsewhere, of its container or of
+//! another.
 
 use crate::ram::common;
 use crate::sys::errno::*;
@@ -71,15 +72,37 @@ struct Watch {
     queue: u64,
     /// The instance's `born`.
     born: u64,
+    marks: Marks,
     wd: i32,
-    mask: u32,
     n: u16,
     path: [u8; PATH],
+}
+
+/// What a watch is counted by (see [`Counters`]).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Marks {
+    /// [`hash`] of the path, and of the folder of its volume (0 = in none).
+    place: u64,
+    volume: u64,
+    mask: u32,
 }
 
 impl Watch {
     fn path(&self) -> &[u8] {
         &self.path[..self.n as usize]
+    }
+
+    /// `place`: the hash of `path`.
+    fn is_at(&self, place: u64, path: &str) -> bool {
+        self.marks.place == place && self.path() == path.as_bytes()
+    }
+
+    fn set_path(&mut self, path: &[u8]) {
+        self.path = [0; PATH];
+        self.path[..path.len()].copy_from_slice(path);
+        self.n = path.len() as u16;
+        self.marks.place = hash(path);
     }
 }
 
@@ -114,12 +137,19 @@ fn shared_watches() -> &'static AtomicU32 {
     unsafe { &(*common::bus()).shared_watches }
 }
 
-/// Is there any instance that may care? Read without the lock: it only decides whether it is
-/// worth looking.
+/// Is there any watch of what this container sees? Read without the lock: it only decides whether
+/// it is worth looking.
 pub fn active() -> bool {
-    // SAFETY: header field, read in passing.
-    let own = unsafe { root(Scope::Own).read_volatile() } != 0;
-    own || shared_watches().load(Ordering::Relaxed) != 0
+    seen(Scope::Own).is_some_and(Lists::any) || shared_watches().load(Ordering::Relaxed) != 0
+}
+
+/// The lists of a scope to look at without the lock, if there are any yet. Only their counters.
+fn seen(scope: Scope) -> Option<&'static Lists> {
+    // SAFETY: header field, read in passing; what it points to is never freed.
+    unsafe {
+        let at = root(scope).read_volatile();
+        (at != 0).then(|| &*(at as *const Lists))
+    }
 }
 
 /// The name of `path` in the watches, and which of them.
@@ -136,6 +166,76 @@ struct Lists {
     watches: common::Vector,
     /// The address of a [`common::Vector`] (0 = none yet).
     queues: u64,
+    counters: Counters,
+}
+
+/// How many watches want each event, how many there are at the paths of each hash, and in the
+/// volumes of each. They only change with the lock held, up before a watch comes and down after
+/// it goes: a process killed in between leaves them too high, which costs a look at the list and
+/// nothing else.
+#[repr(C)]
+struct Counters {
+    wanted: [AtomicU32; EVENTS.count_ones() as usize],
+    places: [AtomicU32; PLACES],
+    volumes: [AtomicU32; PLACES],
+}
+
+const PLACES: usize = 1024;
+
+impl Lists {
+    fn any(&self) -> bool {
+        // SAFETY: read in passing, as another process may be changing it.
+        unsafe { (&raw const self.watches).read_volatile() }.len() != 0
+    }
+}
+
+impl Counters {
+    fn of(&self, w: Marks) -> impl Iterator<Item = &AtomicU32> {
+        let wanted = self.wanted.iter().enumerate();
+        wanted
+            .filter(move |(bit, _)| w.mask & 1 << bit != 0)
+            .map(|(_, n)| n)
+            .chain([&self.places[w.place as usize % PLACES]])
+            .chain((w.volume != 0).then(|| &self.volumes[w.volume as usize % PLACES]))
+    }
+
+    fn comes(&self, w: Marks) {
+        for n in self.of(w) {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn goes(&self, w: Marks) {
+        for n in self.of(w) {
+            n.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// May some watch want one of the events `bits`?
+    fn wants(&self, bits: u32) -> bool {
+        let mut wanted = self.wanted.iter().enumerate();
+        wanted.any(|(bit, n)| bits & 1 << bit != 0 && n.load(Ordering::SeqCst) != 0)
+    }
+
+    /// May some watch be at `path`, or at the directory it is in?
+    fn cares(&self, path: &str) -> bool {
+        [
+            hash(path.as_bytes()),
+            hash(parent_and_name(path).0.as_bytes()),
+        ]
+        .iter()
+        .any(|h| self.places[*h as usize % PLACES].load(Ordering::SeqCst) != 0)
+    }
+
+    /// May some watch be in a volume that `name` is in?
+    fn follows(&self, name: &str) -> bool {
+        let mut h = HASH;
+        name.bytes().chain(*b"/").any(|c| {
+            let whole = c == b'/' && self.volumes[h as usize % PLACES].load(Ordering::SeqCst) != 0;
+            h = hashed(h, c);
+            whole
+        })
+    }
 }
 
 fn watches(scope: Scope) -> &'static mut common::Vector {
@@ -204,14 +304,21 @@ fn prune() {
 
 /// Removes the watches `gone` picks. With the lock held.
 fn unwatch(scope: Scope, mut gone: impl FnMut(&Watch) -> bool) {
-    let v = watches(scope);
-    let mut i = v.len();
-    while i > 0 {
-        i -= 1;
-        // SAFETY: the vector is of `Watch`.
-        if gone(&unsafe { v.slice::<Watch>() }[i]) {
-            v.remove::<Watch>(i);
+    let Lists {
+        watches: v,
+        counters,
+        ..
+    } = lists(scope);
+    let mut went = Vec::new();
+    v.retain(|w: &Watch| {
+        let goes = gone(w);
+        if goes {
+            went.push(w.marks);
         }
+        !goes
+    });
+    for w in went {
+        counters.goes(w);
     }
     if scope == Scope::Shared {
         shared_watches().store(v.len() as u32, Ordering::Relaxed);
@@ -259,11 +366,11 @@ static LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// In the parent, right after fork and still under the lock: the child inherits the descriptors.
 pub fn to_child(child: u32) {
-    if !active() {
+    let local = LOCAL.lock().expect("local inotify").clone();
+    if local.is_empty() {
         return;
     }
     let _t = lock();
-    let local = LOCAL.lock().expect("local inotify").clone();
     for &f in &local {
         let q = queue(f);
         for d in q.owners.iter_mut().filter(|d| d.0 == u64::from(child) + 1) {
@@ -331,30 +438,52 @@ impl Inotify {
         if path.len() > PATH {
             return Err(-ENAMETOOLONG);
         }
+        let volume = match scope {
+            Scope::Shared => volume_of(&path),
+            Scope::Own => 0,
+        };
         let _t = lock();
         prune();
         let q = queue(self.f);
-        if let Some(v) = list(scope)
+        let place = hash(path.as_bytes());
+        let Lists {
+            watches, counters, ..
+        } = lists(scope);
+        // SAFETY: the vector is of `Watch`. With the lock held.
+        if let Some(v) = unsafe { watches.slice::<Watch>() }
             .iter_mut()
-            .find(|v| v.queue == self.f && v.path() == path.as_bytes())
+            .find(|v| v.queue == self.f && v.is_at(place, &path))
         {
-            v.mask = if mask & IN_MASK_ADD != 0 {
-                v.mask | mask & !IN_MASK_ADD
+            let old = v.marks;
+            let mut new = old;
+            new.mask = if mask & IN_MASK_ADD != 0 {
+                old.mask | mask & !IN_MASK_ADD
             } else {
                 mask & !IN_MASK_ADD
             };
+            counters.comes(new);
+            v.marks = new;
+            counters.goes(old);
             return Ok(v.wd);
         }
         let mut v = Watch {
             queue: self.f,
             born: q.born,
+            marks: Marks {
+                place,
+                volume,
+                mask: mask & !IN_MASK_ADD,
+            },
             wd: q.next_wd,
-            mask: mask & !IN_MASK_ADD,
-            n: path.len() as u16,
+            n: 0,
             path: [0; PATH],
         };
-        v.path[..path.len()].copy_from_slice(path.as_bytes());
-        watches(scope).push(v).ok_or(-ENOMEM)?;
+        v.set_path(path.as_bytes());
+        counters.comes(v.marks);
+        if watches.push(v).is_none() {
+            counters.goes(v.marks);
+            return Err(-ENOMEM);
+        }
         if scope == Scope::Shared {
             shared_watches().fetch_add(1, Ordering::Relaxed);
         }
@@ -416,15 +545,18 @@ impl Inotify {
     }
 
     pub fn ready(&self) -> bool {
-        let _t = lock();
-        let q = queue(self.f);
-        q.written > q.read
+        self.used() != 0
     }
 
+    /// Without the lock, which every wait for this descriptor would take from all the containers.
     pub fn used(&self) -> usize {
-        let _t = lock();
-        let q = queue(self.f);
-        (q.written - q.read) as usize
+        let q = self.f as *const Queue;
+        // SAFETY: the queue lives while this descriptor holds it. What was read only grows, and
+        // is never past what was written, which is looked at after it.
+        unsafe {
+            let read = (&raw const (*q).read).read_volatile();
+            ((&raw const (*q).written).read_volatile() - read) as usize
+        }
     }
 }
 
@@ -512,18 +644,40 @@ static COOKIE: AtomicU32 = AtomicU32::new(1);
 /// Delivers `bits` of the object at `path` (`dir`: it is a directory) to the watches that see it: those of the
 /// path itself, for the events that apply to it, and those of the directory that contains it.
 pub fn event(bits: u32, path: &str, dir: bool) {
-    if !active() {
+    let change = if bits & IN_CREATE != 0 {
+        Some(CREATED)
+    } else if bits & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB) != 0 {
+        Some(MODIFIED)
+    } else {
+        None
+    };
+    let shared = seen(Scope::Shared).filter(|l| l.any());
+    let own = seen(Scope::Own).filter(|l| l.any());
+    let wanted = own
+        .into_iter()
+        .chain(shared)
+        .any(|l| l.counters.wants(bits));
+    if !wanted && (change.is_none() || shared.is_none()) {
         return;
     }
     let (scope, path) = named(path);
-    let _t = lock();
-    prune();
-    if bits & IN_CREATE != 0 {
-        note(&path, CREATED);
-    } else if bits & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB) != 0 {
-        note(&path, MODIFIED);
+    if let Some(kind) = change {
+        note(&path, kind);
     }
-    deliver(scope, bits, &path, dir, None);
+    if watched(scope, &path) {
+        let _t = lock();
+        deliver(scope, bits, &path, dir, None);
+    }
+}
+
+/// May some watch of `scope` be at `path`, or at the directory it is in? Without the lock.
+fn watched(scope: Scope, path: &str) -> bool {
+    seen(scope).is_some_and(|l| l.any() && l.counters.cares(path))
+}
+
+/// The same for an object that moves: the watches inside a directory go with it.
+fn moves(scope: Scope, path: &str, dir: bool) -> bool {
+    watched(scope, path) || dir && seen(scope).is_some_and(Lists::any)
 }
 
 /// Whether the instance of `v` is to be told: everyone's (`None`), or one `by` tells.
@@ -534,20 +688,20 @@ fn told(v: &Watch, by: Option<u32>) -> bool {
 fn deliver(scope: Scope, bits: u32, path: &str, dir: bool, by: Option<u32>) {
     let (parent, name) = parent_and_name(path);
     let extra = if dir { IN_ISDIR } else { 0 };
+    let (here, above) = (hash(path.as_bytes()), hash(parent.as_bytes()));
     let mut i = 0;
     while i < list(scope).len() {
-        let v = list(scope)[i];
-        let mut spend = false;
-        if v.mask & bits != 0 && told(&v, by) {
-            if v.path() == path.as_bytes() && bits & OWN != 0 {
-                put(queue(v.queue), v.wd, bits | extra, 0, b"");
-                spend = true;
-            } else if v.path() == parent.as_bytes() && !name.is_empty() {
-                put(queue(v.queue), v.wd, bits | extra, 0, name.as_bytes());
-                spend = true;
-            }
+        let v = &list(scope)[i];
+        let itself = bits & OWN != 0 && v.is_at(here, path);
+        let inside = !name.is_empty() && v.is_at(above, parent);
+        if v.marks.mask & bits == 0 || !(itself || inside) || !v.holds() || !told(v, by) {
+            i += 1;
+            continue;
         }
-        if spend && v.mask & IN_ONESHOT != 0 {
+        let v = *v;
+        let name = if itself { "" } else { name };
+        put(queue(v.queue), v.wd, bits | extra, 0, name.as_bytes());
+        if v.marks.mask & IN_ONESHOT != 0 {
             drop_watch(scope, i);
             put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
             continue;
@@ -557,9 +711,14 @@ fn deliver(scope: Scope, bits: u32, path: &str, dir: bool, by: Option<u32>) {
 }
 
 fn drop_watch(scope: Scope, i: usize) {
-    let v = list(scope)[i];
+    let v = &list(scope)[i];
+    let marks = v.marks;
     ended(queue(v.queue), v.wd);
-    watches(scope).remove::<Watch>(i);
+    let Lists {
+        watches, counters, ..
+    } = lists(scope);
+    watches.remove::<Watch>(i);
+    counters.goes(marks);
     if scope == Scope::Shared {
         shared_watches().fetch_sub(1, Ordering::Relaxed);
     }
@@ -572,26 +731,34 @@ pub fn deleted(path: &str, dir: bool) {
         return;
     }
     let (scope, path) = named(path);
-    let _t = lock();
-    prune();
     note(&path, GONE);
-    remove_path(scope, &path, dir, None);
+    if watched(scope, &path) {
+        let _t = lock();
+        remove_path(scope, &path, dir, None);
+    }
 }
 
 fn remove_path(scope: Scope, path: &str, dir: bool, by: Option<u32>) {
     deliver(scope, IN_DELETE, path, dir, by);
+    end_at(scope, path, by);
+}
+
+/// The watches at `path` end with what was there.
+fn end_at(scope: Scope, path: &str, by: Option<u32>) {
+    let place = hash(path.as_bytes());
     let mut i = 0;
     while i < list(scope).len() {
-        let v = list(scope)[i];
-        if v.path() == path.as_bytes() && told(&v, by) {
-            if v.mask & IN_DELETE_SELF != 0 {
-                put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
-            }
-            drop_watch(scope, i);
-            put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
-        } else {
+        let v = &list(scope)[i];
+        if !v.is_at(place, path) || !v.holds() || !told(v, by) {
             i += 1;
+            continue;
         }
+        let v = *v;
+        if v.marks.mask & IN_DELETE_SELF != 0 {
+            put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
+        }
+        drop_watch(scope, i);
+        put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
     }
 }
 
@@ -602,10 +769,13 @@ pub fn renamed(from: &str, to: &str, dir: bool) {
         return;
     }
     let ((scope, from), (other, to)) = (named(from), named(to));
-    let _t = lock();
-    prune();
     note(&from, GONE);
     note(&to, CREATED);
+    if !moves(scope, &from, dir) && !watched(other, &to) {
+        return;
+    }
+    let _t = lock();
+    prune();
     move_path((scope, &from), (other, &to), dir, None);
 }
 
@@ -615,12 +785,15 @@ pub fn exchanged(a: &str, b: &str, a_dir: bool, b_dir: bool) {
         return;
     }
     let ((scope, a), (other, b)) = (named(a), named(b));
-    let _t = lock();
-    prune();
     for name in [&a, &b] {
         note(name, GONE);
         note(name, CREATED);
     }
+    if !moves(scope, &a, a_dir) && !moves(other, &b, b_dir) {
+        return;
+    }
+    let _t = lock();
+    prune();
     tell_move((scope, &a), (other, &b), a_dir, None);
     tell_move((other, &b), (scope, &a), b_dir, None);
     // No path has a NUL: a place for one while the other moves.
@@ -640,7 +813,7 @@ fn tell_move(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>)
     for ((scope, path), bit) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
         let (parent, name) = parent_and_name(path);
         for v in list(scope).iter() {
-            if v.mask & bit != 0 && v.path() == parent.as_bytes() && told(v, by) {
+            if v.marks.mask & bit != 0 && v.path() == parent.as_bytes() && told(v, by) {
                 put(queue(v.queue), v.wd, bit | extra, cookie, name.as_bytes());
             }
         }
@@ -649,25 +822,28 @@ fn tell_move(from: (Scope, &str), to: (Scope, &str), dir: bool, by: Option<u32>)
 
 fn move_watches(scope: Scope, from: &str, to: &str, dir: bool, by: Option<u32>) {
     let extra = if dir { IN_ISDIR } else { 0 };
-    for v in list(scope).iter_mut() {
-        let current = v.path().to_vec();
-        let rest = match current.strip_prefix(from.as_bytes()) {
-            Some([]) => Some(Vec::new()),
-            Some(r) if r.first() == Some(&b'/') => Some(r.to_vec()),
-            _ => None,
+    let Lists {
+        watches, counters, ..
+    } = lists(scope);
+    // SAFETY: the vector is of `Watch`. With the lock held.
+    for v in unsafe { watches.slice::<Watch>() } {
+        let rest = match v.path().strip_prefix(from.as_bytes()) {
+            Some(r) if r.is_empty() || r[0] == b'/' => r.to_vec(),
+            _ => continue,
         };
-        let Some(rest) = rest else { continue };
         if !told(v, by) {
             continue;
         }
-        if rest.is_empty() && from != "\0" && v.mask & IN_MOVE_SELF != 0 {
+        if rest.is_empty() && from != "\0" && v.marks.mask & IN_MOVE_SELF != 0 {
             put(queue(v.queue), v.wd, IN_MOVE_SELF | extra, 0, b"");
         }
         let new = [to.as_bytes(), &rest].concat();
         if new.len() <= PATH {
-            v.path = [0; PATH];
-            v.path[..new.len()].copy_from_slice(&new);
-            v.n = new.len() as u16;
+            let old = v.marks;
+            let place = hash(&new);
+            counters.comes(Marks { place, ..old });
+            v.set_path(&new);
+            counters.goes(old);
         }
     }
 }
@@ -727,17 +903,34 @@ fn recent() -> Option<&'static mut Recent> {
     }
 }
 
-fn hash(name: &str) -> u64 {
-    name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| {
-        (h ^ u64::from(c.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
-    })
+/// What [`hash`] starts from.
+const HASH: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn hashed(h: u64, c: u8) -> u64 {
+    (h ^ u64::from(c.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
+}
+
+fn hash(name: &[u8]) -> u64 {
+    name.iter().fold(HASH, |h, &c| hashed(h, c))
+}
+
+/// The hash of the folder of the volume that `name`, on disk, is in: of the outermost, where one
+/// is inside another. 0 for a name that is not on disk.
+fn volume_of(name: &str) -> u64 {
+    let volumes = super::VOLUMES.get().map_or(&[][..], Vec::as_slice);
+    let folders = volumes.iter().map(|v| super::disk_name(&v.host));
+    folders
+        .filter(|f| {
+            let rest = name.strip_prefix(f.as_str());
+            rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+        .min_by_key(String::len)
+        .map_or(0, |f| hash(f.as_bytes()))
 }
 
 /// `(size, last write)` of the file a name on disk stands for.
 fn on_disk(name: &str) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    let m = std::fs::symlink_metadata(name.get(1..)?).ok()?;
-    Some((m.file_size(), m.last_write_time()))
+    super::disk::size_and_time(name.get(1..)?.as_ref())
 }
 
 fn now() -> u64 {
@@ -764,14 +957,14 @@ pub fn plan(changes: &[(&str, u32)]) -> Plan {
     }
     let names: Vec<(String, u32)> = (changes.iter())
         .map(|&(path, kind)| (named(path).1, kind))
-        .filter(|(name, _)| name.starts_with('d'))
+        .filter(|(name, _)| followed(name))
         .collect();
     if names.is_empty() {
         return Plan(places);
     }
-    let _t = lock();
+    let _b = common::bus_lock();
     for (name, kind) in names {
-        let name = hash(&name);
+        let name = hash(name.as_bytes());
         let change = Change {
             name,
             kind: kind | UNDER_WAY,
@@ -797,7 +990,7 @@ impl Drop for Plan {
         if !left {
             return;
         }
-        let _t = lock();
+        let _b = common::bus_lock();
         let Some(r) = recent() else { return };
         for &i in &self.0 {
             let c = &mut r.ring[i as usize % RECENT];
@@ -817,9 +1010,16 @@ fn record(change: Change) -> Option<u64> {
     Some(i)
 }
 
-/// Remembers what was done to `name`, if it is a file on disk. With the lock held.
+/// Whether Windows is asked about what happens to `name`, on disk in a volume.
+fn followed(name: &str) -> bool {
+    name.starts_with('d')
+        && seen(Scope::Shared).is_some_and(|l| l.any() && l.counters.follows(name))
+}
+
+/// Remembers what was done to `name`, if it is a file on disk in a volume that Windows is asked
+/// about. The disk is looked at before the lock, which is of all the containers.
 fn note(name: &str, kind: u32) {
-    if !name.starts_with('d') {
+    if !followed(name) {
         return;
     }
     let (size, written) = if kind == CREATED || kind == MODIFIED {
@@ -828,12 +1028,13 @@ fn note(name: &str, kind: u32) {
         (0, 0)
     };
     let change = Change {
-        name: hash(name),
+        name: hash(name.as_bytes()),
         kind,
         size,
         written,
         at: now(),
     };
+    let _b = common::bus_lock();
     // In the place of its plan, whose notice may have come already.
     let planned = PLANNED.with_borrow_mut(|p| {
         let at = p.iter().position(|p| (p.1, p.2) == (change.name, kind))?;
@@ -851,7 +1052,7 @@ fn note(name: &str, kind: u32) {
 
 /// The changes of `name` guests made just now, the oldest first: its place in the ring and it.
 fn by_guest(name: &str) -> impl Iterator<Item = (u64, Change)> {
-    let name = hash(name);
+    let name = hash(name.as_bytes());
     let now = now();
     recent().into_iter().flat_map(move |r| {
         let r: &Recent = r;
@@ -885,9 +1086,12 @@ fn echo(name: &str, kind: u32) -> bool {
 /// The disk names watched by the instances this process is to tell, taking over those whose
 /// process is gone.
 pub fn targets() -> Vec<String> {
+    let local = LOCAL.lock().expect("local inotify").clone();
+    if local.is_empty() {
+        return Vec::new();
+    }
     let _t = lock();
     let me = self_pid();
-    let local = LOCAL.lock().expect("local inotify").clone();
     let mut names = Vec::new();
     for v in list(Scope::Shared).iter() {
         if !local.contains(&v.queue) || v.path().first() != Some(&b'd') {
@@ -918,6 +1122,11 @@ pub fn follow_host() {
 /// Tells a change Windows made. Returns the file that is now being written, so that its
 /// `IN_CLOSE_WRITE` follows once it is quiet; `writing` holds those.
 pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<String> {
+    // Before the lock, which is of all the containers.
+    let there = match event {
+        HostEvent::Added(name, false) | HostEvent::Modified(name, _) => on_disk(name),
+        _ => None,
+    };
     let _t = lock();
     let me = Some(self_pid());
     let written = |name: &str| {
@@ -933,9 +1142,7 @@ pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<S
                 return None;
             }
             deliver(Scope::Shared, IN_CREATE, name, *dir, me);
-            if *dir || on_disk(name).is_none() {
-                return None;
-            }
+            there?;
             written(name)
         }
         HostEvent::Removed(name, dir) => {
@@ -947,12 +1154,12 @@ pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<S
         // Another file took the name: whoever watched the old one is done with it.
         HostEvent::Replaced(name) => {
             if by_guest(name).all(|(_, c)| c.kind & !UNDER_WAY != CREATED) {
-                replaced(name, me);
+                end_at(Scope::Shared, name, me);
             }
             None
         }
         HostEvent::Modified(name, attributes) => {
-            let (size, last) = on_disk(name)?;
+            let (size, last) = there?;
             // Being written by a guest, just written, or looking as it left it.
             if by_guest(name)
                 .filter(|(_, c)| c.kind & !UNDER_WAY != GONE)
@@ -977,23 +1184,6 @@ pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<S
                 move_path((Scope::Shared, from), (Scope::Shared, to), *dir, me);
             }
             None
-        }
-    }
-}
-
-/// The watches of the file that had this name end, as when its last link goes.
-fn replaced(path: &str, by: Option<u32>) {
-    let mut i = 0;
-    while i < list(Scope::Shared).len() {
-        let v = list(Scope::Shared)[i];
-        if v.path() == path.as_bytes() && told(&v, by) {
-            if v.mask & IN_DELETE_SELF != 0 {
-                put(queue(v.queue), v.wd, IN_DELETE_SELF, 0, b"");
-            }
-            drop_watch(Scope::Shared, i);
-            put(queue(v.queue), v.wd, IN_IGNORED, 0, b"");
-        } else {
-            i += 1;
         }
     }
 }

@@ -1110,9 +1110,10 @@ impl Vector {
         let all = unsafe { self.slice::<T>() };
         let mut kept = 0;
         for i in 0..all.len() {
-            let x = all[i];
-            if keep(&x) {
-                all[kept] = x;
+            if keep(&all[i]) {
+                if kept != i {
+                    all[kept] = all[i];
+                }
                 kept += 1;
             }
         }
