@@ -4081,7 +4081,7 @@ fn network_rules_of_a_plain_run() {
 /// sandbox, also one that ends before the first periodic save.
 #[test]
 fn files_stay_when_a_container_runs_again() {
-    let (home, ctx) = (folder("home-again"), folder("ctx-again"));
+    let (home, ctx) = (folder("home-kept"), folder("ctx-kept"));
     if !image(&home, &ctx) {
         return;
     }
