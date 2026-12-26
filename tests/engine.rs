@@ -2780,7 +2780,32 @@ fn a_container_of_another_shape_is_told_and_can_be_ended() {
     let pids = pids.and_then(|n| n.parse::<u32>().ok());
     assert!(pids.is_some_and(|n| n > 0) && !told(&o), "{}", describe(&o));
 
+    ok(&[
+        "run", "-d", "--name", "h", "--ipc", "host", "bb", "sleep", "60",
+    ]);
+    let host = |mode: &str| elfo(&home, &["run", "--rm", mode, "host", "bb", "true"]);
+    for mode in ["--pid", "--ipc"] {
+        let o = host(mode);
+        assert!(o.status.success() && !told(&o), "{mode}: {}", describe(&o));
+    }
+
     of_another_shape(&at);
+    of_another_shape(&record(&home, "h").0);
+    for (mode, names) in [
+        ("--pid", "pid: host leaves out h, p:"),
+        ("--ipc", "ipc: host leaves out h:"),
+    ] {
+        let o = host(mode);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(o.status.success(), "{mode}: {}", describe(&o));
+        assert_eq!(err.matches(names).count(), 1, "{mode}: {err}");
+        assert_eq!(
+            err.matches("another version of Elfo").count(),
+            1,
+            "{mode}: {err}"
+        );
+    }
+    ok(&["rm", "-f", "h"]);
     let o = stats("p");
     assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
     assert_eq!(

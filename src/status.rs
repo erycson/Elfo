@@ -657,6 +657,20 @@ pub fn same_memory(id: u32) -> bool {
     get(id, "heap").is_some_and(|v| v == format!("{:016x}", crate::ram::common::shape()))
 }
 
+/// Says once which of the other containers are not in the namespace `what` that container `id`
+/// shares with them, because another version of Elfo started them. `misses` finds those.
+pub fn tell_left_out(id: u32, what: &str, misses: impl Fn(u32, &Fields) -> bool) {
+    let own = get(id, "name");
+    let names: std::collections::BTreeSet<String> = (list().into_iter())
+        .filter(|(other, f)| *other != id && f.get("name") != own.as_ref() && misses(*other, f))
+        .filter_map(|(_, mut f)| f.remove("name"))
+        .collect();
+    if !names.is_empty() {
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        eprintln!("[loader] {what} leaves out {names}: {OTHER_VERSION}");
+    }
+}
+
 /// `docker unpause`; false for one that is not paused.
 pub fn unpause(id: u32) -> bool {
     let Some(suspended) = get(id, "paused") else {

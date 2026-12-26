@@ -42,6 +42,11 @@ pub fn prepare(mode: &str) -> Result<(), String> {
     };
     if let Some(k) = &key {
         status::set(id, "ipc_key", k);
+        if k == "host" {
+            status::tell_left_out(id, "ipc: host", |other, f| {
+                f.get("ipc_key") == Some(k) && !status::same_memory(other)
+            });
+        }
     }
     // Another `ELFO_HOME` is another host: its namespaces are apart.
     let home = std::env::var("ELFO_HOME").map_or(0, |h| {

@@ -49,6 +49,7 @@ pub fn prepare(mode: &str) -> Result<(), String> {
     };
     if shared == "host" {
         status::set(id, "pid_mode", "host");
+        status::tell_left_out(id, "pid: host", |other, _| !status::same_processes(other));
     }
     let number = status::take_number(id);
     // SAFETY: there is still only one thread, before any loader work.

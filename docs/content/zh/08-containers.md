@@ -226,7 +226,7 @@ elfo run --device /dev/snd my-image paplay /sounds/bell.wav
 
 升级之后，由旧版 Elfo 启动的容器继续以旧版运行，新的命令行可以操作它们。`stop`、`kill`、`rm`、`restart`、`pause`、`unpause`、`exec`、`cp`、`diff`、`logs`、`inspect`、`port`、`ps`、`compose ps`、`compose stop` 和 `compose down` 与其他容器相同。
 
-需要另一版本保存在内存中的结构的操作会被拒绝，消息以 `another version of Elfo started it, restart it with this one` 结尾：`--pid container:x`、`--ipc container:x`、该容器挂载的 `tmpfs` 卷，以及对 0.2.4 或更早版本容器的 `top`。`stats` 在 `PIDS` 列显示 `--` 并给出相同的消息，API 的 `pids_stats` 为空。`elfo restart` 会用新版本重新启动容器。
+需要另一版本保存在内存中的结构的操作会被拒绝，消息以 `another version of Elfo started it, restart it with this one` 结尾：`--pid container:x`、`--ipc container:x`、该容器挂载的 `tmpfs` 卷，以及对 0.2.4 或更早版本容器的 `top`。`stats` 在 `PIDS` 列显示 `--` 并给出相同的消息，API 的 `pids_stats` 为空。`--pid host` 和 `--ipc host` 启动时不包含另一版本的容器，并在 stderr 上列出它们一次。不同版本之间的 Unix 套接字（无论按路径还是按抽象名称）互不相通，使用 `network_mode: container:x` 时也一样。`elfo restart` 会用新版本重新启动容器。
 
 ## Docker API
 

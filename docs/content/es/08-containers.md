@@ -226,7 +226,7 @@ Los controladores que envían el registro fuera guardan además una copia local 
 
 Después de una actualización, los contenedores que inició el Elfo anterior siguen ejecutándose con él, y la línea de comandos nueva funciona con ellos. `stop`, `kill`, `rm`, `restart`, `pause`, `unpause`, `exec`, `cp`, `diff`, `logs`, `inspect`, `port`, `ps`, `compose ps`, `compose stop` y `compose down` actúan como en cualquier otro contenedor.
 
-Lo que necesita las estructuras que la otra versión guarda en la memoria se rechaza con un mensaje que termina en `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, un volumen `tmpfs` que monta el contenedor y el `top` de un contenedor de la 0.2.4 o anterior. `stats` muestra `--` en `PIDS` con el mismo mensaje, y la API deja `pids_stats` vacío. `elfo restart` inicia el contenedor de nuevo con la versión nueva.
+Lo que necesita las estructuras que la otra versión guarda en la memoria se rechaza con un mensaje que termina en `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, un volumen `tmpfs` que monta el contenedor y el `top` de un contenedor de la 0.2.4 o anterior. `stats` muestra `--` en `PIDS` con el mismo mensaje, y la API deja `pids_stats` vacío. `--pid host` y `--ipc host` se inician sin los contenedores de la otra versión y los nombran una vez en stderr. Los sockets Unix, por ruta o por nombre abstracto, no se encuentran entre versiones, tampoco con `network_mode: container:x`. `elfo restart` inicia el contenedor de nuevo con la versión nueva.
 
 ## API de Docker
 

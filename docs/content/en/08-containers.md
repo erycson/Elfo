@@ -226,7 +226,7 @@ The drivers that send the log elsewhere also keep a local copy for `logs` (dual 
 
 After an update, the containers that the older Elfo started keep running with it, and the new command line works on them. `stop`, `kill`, `rm`, `restart`, `pause`, `unpause`, `exec`, `cp`, `diff`, `logs`, `inspect`, `port`, `ps`, `compose ps`, `compose stop` and `compose down` are as for any other container.
 
-What needs the structures that the other version keeps in memory is refused with a message that ends in `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, a `tmpfs` volume that the container mounts, and `top` of a container of 0.2.4 or before. `stats` shows `--` in `PIDS` with the same message, and the API leaves `pids_stats` empty. `elfo restart` starts the container again with the new version.
+What needs the structures that the other version keeps in memory is refused with a message that ends in `another version of Elfo started it, restart it with this one`: `--pid container:x`, `--ipc container:x`, a `tmpfs` volume that the container mounts, and `top` of a container of 0.2.4 or before. `stats` shows `--` in `PIDS` with the same message, and the API leaves `pids_stats` empty. `--pid host` and `--ipc host` start without the containers of the other version and name them once on stderr. Unix sockets, by path or by abstract name, do not meet between versions, also with `network_mode: container:x`. `elfo restart` starts the container again with the new version.
 
 ## Docker API
 
