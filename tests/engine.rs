@@ -1805,6 +1805,28 @@ fn cdi_hooks_run_as_runc_runs_them() {
     assert!(begin.elapsed().as_secs() < 25, "{:?}", begin.elapsed());
 }
 
+/// What the loader forks (`exec`, health checks, hooks) starts while the program is being replaced.
+#[test]
+fn exec_works_while_the_program_replaces_itself() {
+    let (home, ctx) = (folder("home-swap"), folder("ctx-swap"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // Never the same process image for long: each turn is one more `execve` of the first process.
+    let turn = "exec /bin/busybox sh -c \"$0\" \"$0\"";
+    let o = elfo(
+        &home,
+        &["run", "-d", "--name", "s", "bb", "sh", "-c", turn, turn],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    for n in 0..40 {
+        let o = elfo(&home, &["exec", "s", "/bin/busybox", "echo", "here"]);
+        assert_eq!(text(&o), "here\n", "{n}: {}", describe(&o));
+    }
+    let o = elfo(&home, &["rm", "-f", "s"]);
+    assert!(o.status.success(), "{}", describe(&o));
+}
+
 /// A Windows hook that runs past its time is ended with the processes it had started.
 #[test]
 fn a_late_windows_hook_takes_its_processes_with_it() {

@@ -79,6 +79,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A command run by `exec`, a health check or a hook hung for ever, now and then, when it started while the first process
+  was replacing its program (`execve`, as a shell does with its last command): a `poststart` hook then failed the start
+  with "hook ran past specified timeout". It waits for the new program to be in place.
 - `pause` and `stats` no longer take in a program of Windows that is not of the container: one whose parent had ended,
   when Windows gave the number of that parent to a process of the container. `pause` stopped it.
 - Reading the `/proc` or the memory of a process that was just killed no longer waits for Windows to take it down, which

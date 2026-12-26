@@ -547,17 +547,23 @@ fn part_final(program: Program) -> Result<Infallible, String> {
     }
     crate::audio::start_from_limits();
     crate::input::start();
+    // As in `replace`.
+    let gate = threads::enter();
     let (entry, sp) = install(program, Vec::new())?;
     if !crate::oci_hooks::after_start(crate::status::mark_up) {
         crate::status::mark_up();
     }
     crate::health::start();
+    drop(gate);
     // SAFETY: entry and sp belong to the freshly mapped image and stack; the VEH is already installed.
     unsafe { enter(entry, sp) }
 }
 
 /// execve: discards the current program and jumps to `p`. There is no way back on error.
 pub fn replace(p: Program) -> ! {
+    // A fork that a thread of the loader makes meanwhile (`exec`, health checks, hooks) would find
+    // the locks of the memory taken, and half of a program: it waits for the new one.
+    let gate = threads::enter();
     mm::flush_shared();
     files::close_in_exec();
     // What the new program loads and is already in memory can stay: its code is rewritten.
@@ -579,10 +585,14 @@ pub fn replace(p: Program) -> ! {
     });
     match installed {
         Ok((entry, sp)) if crate::ptrace::tracee::new_program() => {
+            drop(gate);
             crate::signals::delivery::begin(entry, sp)
         }
-        // SAFETY: as in `run`.
-        Ok((entry, sp)) => unsafe { enter(entry, sp) },
+        Ok((entry, sp)) => {
+            drop(gate);
+            // SAFETY: as in `run`.
+            unsafe { enter(entry, sp) }
+        }
         Err(e) => {
             eprintln!("[loader] execve: {e}");
             process::die_by_signal(11)
