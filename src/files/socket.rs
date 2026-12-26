@@ -449,8 +449,6 @@ pub struct Socket {
     pair: Mutex<Vec<u8>>,
     /// Options Windows lacks; kept for getsockopt.
     stored: Mutex<BTreeMap<(u32, u32), Vec<u8>>>,
-    /// SEQPACKET: message already taken from the host by a MSG_PEEK.
-    retained: Mutex<Option<(Vec<u8>, Option<scm_rights::Sender>)>>,
     sctp: sctp::State,
     icmp: icmp::State,
     pub ino: u64,
@@ -1184,7 +1182,6 @@ impl Socket {
             local: Mutex::new(Vec::new()),
             pair: Mutex::new(Vec::new()),
             stored: Mutex::new(BTreeMap::new()),
-            retained: Mutex::new(None),
             sctp: sctp::State::default(),
             icmp: icmp::State::default(),
             ino: new_ino(),
@@ -1699,7 +1696,6 @@ impl Socket {
     /// published twin. Empty when readiness does not come from the host socket.
     pub fn watch(&self, wants: u32, out: &mut Vec<afd::Watch>) {
         if self.domain == AF_NETLINK
-            || lock(&self.retained).is_some()
             || self.sctp_pending()
             || self.connection.outcome().state.load(Ordering::SeqCst) == 1
         {
@@ -1754,7 +1750,7 @@ impl Socket {
             };
             return Some(reading | POLLOUT | 0x100);
         }
-        if lock(&self.retained).is_some() || self.sctp_pending() {
+        if self.sctp_pending() {
             return Some(POLLIN | 0x40 | POLLOUT | 0x100);
         }
         match self.connection.outcome().state.load(Ordering::SeqCst) {
@@ -3051,18 +3047,22 @@ impl Socket {
         Ok((r as usize, h))
     }
 
-    fn exact(&self, buf: &mut [u8], flags: u32) -> Result<bool, i64> {
-        let mut done = 0;
-        while done < buf.len() {
-            // The message has already started: the rest is on its way.
-            let flags = if done == 0 { flags } else { 0 };
-            let (n, _) = self.blocking(false, flags, || self.receive(&mut buf[done..], 0))?;
-            if n == 0 {
-                return Ok(false);
-            }
-            done += n;
+    /// SEQPACKET: the next message, left where it is if `peek`; `None` at the end. Each message
+    /// went out in one send, which the host takes and shows whole, so that it is read whole too:
+    /// who is killed here leaves it all or nothing.
+    fn message(&self, peek: i32) -> Result<Option<Vec<u8>>, i64> {
+        // Another process may read the same end.
+        let _turn = (self.channel()).map(|(c, side)| scm_rights::reading(c, side));
+        let mut size = [0u8; 4];
+        if self.receive(&mut size, ws::MSG_PEEK)?.0 < size.len() {
+            return Ok(None);
         }
-        Ok(true)
+        let mut m = vec![0u8; size.len() + u32::from_le_bytes(size) as usize];
+        if self.receive(&mut m, peek)?.0 < m.len() {
+            return Err(-EIO);
+        }
+        m.drain(..size.len());
+        Ok(Some(m))
     }
 
     fn recv_uncounted(&self, buf: &mut [u8], flags: u32) -> Result<(usize, usize, Address), i64> {
@@ -3116,38 +3116,11 @@ impl Socket {
                 if self.take_reset(false) {
                     return Err(-ECONNRESET);
                 }
-                let mut retained = lock(&self.retained);
-                let msg = match retained.take() {
-                    Some((m, who)) => {
-                        scm_rights::came_from(who);
-                        m
-                    }
-                    None => {
-                        let mut t = [0u8; 4];
-                        if !self.exact(&mut t, flags)? {
-                            return Ok((0, 0, Vec::new()));
-                        }
-                        let mut m = vec![0u8; u32::from_le_bytes(t) as usize];
-                        // Said before the message leaves the host: a process killed in between
-                        // still holds it unread for its peer.
-                        if peek != 0
-                            && let Some((c, side)) = self.connected_channel()
-                        {
-                            scm_rights::peeked(c, side, true);
-                        }
-                        self.exact(&mut m, 0)?;
-                        m
-                    }
+                let Some(msg) = self.blocking(false, flags, || self.message(peek))? else {
+                    return Ok((0, 0, Vec::new()));
                 };
-                let n = msg.len().min(buf.len());
+                let (n, total) = (msg.len().min(buf.len()), msg.len());
                 buf[..n].copy_from_slice(&msg[..n]);
-                let total = msg.len();
-                if let Some((c, side)) = self.connected_channel() {
-                    scm_rights::peeked(c, side, peek != 0);
-                }
-                if peek != 0 {
-                    *retained = Some((msg, scm_rights::found_sender()));
-                }
                 Ok((n, total, Vec::new()))
             }
             _ => {
@@ -3362,9 +3335,6 @@ impl Socket {
     pub fn available(&self) -> Result<u32, i64> {
         if self.domain == AF_NETLINK {
             return Ok(lock(&self.queue_nl).front().map_or(0, |m| m.len() as u32));
-        }
-        if let Some((m, _)) = lock(&self.retained).as_ref() {
-            return Ok(m.len() as u32);
         }
         let mut n = 0u32;
         // SAFETY: output u_long.

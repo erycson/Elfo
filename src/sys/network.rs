@@ -499,7 +499,7 @@ fn receive_msg(s: &Socket, msg: u64, flags: u64) -> Result<(usize, usize), i64> 
     let [name, _, iov, cnt, control, clen] = fields(msg)?;
     let v = blocks(iov, cnt)?;
     let mut data = vec![0u8; v.iter().map(|b| b.1 as usize).sum()];
-    files::scm_rights::came_from(None);
+    files::scm_rights::forget_sender();
     let (n, total, from) = s.recv(&mut data, flags as u32)?;
     spread(&v, &data[..n]);
     if name != 0 {

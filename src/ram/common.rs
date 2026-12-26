@@ -710,7 +710,11 @@ fn turn_of(what: u64) -> usize {
 /// its own, taken after any other.
 pub fn turn(what: u64) -> Turn {
     // SAFETY: a field of the bus, only touched atomically.
-    let word = unsafe { &(*bus()).turns[turn_of(what)] };
+    turn_at(unsafe { &(*bus()).turns[turn_of(what)] })
+}
+
+/// The turn that the word of its own of something in the common memory gives, on the same terms.
+pub fn turn_at(word: &'static AtomicU64) -> Turn {
     let me = me();
     let mut tries = 0u32;
     while let Err(now) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {

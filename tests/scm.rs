@@ -25,6 +25,21 @@ fn passes_descriptors_over_socket() {
     }
 }
 
+/// Several processes at each end: no read has the size of one message and the bytes of another.
+#[test]
+fn messages_stay_whole_with_many_readers() {
+    // Readers, writers, messages and readers that are killed.
+    for args in [["4", "3", "6000", "0"], ["4", "3", "20000", "40"]] {
+        let out = run_loader(&fixture("musl/seqcrowd"), &args, &[("ELFO_SANDBOX", "0")]);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("sent {} lost 0 wrong 0 failed 0\n", args[2]),
+            "{}",
+            describe(&out)
+        );
+    }
+}
+
 #[test]
 fn an_end_closed_with_something_unread_resets_the_other() {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

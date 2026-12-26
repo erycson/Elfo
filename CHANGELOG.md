@@ -76,6 +76,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Several processes or threads that read one `SOCK_SEQPACKET` socket at once each get whole messages: one took the size
+  and another what followed it. A message looked at with `MSG_PEEK` stays where all of them find it.
 - A loader killed by force (Task Manager, a crash) lost what its container had written since it was last started:
   the launcher above it, which holds the files in memory with it, now writes the layer. If the launcher is killed
   too, what was saved while the container ran is kept. `inspect` showed such a container as `created`.

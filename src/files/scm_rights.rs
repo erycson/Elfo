@@ -43,8 +43,8 @@ struct Channel {
     shut: [AtomicU32; 2],
     /// Whether each end was told that the other closed with something unread: once.
     told: [AtomicU32; 2],
-    /// Whether each end holds a message it only looked at (`MSG_PEEK`), which counts as unread.
-    peeked: [AtomicU32; 2],
+    /// `SOCK_SEQPACKET`: the turn of who takes a message at each end, the size and then all of it.
+    reading: [AtomicU64; 2],
     /// Marks left by processes killed in the middle of a call.
     lost: [AtomicU32; 2],
     /// pids with the end open; 0 is an end in flight (accept or `SCM_RIGHTS`).
@@ -67,7 +67,7 @@ shared!(Channel {
     running,
     shut,
     told,
-    peeked,
+    reading,
     lost,
     owners,
     port,
@@ -410,14 +410,14 @@ pub fn closed(c: u64, side: usize) -> bool {
 pub fn reset(c: u64, side: usize, ended: bool) -> bool {
     let (k, other) = (channel(c), 1 - side);
     k.told[side].load(SeqCst) == 0
-        && (k.sent[other].load(SeqCst) > k.nread_total[other].load(SeqCst)
-            || k.peeked[other].load(SeqCst) != 0)
+        && k.sent[other].load(SeqCst) > k.nread_total[other].load(SeqCst)
         && (ended && k.shut[other].load(SeqCst) & 2 == 0 || closed(c, side))
 }
 
-/// End `side` holds a message that it only looked at, or no longer does.
-pub fn peeked(c: u64, side: usize, holds: bool) {
-    channel(c).peeked[side].store(u32::from(holds), SeqCst);
+/// Whoever takes messages at end `side`, from any process, does it one at a time. Without the
+/// lock.
+pub fn reading(c: u64, side: usize) -> common::Turn {
+    common::turn_at(&channel(c).reading[side])
 }
 
 /// Whether the end opposite to `side` only ended its writing.
@@ -521,14 +521,9 @@ pub fn sender() -> Sender {
     FROM.take().unwrap_or(Sender::UNKNOWN)
 }
 
-/// Another read of a message already taken: `who` sent it.
-pub fn came_from(who: Option<Sender>) {
-    FROM.set(who);
-}
-
-/// What the reads of this call found so far, left for whoever asks next.
-pub fn found_sender() -> Option<Sender> {
-    FROM.get()
+/// Forgets what [`sender`] was not asked for.
+pub fn forget_sender() {
+    FROM.set(None);
 }
 
 /// The turn that holds position `at`, and where the next one starts.
