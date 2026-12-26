@@ -1001,10 +1001,10 @@ pub fn cloned() {
 }
 
 /// How many times another process changed the handles of process `pid`, or of one that counts with
-/// it. `None` if this process has not mapped the bus. With the lock of the bus, nobody is doing it.
-pub fn handed(pid: u32) -> Option<u32> {
+/// it. With the lock of the bus, nobody is doing it.
+pub fn handed(pid: u32) -> u32 {
     // SAFETY: field of the bus, only accessed atomically.
-    mapped_bus().map(|_| unsafe { &(&(*bus()).handed)[place(pid)] }.load(Ordering::Acquire))
+    unsafe { &(&(*bus()).handed)[place(pid)] }.load(Ordering::Acquire)
 }
 
 /// After a handle was put in process `pid`, or closed there, with the lock that guards the list it

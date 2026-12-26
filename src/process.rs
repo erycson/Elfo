@@ -327,7 +327,7 @@ fn clone_process(
     assert!(!dies_in_fork(), "told to die in fork");
     let mut bus = None;
     let mut st = STATUS_NO_MEMORY;
-    if room && handed.is_some() {
+    if room {
         if let Some(lock) = temp_fs.take() {
             common::cloning(lock);
         }
@@ -351,14 +351,12 @@ fn clone_process(
                 };
             }
         }
-    } else if room {
-        st = run(&mut info);
     }
     // The limit may be taken by a child that was reaped and is not gone yet.
     if st < 0 && room {
         bus = None;
         if wait_dying() {
-            bus = handed.map(|_| common::bus_lock());
+            bus = Some(common::bus_lock());
             inherit_handles();
             if crate::ram::before_fork().is_some() {
                 st = run(&mut info);
