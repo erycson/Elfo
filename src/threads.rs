@@ -495,19 +495,23 @@ fn close(l: &Line) {
         while STOPPING.load(SeqCst) {
             pause(&mut turns);
         }
-        while stopped() {
+        loop {
+            let held = STOPPED.load(SeqCst);
+            if held == 0 {
+                break;
+            }
             // SAFETY: the address of a static, compared with a local of the same size.
             unsafe {
                 WaitOnAddress(
                     STOPPED.as_ptr() as *const c_void,
-                    (&raw const HALTED).cast(),
+                    (&raw const held).cast(),
                     size_of::<u32>(),
                     INFINITE,
                 )
             };
         }
         l.inside.store(true, SeqCst);
-        if !STOPPING.load(SeqCst) && !stopped() {
+        if !STOPPING.load(SeqCst) && !halted() {
             break;
         }
         l.inside.store(false, SeqCst);
@@ -515,11 +519,23 @@ fn close(l: &Line) {
     l.waiting.store(false, SeqCst);
 }
 
-static HALTED: u32 = 1;
+/// What holds the guest threads, a bit each in `STOPPED`: a stop signal, and `docker pause`.
+const BY_SIGNAL: u32 = 1;
+const BY_FREEZER: u32 = 2;
 
 /// Whether a signal has the process stopped.
 pub fn stopped() -> bool {
-    STOPPED.load(SeqCst) == HALTED
+    STOPPED.load(SeqCst) & BY_SIGNAL != 0
+}
+
+/// Whether the container is paused.
+pub fn frozen() -> bool {
+    STOPPED.load(SeqCst) & BY_FREEZER != 0
+}
+
+/// Whether no guest thread may run.
+pub fn halted() -> bool {
+    STOPPED.load(SeqCst) != 0
 }
 
 /// SIGSTOP and the like: no guest thread runs until [`go_on`]. None is held inside the loader,
@@ -527,10 +543,19 @@ pub fn stopped() -> bool {
 /// the thread that brings in the signals calls it, and holds nothing: a thread it waits for may
 /// be forking.
 pub fn halt() {
+    hold_all(BY_SIGNAL);
+}
+
+/// `docker pause`, as [`halt`]: the guest sees nothing of it.
+pub fn freeze() {
+    hold_all(BY_FREEZER);
+}
+
+fn hold_all(by: u32) {
     /// How many looks at a thread that is in the code of Windows: it may have a lock of it. The
     /// gate stops it then.
     const LOOKS: u32 = 1000;
-    STOPPED.store(HALTED, SeqCst);
+    STOPPED.fetch_or(by, SeqCst);
     for l in lines() {
         let (mut turns, mut looks) = (0, 0);
         while l.id.load(SeqCst) != 0 && looks < LOOKS {
@@ -582,7 +607,18 @@ fn hold(l: &Line) -> bool {
 
 /// SIGCONT: undoes [`halt`].
 pub fn go_on() {
-    STOPPED.store(0, SeqCst);
+    let_go(BY_SIGNAL);
+}
+
+pub fn thaw() {
+    let_go(BY_FREEZER);
+}
+
+/// Lets the guest threads run again, unless something else holds them.
+fn let_go(by: u32) {
+    if STOPPED.fetch_and(!by, SeqCst) & !by != 0 {
+        return;
+    }
     // SAFETY: only wakes the threads waiting on this address.
     unsafe { WakeByAddressAll(STOPPED.as_ptr() as *const c_void) };
     let _p = port_host();

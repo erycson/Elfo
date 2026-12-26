@@ -18,6 +18,10 @@ All notable changes to this project are written here. The format follows
 - `sched_rr_get_interval`; `sched_setaffinity` and `sched_getaffinity` on another process, and `setpriority` and `getpriority` by process group and by user, as Linux answers them.
 - `SCHED_DEADLINE` through `sched_setattr`, with the admission errors of Linux; on Windows the thread runs at the priority of the real-time ones.
 
+### Fixed
+
+- A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
+
 ## [0.2.4] - 2026-12-25
 
 ### Added

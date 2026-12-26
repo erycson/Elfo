@@ -67,6 +67,9 @@ const SEEN: u32 = 0x200;
 /// `stop` bit: the process was asked to stop, and some of its threads still run.
 const ASKED: u32 = 0x400;
 
+const FREEZE: u32 = 1;
+const FROZEN: u32 = 2;
+
 /// The counts of [`crate::iocount`]: 6 of input and output, the user and kernel times and the
 /// greatest memory of the children.
 pub const USED: usize = 9;
@@ -100,6 +103,8 @@ struct Slot {
     /// The real-time signals being passed through the slot, one bit each: each instance waits for
     /// the one before to be queued.
     passing: AtomicU64,
+    /// `docker pause`: [`FREEZE`] once asked, [`FROZEN`] once no guest thread runs.
+    freezer: AtomicU32,
     /// The processor bandwidth of its SCHED_DEADLINE threads, in parts of 2^20.
     deadline: AtomicU64,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
@@ -1205,6 +1210,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
         t.slots[i].queued.store(0, SeqCst);
         t.slots[i].passing.store(0, SeqCst);
         t.slots[i].deadline.store(0, SeqCst);
+        t.slots[i].freezer.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].stop.store(0, SeqCst);
         t.slots[i].warning_mq.store(0, SeqCst);
@@ -1609,12 +1615,59 @@ fn change_stop(v: &Slot, to: impl Fn(u32) -> Option<u32>) -> Option<u32> {
     }
 }
 
+/// `docker pause`, one look: asks each process of the container that has not been asked to hold
+/// its guest threads, by itself, so that it goes on answering those that read it. Returns those
+/// that hold them, and whether all of them do.
+pub fn freeze() -> (Vec<u32>, bool) {
+    let mut held = Vec::new();
+    let Some(t) = table() else {
+        return (held, true);
+    };
+    let mut all = true;
+    for v in t.taken() {
+        let pid = v.pid.load(SeqCst);
+        if pid == 0 || pid == u32::MAX || gone(pid) {
+            continue;
+        }
+        if v.freezer.load(SeqCst) == FROZEN {
+            held.push(pid);
+            continue;
+        }
+        all = false;
+        if v.freezer
+            .compare_exchange(0, FREEZE, SeqCst, SeqCst)
+            .is_ok()
+        {
+            ring(t, pid);
+        }
+    }
+    (held, all)
+}
+
+pub fn thaw() {
+    let Some(t) = table() else { return };
+    for v in t.taken() {
+        let pid = v.pid.load(SeqCst);
+        if v.freezer.swap(0, SeqCst) != 0 && pid != 0 && pid != u32::MAX {
+            ring(t, pid);
+        }
+    }
+}
+
 /// Does what [`stop`] or [`proceed`] asked of this process. The parent hears of a stop once
 /// nothing of the program runs.
 fn halt_or_go_on() {
     let Some((_, v)) = find(self_pid()) else {
         return;
     };
+    if v.freezer.load(SeqCst) != 0 {
+        threads::freeze();
+        let _ = (v.freezer).compare_exchange(FREEZE, FROZEN, SeqCst, SeqCst);
+    } else if threads::frozen() {
+        threads::thaw();
+        let _p = threads::port_host();
+        signals::went_on();
+    }
     loop {
         let s = v.stop.load(SeqCst);
         let stops = s & !CONTINUED != 0;

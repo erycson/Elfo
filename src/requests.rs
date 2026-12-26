@@ -13,6 +13,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Storage::FileSystem::{
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
@@ -71,6 +72,47 @@ fn named(dir: &Path, pattern: &str) -> Vec<String> {
         FindClose(search);
     }
     names
+}
+
+/// Called by the control thread, which holds nothing here: does what `pause` or `unpause` asks.
+pub fn freezer() {
+    /// A process that has not held its threads by then is suspended whole, from outside.
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let host = || crate::threads::port_host();
+    let (ask, answer, want, done) = {
+        let _p = host();
+        let Some(id) = status::current_id() else {
+            return;
+        };
+        let (ask, answer) = status::freezer_files(&status::ctl_dir(), id);
+        let (want, done) = (ask.is_file(), answer.is_file());
+        (ask, answer, want, done)
+    };
+    if want == done {
+        return;
+    }
+    let start = Instant::now();
+    let held = loop {
+        {
+            let _p = host();
+            if !want {
+                crate::tree::thaw();
+                let _ = std::fs::remove_file(&answer);
+                return;
+            }
+            let (held, all) = crate::tree::freeze();
+            if all || start.elapsed() > PATIENCE || !ask.is_file() {
+                break held;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let _p = host();
+    let held: Vec<String> = held.iter().map(u32::to_string).collect();
+    let tmp = answer.with_extension("tmp");
+    if std::fs::write(&tmp, held.join(" ")).is_ok() {
+        let _ = std::fs::rename(&tmp, &answer);
+    }
 }
 
 /// Called by the control thread: starts a thread for each new request.

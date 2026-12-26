@@ -133,7 +133,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 - `status` 包含 `FDSize`（描述符表的容量）、`SigQ`（该用户排队的信号数 / `RLIMIT_SIGPENDING`）、`VmPin`（0：没有任何东西固定内存）、`VmLck`（`mlock`、`mlock2`、`MAP_LOCKED` 和 `mlockall` 锁定的内存，受 `RLIMIT_MEMLOCK` 限制，错误与 Linux 相同；它们不会让任何内容常驻 RAM）和 `VmPTE`（Linux 为已映射页面会使用的页表）。`/proc/thread-self` 指向调用线程的目录
 - `/proc/<pid>/root/...` 和 `/proc/<pid>/cwd/...` 通向这些目录下的文件，出现在路径中间时同样如此，对容器内的其他进程也有效
 - 进程的 `mounts`、`limits`、`oom_score` 和 `oom_score_adj`，`/proc/sys`，以及 `/sys/class/net` 和 `/sys/fs/cgroup`
-- `maps`、`smaps`、`fd`、`fdinfo`、`io`、`stat`、`statm`、`status`、`auxv` 和 `ns` 由进程本身回答，被信号停止时也是如此；在暂停的容器中，进程只显示它此前发布的内容。`smaps` 和 `smaps_rollup` 逐页测量，`VmRSS` 是它们的总和，不含加载器的内存。被 Windows 移出工作集的页面仍是常驻的，但不算 `Referenced`；只存在于页面文件中时计入 `Swap`
+- `maps`、`smaps`、`fd`、`fdinfo`、`io`、`stat`、`statm`、`status`、`auxv` 和 `ns` 由进程本身回答，被信号停止或所在容器暂停时也是如此。`smaps` 和 `smaps_rollup` 逐页测量，`VmRSS` 是它们的总和，不含加载器的内存。被 Windows 移出工作集的页面仍是常驻的，但不算 `Referenced`；只存在于页面文件中时计入 `Swap`
 
 部分 `stat` 字段会报告为零。
 

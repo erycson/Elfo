@@ -315,7 +315,7 @@ fn send_to(target: Option<usize>, info: Info) -> bool {
     };
     match accepted {
         // While the process is stopped only SIGKILL takes effect; the rest waits for SIGCONT.
-        _ if threads::stopped() && signal != SIGKILL => return enqueue(target, info),
+        _ if threads::halted() && signal != SIGKILL => return enqueue(target, info),
         // With no handler and no blocking the effect is immediate, even if the program is just computing.
         Some(_) if a <= SIG_IGN => {
             without_handler(info, a);

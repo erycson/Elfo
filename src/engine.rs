@@ -793,11 +793,20 @@ pub fn pause(args: &[String], on: bool) -> i32 {
     each(args, |n| {
         let r = target(n)?;
         let pid = c::running(&r).ok_or_else(|| format!("container {r} is not running"))?;
-        crate::procs::suspend_tree(pid, on);
         if on {
-            status::set(pid, "paused", "1");
-        } else {
-            status::unset(pid, "paused");
+            if status::get(pid, "paused").is_some() {
+                return Err(format!("Container {r} is already paused"));
+            }
+            // Said first: nothing is to be started in it from here on.
+            status::set(pid, "paused", "-");
+            let suspended: Vec<String> = (crate::procs::freeze_tree(pid).iter())
+                .map(u32::to_string)
+                .collect();
+            if !suspended.is_empty() {
+                status::set(pid, "paused", &suspended.join(","));
+            }
+        } else if !status::unpause(pid) {
+            return Err(format!("Container {r} is not paused"));
         }
         crate::resources::container_event(&r, if on { "pause" } else { "unpause" });
         Ok(())
@@ -2148,6 +2157,11 @@ fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
     (code, kept)
 }
 
+/// What the daemon says to `exec` in a paused container.
+pub fn exec_paused(name: &str) -> String {
+    format!("Container {name} is paused, unpause the container before exec")
+}
+
 pub fn exec(args: &[String]) -> i32 {
     let with = [
         "-e",
@@ -2213,6 +2227,12 @@ pub fn exec(args: &[String]) -> i32 {
                 false => std::env::var(&e).ok().map(|v| format!("{e}={v}")),
             }),
     );
+    if c::running(&name).is_some_and(|p| status::get(p, "paused").is_some()) {
+        return fail(format!(
+            "Error response from daemon: {}",
+            exec_paused(&name)
+        ));
+    }
     let detach = has(&flags, &["-d", "--detach"]);
     // `-i`: the input is streamed while the command runs (see `feed_stdin`).
     let interactive = has(&flags, &["-i", "--interactive"]) && !detach;

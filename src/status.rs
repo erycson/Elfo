@@ -596,6 +596,17 @@ fn first_process(id: u32) -> u32 {
 }
 
 /// Stops a container: signal, grace period, then a hard kill.
+/// `docker unpause`; false for one that is not paused.
+pub fn unpause(id: u32) -> bool {
+    let Some(suspended) = get(id, "paused") else {
+        return false;
+    };
+    let suspended: Vec<u32> = (suspended.split(',').filter_map(|p| p.parse().ok())).collect();
+    crate::procs::thaw_tree(id, &suspended);
+    unset(id, "paused");
+    true
+}
+
 pub fn stop_id(id: u32) -> i32 {
     // The supervisor must not bring it back.
     set(id, "stopped", "1");
@@ -603,6 +614,8 @@ pub fn stop_id(id: u32) -> i32 {
         let signal = get(id, "stop_signal").and_then(|s| s.parse().ok());
         post_signal(&d, id, signal.unwrap_or(15));
     }
+    // As Docker: a paused container is thawed to get the signal.
+    unpause(id);
     let grace = get(id, "stop_grace")
         .and_then(|g| g.parse::<u64>().ok())
         .unwrap_or(10);
@@ -627,7 +640,8 @@ pub fn stop_id(id: u32) -> i32 {
 /// record the end; that loader only if it does not leave either.
 fn kill_by_force(id: u32) {
     let run = || supervised(id).unwrap_or(id);
-    if get(id, "paused").is_none()
+    // One suspended whole cannot act on it.
+    if get(id, "paused").is_none_or(|suspended| suspended == "-")
         && let Some(d) = get(id, "ctl_dir")
     {
         post_signal(&d, id, 9);
@@ -695,6 +709,38 @@ pub fn is_up(id: u32) -> bool {
 
 /// Adds a signal to the control file of the container: one per line, in the order sent. Whoever
 /// writes has the file to itself, so none is lost or cut.
+/// The file that says the container is to be paused, and the one where it answers with the
+/// processes that hold their threads.
+pub fn freezer_files(dir: &Path, id: u32) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("elfo-freeze-{id}")),
+        dir.join(format!("elfo-frozen-{id}")),
+    )
+}
+
+/// Asks container `id` to pause its processes, or to let them go on, and waits for it: the
+/// processes that hold their threads.
+pub fn ask_freezer(id: u32, freeze: bool) -> Vec<u32> {
+    let Some(dir) = get(id, "ctl_dir") else {
+        return Vec::new();
+    };
+    let (ask, answer) = freezer_files(Path::new(&dir), id);
+    if freeze {
+        let _ = std::fs::write(&ask, "");
+    } else {
+        let _ = std::fs::remove_file(&ask);
+    }
+    let limit = Instant::now() + Duration::from_secs(5);
+    while answer.is_file() != freeze && alive(id) && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    std::fs::read_to_string(&answer)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
 fn post_signal(dir: &str, id: u32, signal: u32) {
     let path = PathBuf::from(dir).join(format!("elfo-ctl-{id}"));
     let limit = Instant::now() + Duration::from_secs(2);

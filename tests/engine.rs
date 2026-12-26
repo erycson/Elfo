@@ -2373,3 +2373,76 @@ fn create_makes_the_working_folder() {
     assert!(text(&o).contains("A /made/here"), "{}", describe(&o));
     let _ = elfo(&home, &["rm", "-f", "w"]);
 }
+
+#[test]
+fn a_paused_container_is_read_and_listed_and_refuses_exec() {
+    let (home, ctx) = (folder("home-frozen"), folder("ctx-frozen"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let run = |args: &[&str]| {
+        let o = elfo(&home, args);
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).replace('\r', ""),
+            String::from_utf8_lossy(&o.stderr).replace('\r', ""),
+        )
+    };
+    let ok = |args: &[&str]| {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {out}{err}");
+        out
+    };
+    let script = "trap 'echo asked; exit 7' TERM; while :; do echo tick; \
+                  /bin/busybox sleep 0.2; done";
+    ok(&["run", "-d", "--name", "p", "bb", "sh", "-c", script]);
+    let ticks = || ok(&["logs", "p"]).matches("tick").count();
+    let wait_for_more = |than: usize| {
+        let begin = std::time::Instant::now();
+        while ticks() <= than {
+            assert!(begin.elapsed().as_secs() < 60, "nothing runs");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    wait_for_more(2);
+    ok(&["pause", "p"]);
+    let held = ticks();
+    let (code, _, err) = run(&["exec", "p", "/bin/busybox", "true"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        err.contains(
+            "Error response from daemon: Container p is paused, unpause the container before exec"
+        ),
+        "{err}"
+    );
+    let top = ok(&["top", "p"]);
+    assert!(top.lines().count() >= 2, "{top}");
+    // What another container of its PID namespace reads of it, all of it from the process.
+    let reads = "cd /proc/1; for f in status stat maps smaps_rollup cmdline environ io limits; \
+                 do /bin/busybox cat $f >/dev/null && echo $f; done; \
+                 /bin/busybox grep -c busybox maps >/dev/null && echo mapped; \
+                 /bin/busybox grep State status; /bin/busybox ls fd";
+    let seen = ok(&[
+        "run",
+        "--rm",
+        "--pid",
+        "container:p",
+        "bb",
+        "sh",
+        "-c",
+        reads,
+    ]);
+    let expected = "status\nstat\nmaps\nsmaps_rollup\ncmdline\nenviron\nio\nlimits\nmapped\n\
+                    State:\tS (sleeping)\n0\n1\n2\n";
+    assert!(seen.starts_with(expected), "{seen}");
+    assert_eq!(ticks(), held, "it ran while paused");
+    assert!(run(&["pause", "p"]).2.contains("already paused"));
+    ok(&["unpause", "p"]);
+    wait_for_more(held);
+    // `stop` thaws it, and it gets the signal.
+    ok(&["pause", "p"]);
+    ok(&["stop", "-t", "30", "p"]);
+    assert!(ok(&["logs", "p"]).contains("asked"));
+    assert_eq!(ok(&["wait", "p"]).trim(), "7");
+    ok(&["rm", "p"]);
+}

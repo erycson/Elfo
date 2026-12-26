@@ -376,6 +376,7 @@ fn control() {
     let (mut saved, mut pause) = (Instant::now(), PAUSE);
     loop {
         watch.wait(Duration::from_millis(250));
+        crate::requests::freezer();
         let _p = crate::threads::port_host();
         if saved.elapsed() >= pause {
             let start = Instant::now();
@@ -456,6 +457,14 @@ fn monitor(s: &Health, kill: bool) {
         } else {
             s.interval
         });
+        // As Docker: no test runs in a paused container.
+        let paused = {
+            let _p = crate::threads::port_host();
+            crate::status::current_id().is_some_and(|id| crate::status::get(id, "paused").is_some())
+        };
+        if paused {
+            continue;
+        }
         let started = {
             let _p = crate::threads::port_host();
             now_text()

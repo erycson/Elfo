@@ -134,7 +134,7 @@ Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named sec
 - `status` has `FDSize` (the room in the table of descriptors), `SigQ` (signals queued for the user / `RLIMIT_SIGPENDING`), `VmPin` (0: nothing pins memory), `VmLck` (what `mlock`, `mlock2`, `MAP_LOCKED` and `mlockall` hold, within `RLIMIT_MEMLOCK` and with the errors of Linux; nothing is kept in RAM because of them) and `VmPTE` (the page tables Linux would use for the pages that are mapped). `/proc/thread-self` leads to the folder of the calling thread
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under those folders, also in the middle of a path and for the other processes of the container
 - `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
-- A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` and `ns`, also while a signal has it stopped; in a paused container it shows only what it had published. `smaps` and `smaps_rollup` are measured page by page, and `VmRSS` is their sum, without the memory of the loader. A page Windows took from the working set is resident but not `Referenced`, and is in `Swap` once it is only in the page file
+- A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` and `ns`, also while a signal has it stopped or its container is paused. `smaps` and `smaps_rollup` are measured page by page, and `VmRSS` is their sum, without the memory of the loader. A page Windows took from the working set is resident but not `Referenced`, and is in `Swap` once it is only in the page file
 
 Some `stat` fields are reported as zero.
 

@@ -1331,8 +1331,11 @@ fn exec_create(
     name: &str,
 ) -> Reply {
     let body = json_body(conn, req)?;
-    if c::running(name).is_none() {
+    let Some(pid) = c::running(name) else {
         return Err(Failure(409, format!("container {name} is not running")));
+    };
+    if crate::status::get(pid, "paused").is_some() {
+        return Err(Failure(409, engine::exec_paused(name)));
     }
     let cmd = strings(&body["Cmd"]);
     if cmd.is_empty() {

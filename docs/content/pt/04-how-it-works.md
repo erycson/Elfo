@@ -135,7 +135,7 @@ O `procfs.rs` serve um `/proc` virtual:
 - `status` tem `FDSize` (o espaço da tabela de descritores), `SigQ` (sinais na fila do usuário / `RLIMIT_SIGPENDING`), `VmPin` (0: nada fixa memória), `VmLck` (o que `mlock`, `mlock2`, `MAP_LOCKED` e `mlockall` seguram, dentro de `RLIMIT_MEMLOCK` e com os erros do Linux; nada é mantido na RAM por causa deles) e `VmPTE` (as tabelas de páginas que o Linux usaria para as páginas mapeadas). `/proc/thread-self` leva à pasta da thread que chama
 - `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
-- `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` e `ns` são perguntados ao próprio processo, também quando um sinal o parou; em um contêiner pausado ele mostra só o que já tinha publicado. `smaps` e `smaps_rollup` são medidos página a página, e `VmRSS` é a soma deles, sem a memória do carregador. Uma página que o Windows tirou do working set é residente mas não `Referenced`, e entra em `Swap` quando só está no arquivo de paginação
+- `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` e `ns` são perguntados ao próprio processo, também quando um sinal o parou ou o contêiner está pausado. `smaps` e `smaps_rollup` são medidos página a página, e `VmRSS` é a soma deles, sem a memória do carregador. Uma página que o Windows tirou do working set é residente mas não `Referenced`, e entra em `Swap` quando só está no arquivo de paginação
 
 Alguns campos de `stat` são reportados como zero.
 

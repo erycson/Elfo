@@ -147,21 +147,36 @@ pub fn cpu_time(root: u32) -> u64 {
     total
 }
 
-/// Freezes or thaws every process of the tree (`docker pause` / `unpause`).
-pub fn suspend_tree(root: u32, freeze: bool) {
-    for p in tree(root) {
-        // SAFETY: handle opened and closed here.
-        unsafe {
-            let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, p.pid);
-            if h.is_null() {
-                continue;
-            }
-            if freeze {
-                NtSuspendProcess(h);
-            } else {
-                NtResumeProcess(h);
-            }
-            CloseHandle(h);
+fn suspend(pid: u32, on: bool) {
+    // SAFETY: handle opened and closed here.
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+        if h.is_null() {
+            return;
         }
+        if on {
+            NtSuspendProcess(h);
+        } else {
+            NtResumeProcess(h);
+        }
+        CloseHandle(h);
     }
+}
+
+/// `docker pause`: each process holds its guest threads, and one that does not is suspended
+/// whole. Returns the latter, for [`thaw_tree`].
+pub fn freeze_tree(id: u32) -> Vec<u32> {
+    let held = crate::status::ask_freezer(id, true);
+    // Those of the container that did not answer, and those that run no guest.
+    let late: Vec<u32> = (container(id).into_iter())
+        .map(|p| p.pid)
+        .filter(|p| !held.contains(p))
+        .collect();
+    late.iter().for_each(|&p| suspend(p, true));
+    late
+}
+
+pub fn thaw_tree(id: u32, suspended: &[u32]) {
+    suspended.iter().for_each(|&p| suspend(p, false));
+    crate::status::ask_freezer(id, false);
 }
