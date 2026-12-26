@@ -152,7 +152,12 @@ static pid_t start(void (*what)(void)) {
 
 static void family_by_exec(void) { execl(self, self, "program", (char *)0); }
 
+static volatile int made;
+
+// Once the clone is over: before that, `execve` may end the first thread before it tells of it.
 static void *execs(void *p) {
+    while (!made)
+        usleep(1000);
     execl(self, self, "program", (char *)0);
     return p;
 }
@@ -160,6 +165,7 @@ static void *execs(void *p) {
 static void from_thread(void) {
     pthread_t t;
     pthread_create(&t, 0, execs, 0);
+    made = 1;
     for (;;)
         pause();
 }
