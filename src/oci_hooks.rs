@@ -514,9 +514,10 @@ pub fn record_error(error: &str) {
     }
 }
 
-/// The end of the container, in the process that stays outside it, while its control folder is
-/// still there: the error a hook left goes into the record, and `poststop` runs.
-pub fn ended() {
+/// Puts in the record why the container did not start, if it did not. In the process that stays
+/// outside it, before it waits for whoever is attached: a client that waits for the start leaves
+/// once it knows.
+pub fn tell_error() {
     let me = container();
     let ctl = status::get(me, "ctl_dir").map_or_else(status::ctl_dir, PathBuf::from);
     if let Ok(error) = fs::read_to_string(error_file(&ctl, me)) {
@@ -525,6 +526,12 @@ pub fn ended() {
             crate::containers::set_start_error(&name, &error);
         }
     }
+}
+
+/// The end of the container, in the process that stays outside it, while its control folder is
+/// still there: the error a hook left goes into the record, and `poststop` runs.
+pub fn ended() {
+    tell_error();
     poststop();
 }
 

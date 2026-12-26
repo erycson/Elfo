@@ -1771,7 +1771,10 @@ fn cdi_hooks_run_as_runc_runs_them() {
         ),
     ] {
         spec(stage, "none");
+        let begin = std::time::Instant::now();
         let o = elfo(&home, &["run", "--rm", device, "bb", "echo", "started"]);
+        // The end does not wait for the client, which waits for it: that took 10 s.
+        assert!(begin.elapsed().as_secs() < 9, "{:?}", begin.elapsed());
         let err = String::from_utf8_lossy(&o.stderr);
         let want = format!("error running {stage} hook #0: exit status 7");
         assert!(
@@ -1803,6 +1806,79 @@ fn cdi_hooks_run_as_runc_runs_them() {
     );
     // What the hook had started ends with it.
     assert!(begin.elapsed().as_secs() < 25, "{:?}", begin.elapsed());
+}
+
+/// The hooks run in every mode of the sandbox, and a start that fails does not wait for the client
+/// attached to it, which waits for the start.
+#[test]
+fn a_failed_attached_start_is_told_at_once_in_every_mode() {
+    let (home, ctx) = (folder("home-told"), folder("ctx-told"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = ctx.join("hook.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/busybox sh\necho \"$1\" >> /hook.log\nexit $2\n",
+    )
+    .expect("write");
+    let specs = home.join("etc").join("cdi");
+    std::fs::create_dir_all(&specs).expect("specs");
+    let hook = |stage: &str, status: &str| {
+        serde_json::json!({
+            "hookName": stage,
+            "path": script.to_string_lossy().replace('\\', "/"),
+            "args": ["hook", stage, status],
+        })
+    };
+    let windows = serde_json::json!({
+        "hookName": "prestart",
+        "path": r"C:\Windows\System32\cmd.exe",
+        "args": ["cmd", "/c", "echo from-windows> rootfs\\seen"],
+    });
+    let spec = serde_json::json!({
+        "cdiVersion": "0.6.0",
+        "kind": "elfo.test/dev",
+        "devices": [
+            {"name": "good", "containerEdits": {"hooks": [windows, hook("createContainer", "0")]}},
+            {"name": "bad", "containerEdits": {"hooks": [hook("poststart", "7")]}},
+        ],
+    });
+    std::fs::write(specs.join("test.json"), spec.to_string()).expect("spec");
+    for mode in ["2", "1", "0"] {
+        let run = |args: &[&str]| {
+            let begin = std::time::Instant::now();
+            let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+                .args(["run", "--rm"])
+                .args(args)
+                .env("ELFO_HOME", &home)
+                .env("ELFO_SANDBOX", mode)
+                .stdin(Stdio::null())
+                .output_in_time()
+                .expect("run");
+            (o, begin.elapsed().as_secs())
+        };
+        let show = "/bin/busybox cat /seen /hook.log";
+        let (o, _) = run(&["--device=elfo.test/dev=good", "bb", "sh", "-c", show]);
+        let want = "from-windows\r\ncreateContainer\n";
+        assert_eq!(text(&o), want, "{mode}: {}", describe(&o));
+        let failing: [(&[&str], i32, &str); 2] = [
+            (
+                &["--device=elfo.test/dev=bad", "bb", "sleep", "60"],
+                125,
+                "error running poststart hook #0: exit status 7",
+            ),
+            (&["--entrypoint", "/nope", "bb"], 127, "/nope"),
+        ];
+        for (args, status, why) in failing {
+            let (o, took) = run(args);
+            assert_eq!(o.status.code(), Some(status), "{mode}: {}", describe(&o));
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains(why), "{mode}: {}", describe(&o));
+            // It took 10 s, the longest the end waits for those attached to read it.
+            assert!(took < 9, "{mode}: {took} s: {}", describe(&o));
+        }
+    }
 }
 
 /// What the loader forks (`exec`, health checks, hooks) starts while the program is being replaced.

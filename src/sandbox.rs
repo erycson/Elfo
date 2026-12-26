@@ -254,6 +254,7 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
         w.ended(run, None);
         crate::layer::collect(run);
     }
+    crate::oci_hooks::tell_error();
     tee.finish(code);
     Ok(code)
 }
@@ -1206,6 +1207,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        crate::oci_hooks::tell_error();
         if let Some(t) = tee.take() {
             t.finish(crate::process::guest_exit_code(code));
         }

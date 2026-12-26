@@ -623,15 +623,25 @@ impl Session {
         let started = Arc::new(AtomicBool::new(false));
         let connecting = {
             let (pipe, wants, started) = (pipe.clone(), self.wants(), started.clone());
+            let name = self.name.clone();
             std::thread::spawn(move || {
-                loop {
+                let attachment = loop {
                     let last = started.load(SeqCst);
                     match crate::attach::Attachment::connect(&pipe, wants) {
-                        Ok(a) => return Some(a),
+                        Ok(a) => break a,
                         Err(_) if last => return None,
                         Err(_) => std::thread::sleep(Duration::from_millis(1)),
                     }
+                };
+                // A start that fails is over once those attached have everything, and nobody is
+                // to read it here: this one leaves.
+                while !started.load(SeqCst) {
+                    if c::start_error(&c::read(&name)).is_some() {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
+                Some(attachment)
             })
         };
         let awaited = crate::attach::await_these(&pipe, 1, size);
