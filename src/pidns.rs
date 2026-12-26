@@ -60,6 +60,10 @@ pub fn prepare(mode: &str) -> Result<(), String> {
             s => std::env::set_var(tree::VAR_PIDNS, s),
         }
     }
+    // Outside a sandbox this process is the container: its program finds the others at once.
+    if !shared.is_empty() && crate::sandbox::image_mode() == crate::sandbox::Mode::Disabled {
+        crate::resources::publish_hosts();
+    }
     Ok(())
 }
 

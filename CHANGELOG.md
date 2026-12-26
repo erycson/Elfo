@@ -85,6 +85,8 @@ All notable changes to this project are written here. The format follows
 - With `ELFO_SANDBOX=1` the hooks of a CDI device that run on Windows failed every start, with an empty message.
 - A foreground `run` of a container that could not start (a program that is not there, a hook that failed) said so only
   10 seconds later. It does at once.
+- With `ELFO_SANDBOX=0`, a container with `--pid container:` or `--pid host` that looked right after its start did not
+  see the processes of the others.
 - `pause` and `stats` no longer take in a program of Windows that is not of the container: one whose parent had ended,
   when Windows gave the number of that parent to a process of the container. `pause` stopped it.
 - Reading the `/proc` or the memory of a process that was just killed no longer waits for Windows to take it down, which
