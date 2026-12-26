@@ -25,12 +25,19 @@ pub fn prepare(mode: &str) -> Result<(), String> {
             let other = containers::running(&name)
                 .ok_or_else(|| format!("cannot join IPC of a non running container: {target}"))?;
             let fields = status::all_fields(other);
-            Some(fields.get("ipc_key").cloned().ok_or_else(|| {
+            let key = fields.get("ipc_key").cloned().ok_or_else(|| {
                 format!(
                     "can't join IPC of container {target}: non-shareable IPC \
                      (hint: use IpcMode:shareable for the donor container)"
                 )
-            })?)
+            })?;
+            if !status::same_memory(other) {
+                return Err(format!(
+                    "cannot join IPC of container {target}: {}",
+                    status::OTHER_VERSION
+                ));
+            }
+            Some(key)
         }
     };
     if let Some(k) = &key {

@@ -387,6 +387,25 @@ fn containers_over_the_api() {
         v["message"],
         "cannot start a paused container, try unpause instead"
     );
+    // One of 0.2.4, which says nothing of the shape of its memory.
+    let stats = "/containers/c/stats?stream=false&one-shot=true";
+    let (_, v) = api.json("GET", stats, "");
+    assert!(v["pids_stats"]["current"].as_u64() > Some(0), "{v}");
+    let records = std::fs::read_dir(home.join("run")).expect("records");
+    for at in records.filter_map(|e| Some(e.ok()?.path())) {
+        let text = std::fs::read_to_string(&at).unwrap_or_default();
+        if text.lines().any(|l| l == "name=c") {
+            let kept = text.lines().filter(|l| !l.starts_with("tree="));
+            std::fs::write(&at, kept.map(|l| format!("{l}\n")).collect::<String>())
+                .expect("write the record");
+        }
+    }
+    let (_, v) = api.json("GET", stats, "");
+    assert_eq!(v["pids_stats"], serde_json::json!({}), "{v}");
+    let (status, v) = api.json("GET", "/containers/c/top", "");
+    assert_eq!(status, 500, "{v}");
+    let message = v["message"].as_str().unwrap_or("");
+    assert!(message.contains("another version of Elfo"), "{v}");
     let (status, _) = api.call("POST", "/containers/c/kill", b"");
     assert_eq!(status, 204);
     let (_, v) = api.json("POST", "/containers/c/wait", "");

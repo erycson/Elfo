@@ -1813,9 +1813,22 @@ pub fn processes(name: &str, options: &str) -> Result<crate::top::Table, String>
     };
     crate::top::check(options)?;
     let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
+    let other = || {
+        format!(
+            "cannot tell the processes of {name}: {}",
+            status::OTHER_VERSION
+        )
+    };
+    // 0.2.4 and before do not answer it.
+    if !status::answers(pid) {
+        return Err(other());
+    }
     let (code, out) = request(name, json!({"kind": "top"}), None)?;
     let facts: Option<serde_json::Value> = serde_json::from_slice(&out).ok().filter(|_| code == 0);
-    let facts = facts.ok_or_else(|| format!("container {name} does not tell its processes"))?;
+    let facts = facts.ok_or_else(|| match status::same_processes(pid) {
+        true => format!("container {name} does not tell its processes"),
+        false => other(),
+    })?;
     // Its first process, if nothing else of Elfo holds it, is the child of who started it.
     let first = facts[0]["pid"].as_u64() == Some(pid.into());
     let outer = if first {
@@ -1851,6 +1864,7 @@ pub fn stats(args: &[String]) -> i32 {
     let format = val(&flags, &["--format"]);
     let table = format.is_none_or(|f| f.starts_with("table"));
     catch_ctrl_c();
+    let mut told = std::collections::BTreeSet::new();
     loop {
         if table && format.is_none() {
             println!(
@@ -1877,6 +1891,14 @@ pub fn stats(args: &[String]) -> i32 {
             .iter()
             .map(|(_, p)| crate::procs::cpu_time(*p))
             .collect();
+        for (n, p) in &targets {
+            if !status::same_processes(*p) && told.insert(n.clone()) {
+                eprintln!(
+                    "[loader] cannot count the PIDS of {n}: {}",
+                    status::OTHER_VERSION
+                );
+            }
+        }
         let w = Instant::now();
         std::thread::sleep(Duration::from_millis(500));
         for (i, (n, p)) in targets.iter().enumerate() {
@@ -1892,14 +1914,14 @@ pub fn stats(args: &[String]) -> i32 {
             let usage = format!("{} / {}", binary_size(used), binary_size(limit));
             let percent = format!("{:.2}%", used / limit.max(1.0) * 100.0);
             // Threads, as Docker's PIDS column.
-            let tasks = crate::tree::tasks_of(*p);
+            let tasks = status::tasks(*p).map_or("--".to_string(), |n| n.to_string());
             match &format {
                 None => println!("{id:<13} {n:<20} {cpu:<8} {usage:<22} {percent:<7} {tasks}"),
                 Some(f) => {
                     let row = serde_json::json!({
                         "Container": n, "Name": n, "ID": id, "CPUPerc": cpu, "MemUsage": usage,
                         "MemPerc": percent, "NetIO": "--", "BlockIO": "--",
-                        "PIDs": tasks.to_string(),
+                        "PIDs": tasks,
                     });
                     let f = f.strip_prefix("table").map_or(&f[..], str::trim);
                     println!("{}", template_value(&f.replace("\\t", "\t"), &row));

@@ -116,7 +116,7 @@ En una medición registrada en las notas del proyecto, el conjunto de trabajo ba
 El estado de los archivos en RAM vive en memoria compartida por el árbol de procesos y `fork` lo hereda en la misma dirección, así que los procesos de un mismo contenedor ven los mismos archivos en RAM. Las secciones que guardan el contenido pertenecen a un proceso por contenedor, que no tiene hilos y nunca se ejecuta; los demás las obtienen al abrir un archivo.
 
 !!! note "Actualización con contenedores en ejecución"
-    Los contenedores de la versión 0.2.4 y de versiones anteriores que se ejecutan a la vez no comparten IPC, volúmenes `tmpfs` ni descriptores pasados con `SCM_RIGHTS`. Reinicie los antiguos después de actualizar.
+    Los contenedores iniciados por versiones de Elfo que guardan estructuras distintas en la memoria no comparten IPC, volúmenes `tmpfs` ni descriptores pasados con `SCM_RIGHTS`. Los bloqueos de archivos en el disco, los puertos publicados y las direcciones de las redes los comparten todas las versiones desde la 0.2.3. Un volumen `tmpfs` que monta un contenedor en ejecución de otra versión se rechaza con un mensaje, en lugar de aparecer vacío. Reinicie los contenedores antiguos después de actualizar; vea [Contenedores](08-containers.md#contenedores-de-otra-versión).
 
 ## La extensión de caché
 

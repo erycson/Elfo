@@ -180,6 +180,16 @@ impl<T: Shared> Name<T> {
         }
     }
 
+    /// The same section of a process in the sandbox, seen from outside of it.
+    pub fn in_sandbox(&self) -> Option<Self> {
+        let text = self.text.strip_prefix(r"Local\")?;
+        let text = format!(r"Local\{}\{text}", crate::sandbox::named_objects()?);
+        Some(Self {
+            text,
+            of: PhantomData,
+        })
+    }
+
     /// The name of what goes with the section.
     pub fn with(&self, more: &str) -> Vec<u16> {
         self.text

@@ -1264,18 +1264,28 @@ pub fn tasks() -> (u64, u64, u64, u64) {
     )
 }
 
-/// The tasks of the container whose first process is `root`.
+/// The tasks of the container whose first process is `root`, for a process outside of it. The
+/// table is not kept: another container may have the same `root` later.
 pub fn tasks_of(root: u32) -> u64 {
-    open_table(root).map_or(0, |t| {
-        (t.taken().iter())
+    let name = name_table(root);
+    let inside = name.in_sandbox().and_then(|n| section::shared(&n));
+    let Some(table) = inside.or_else(|| section::shared(&name)) else {
+        return 0;
+    };
+    // SAFETY: just mapped, all atomics, and unmapped only here, after the last use.
+    unsafe {
+        let t = &*table;
+        let tasks = (t.taken().iter())
             .filter(|v| {
                 let pid = v.pid.load(SeqCst);
                 pid != 0 && pid != u32::MAX && !gone(pid)
             })
             .map(|v| 1 + u64::from(v.extra.load(SeqCst)))
             .sum::<u64>()
-            + unreaped::users(t).count() as u64
-    })
+            + unreaped::users(t).count() as u64;
+        section::unmap(table as u64);
+        tasks
+    }
 }
 
 /// Before the fork: a slot for the child (marked `u32::MAX` until it has a pid), with all that it

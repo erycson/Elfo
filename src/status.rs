@@ -234,7 +234,7 @@ pub fn register(image: &str, restart: &str) {
     f.insert("image".into(), image.to_string());
     f.insert("started".into(), now().to_string());
     f.insert("restart".into(), restart.to_string());
-    // For the commands of other versions (see `same_processes`).
+    // For the commands of other versions (see `same_processes` and `same_memory`).
     f.insert("tree".into(), format!("{:016x}", crate::tree::shape()));
     f.insert(
         "heap".into(),
@@ -641,10 +641,20 @@ pub fn same_processes(id: u32) -> bool {
 /// What is said of a container that this command line cannot meet.
 pub const OTHER_VERSION: &str = "another version of Elfo started it, restart it with this one";
 
+/// The tasks of container `id`; `None` when another version of Elfo keeps them its own way.
+pub fn tasks(id: u32) -> Option<u64> {
+    same_processes(id).then(|| crate::tree::tasks_of(first_process(id)))
+}
+
 /// Whether container `id` knows how to be asked to pause and for its processes: 0.2.4 and
 /// before, which write no `tree`, do not.
 pub fn answers(id: u32) -> bool {
     get(id, "tree").is_some()
+}
+
+/// The same of the memory that containers share: IPC namespaces and volumes in memory.
+pub fn same_memory(id: u32) -> bool {
+    get(id, "heap").is_some_and(|v| v == format!("{:016x}", crate::ram::common::shape()))
 }
 
 /// `docker unpause`; false for one that is not paused.

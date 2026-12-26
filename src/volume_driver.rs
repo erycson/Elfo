@@ -303,6 +303,29 @@ pub fn source(host: &Path, sign_in: bool) -> Result<Option<PathBuf>, String> {
     })
 }
 
+/// Refuses a volume in memory that a running container of another version of Elfo mounts: each
+/// would have its own, with nothing of the other's in it.
+pub fn agrees_on_memory(m: &Manifest) -> Result<(), String> {
+    for v in &m.volumes {
+        let Some((name, _)) = named(Path::new(&v.host)) else {
+            continue;
+        };
+        if !matches!(backing(&options_of(&name)), Ok(Backing::Tmpfs(_))) {
+            continue;
+        }
+        let other = crate::resources::volume_users(&name).into_iter().find(|n| {
+            crate::containers::running(n).is_some_and(|id| !crate::status::same_memory(id))
+        });
+        if let Some(other) = other {
+            return Err(format!(
+                "cannot mount volume {name}, which container {other} has in memory: {}",
+                crate::status::OTHER_VERSION
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rewrites the manifest for the loader that mounts it: a volume of a folder or a share gets
 /// that path, one of memory becomes a `tmpfs` mount.
 pub fn apply(m: &mut Manifest) -> Result<(), String> {

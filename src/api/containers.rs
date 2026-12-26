@@ -1115,7 +1115,8 @@ struct Sample {
     cpu_nanos: u64,
     wall_nanos: u64,
     memory: u64,
-    tasks: u64,
+    /// `None` if this version of Elfo cannot count them.
+    tasks: Option<u64>,
     at: u64,
 }
 
@@ -1131,7 +1132,7 @@ fn sample(name: &str) -> Sample {
                 cpu_nanos: crate::procs::cpu_time(pid) * 100,
                 wall_nanos: at.saturating_mul(cpus),
                 memory: crate::oom::used(&pids) as u64,
-                tasks: crate::tree::tasks_of(pid),
+                tasks: crate::status::tasks(pid),
                 at,
             }
         }
@@ -1139,7 +1140,7 @@ fn sample(name: &str) -> Sample {
             cpu_nanos: 0,
             wall_nanos: 0,
             memory: 0,
-            tasks: 0,
+            tasks: None,
             at,
         },
     }
@@ -1164,7 +1165,7 @@ fn stats(req: &Request, name: &str, s: &Stream) -> Reply {
             "cpu_stats": cpu(x),
             "precpu_stats": cpu(before),
             "memory_stats": {"usage": x.memory, "limit": engine::memory_limit(name), "stats": {}},
-            "pids_stats": {"current": x.tasks},
+            "pids_stats": x.tasks.map_or(json!({}), |n| json!({"current": n})),
             "blkio_stats": {},
             "networks": {},
         })

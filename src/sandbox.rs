@@ -1319,6 +1319,30 @@ pub fn guest_temp() -> Option<PathBuf> {
     Some(profile_folder(sid).ok()?.join("Temp"))
 }
 
+/// Where Windows keeps the named objects of the AppContainer, as a process outside of it names them
+/// after `Local\`.
+pub fn named_objects() -> Option<&'static str> {
+    static FOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let folder = FOLDER.get_or_init(|| {
+        let sid = derive_existing()?;
+        let mut text: *mut u16 = ptr::null_mut();
+        // SAFETY: a SID allocated by the API, freed after its last use; so is the text, which
+        // ends in zero.
+        unsafe {
+            let ok = ConvertSidToStringSidW(sid, &mut text) != 0 && !text.is_null();
+            FreeSid(sid);
+            if !ok {
+                return None;
+            }
+            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+            Some(format!(r"AppContainerNamedObjects\{sid}"))
+        }
+    });
+    folder.as_deref()
+}
+
 /// The profile's own data folder: the AppContainer has full access to it without any ACL.
 fn profile_folder(sid: PSID) -> Result<PathBuf, String> {
     let mut text: *mut u16 = ptr::null_mut();

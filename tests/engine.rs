@@ -2641,6 +2641,19 @@ fn forget(record: &Path, key: &str) {
     std::fs::write(record, kept).expect("write the record");
 }
 
+/// The record as a version of Elfo with other structures in shared memory writes it.
+fn of_another_shape(record: &Path) {
+    let text = std::fs::read_to_string(record).expect("the record");
+    let other: String = (text.lines())
+        .map(|l| match l.split_once('=') {
+            Some((k @ ("tree" | "heap"), _)) => format!("{k}=0123456789abcdef\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect();
+    assert_ne!(text, other, "no shape in the record");
+    std::fs::write(record, other).expect("write the record");
+}
+
 /// As `elfo pause` of 0.2.4 and before: every process of the run is suspended.
 fn suspend_all(root: u32) {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -2721,4 +2734,101 @@ fn containers_and_commands_of_0_2_4_meet_these_without_being_misread() {
     ok(&["unpause", "p"]);
     goes_on("the unpause of a pause of 0.2.4");
     ok(&["rm", "-f", "p"]);
+}
+
+/// What needs the structures of a container of another version says so; the rest works, and it
+/// can be stopped, killed and removed.
+#[test]
+fn a_container_of_another_shape_is_told_and_can_be_ended() {
+    let (home, ctx) = (folder("home-shapes"), folder("ctx-shapes"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    let told = |o: &Output| String::from_utf8_lossy(&o.stderr).contains("another version of Elfo");
+    let refused = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert_ne!(o.status.code(), Some(0), "{args:?}: {}", describe(&o));
+        assert!(told(&o), "{args:?}: {}", describe(&o));
+    };
+    for name in ["mem", "mem2"] {
+        let kind = ["--opt", "type=tmpfs", "--opt", "device=tmpfs", name];
+        ok(&[&["volume", "create"][..], &kind].concat());
+    }
+    let script = "trap 'exit 7' TERM; echo up > /m/file; echo ready; \
+                  while :; do /bin/busybox sleep 0.1; done";
+    let start = |name: &str| {
+        let with = ["--name", name, "--ipc", "shareable", "-v", "mem:/m"];
+        ok(&[&["run", "-d"][..], &with, &["bb", "sh", "-c", script]].concat());
+        let o = until(&home, &["logs", name], |o| text(o).contains("ready"));
+        assert!(text(&o).contains("ready"), "{}", describe(&o));
+        record(&home, name).0
+    };
+    let stats = |name: &str| elfo(&home, &["stats", "--no-stream", name]);
+
+    // One of this version: all of it.
+    let at = start("p");
+    ok(&["run", "--rm", "--ipc", "container:p", "bb", "true"]);
+    let seen = ok(&["run", "--rm", "-v", "mem:/x", "bb", "cat", "/x/file"]);
+    assert_eq!(seen, "up\n");
+    let o = stats("p");
+    let pids = text(&o).split_whitespace().last().map(str::to_string);
+    let pids = pids.and_then(|n| n.parse::<u32>().ok());
+    assert!(pids.is_some_and(|n| n > 0) && !told(&o), "{}", describe(&o));
+
+    of_another_shape(&at);
+    let o = stats("p");
+    assert_eq!(o.status.code(), Some(0), "{}", describe(&o));
+    assert_eq!(
+        text(&o).split_whitespace().last(),
+        Some("--"),
+        "{}",
+        describe(&o)
+    );
+    assert!(told(&o), "{}", describe(&o));
+    refused(&["run", "--rm", "--pid", "container:p", "bb", "true"]);
+    refused(&["run", "--rm", "--ipc", "container:p", "bb", "true"]);
+    refused(&["run", "--rm", "-v", "mem:/x", "bb", "true"]);
+    ok(&["run", "--rm", "-v", "mem2:/x", "bb", "true"]);
+    let o = elfo(&home, &["volume", "rm", "mem"]);
+    let says = String::from_utf8_lossy(&o.stderr).contains("volume is in use");
+    assert!(says && o.status.code() != Some(0), "{}", describe(&o));
+    ok(&["volume", "rm", "mem2"]);
+    // What the container answers itself, or is in files, is as for any other.
+    assert!(ok(&["top", "p"]).contains("sleep"));
+    assert_eq!(ok(&["exec", "p", "/bin/busybox", "cat", "/m/file"]), "up\n");
+    assert!(ok(&["ps"]).contains(" p"));
+    assert!(ok(&["logs", "p"]).contains("ready"));
+    assert_eq!(
+        ok(&["inspect", "-f", "{{.State.Running}}", "p"]).trim(),
+        "true"
+    );
+    ok(&["pause", "p"]);
+    ok(&["unpause", "p"]);
+    ok(&["stop", "p"]);
+    let state = ["inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}"];
+    assert_eq!(ok(&[&state[..], &["p"]].concat()).trim(), "exited 7");
+    ok(&["rm", "p"]);
+
+    // 0.2.4 says nothing of its shape, and does not answer for its processes.
+    let at = start("old");
+    forget(&at, "tree");
+    forget(&at, "heap");
+    refused(&["top", "old"]);
+    refused(&["run", "--rm", "-v", "mem:/x", "bb", "true"]);
+    ok(&["kill", "old"]);
+    ok(&["wait", "old"]);
+    assert_eq!(ok(&[&state[..], &["old"]].concat()).trim(), "exited 137");
+    ok(&["rm", "old"]);
+    of_another_shape(&start("q"));
+    ok(&["rm", "-f", "q"]);
+    assert_eq!(ok(&["ps", "-aq"]), "");
+    // Nobody holds the memory any more.
+    ok(&["run", "--rm", "-v", "mem:/x", "bb", "true"]);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&ctx);
 }

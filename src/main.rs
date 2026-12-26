@@ -569,6 +569,7 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     if let Some(c) = compose.as_ref() {
         pidns::prepare(c.limits.get("pid").unwrap_or(""))?;
         ipcns::prepare(c.limits.get("ipc").unwrap_or(""))?;
+        volume_driver::agrees_on_memory(c)?;
         ipcns::prepare_network(
             c.network == compose::Network::Host,
             &c.share_network,

@@ -54,6 +54,11 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
+  were always 0.
+- A container that another version of Elfo started is told, and not answered for with nothing: `top`,
+  the `PIDS` of `stats` (`--`), `--ipc container:` and a `tmpfs` volume that it has in memory say to
+  restart it. `stop`, `kill`, `rm`, `pause`, `exec`, `logs` and the others work on it.
 - `volume rm` and `volume prune -a` leave alone the volumes that a container mounts by name
   (`-v data:/data`): only those given as a folder of the store were seen as in use.
 - What a program does to files in a bind mount is told once to `inotify`. On a busy machine the notice
