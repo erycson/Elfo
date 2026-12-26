@@ -43,6 +43,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+const ERROR_PATH_NOT_FOUND: i32 = 3;
 const ERROR_ACCESS: i32 = 5;
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_INVALID: i32 = 87;
@@ -1017,17 +1018,19 @@ pub fn recover(at: &Path) -> bool {
 /// on its way somewhere when the process moving it ended. What it says has been done then.
 pub fn recover_missing(path: &Path) -> bool {
     let mut p = path;
-    loop {
-        if let Some(at) = renames::journal_of(p)
-            && std::fs::symlink_metadata(&at).is_ok()
-        {
-            return recover(&at);
-        }
-        match p.parent() {
-            Some(up) if std::fs::symlink_metadata(up).is_err() => p = up,
-            _ => return false,
+    while let Some(at) = renames::journal_of(p) {
+        // Asked for every name that is not there: about the journal alone, without opening it.
+        match crate::files::disk::stat(&at) {
+            Ok(_) => return recover(&at),
+            // The folder is not there either.
+            Err(e) if e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND) => {
+                let Some(up) = p.parent() else { break };
+                p = up;
+            }
+            Err(_) => break,
         }
     }
+    false
 }
 
 /// `a` and `b` trade names, see [`renames::exchange`]. Done by the broker as well.

@@ -800,4 +800,40 @@ mod tests {
         }
         std::fs::remove_dir_all(&top).expect("clean");
     }
+    #[test]
+    fn a_missing_name_is_looked_for_in_the_journals_on_its_way() {
+        use crate::hostfs::recover_missing;
+        let top = at("missing");
+        let (a, b, aside) = (top.join("a"), top.join("b"), top.join(".elfo~e1"));
+        std::fs::create_dir_all(a.join("in")).expect("folder");
+        std::fs::create_dir_all(&b).expect("folder");
+        put(&a.join("in").join("file"), "x");
+        assert!(!recover_missing(&top.join("none")));
+        assert!(!recover_missing(&top.join("none").join("of").join("these")));
+        assert!(!recover_missing(&a.join("in").join("file").join("below")));
+        // The process that was moving `b` ended while the name had nothing.
+        drop(Journal::start(ASIDE, [&a, &b], [&aside]).expect("a journal"));
+        step(&b, &aside, false).expect("aside");
+        assert!(recover_missing(&b.join("deep").join("name")));
+        assert!(b.is_dir());
+        assert_eq!(left(&top), 0);
+
+        // Programs look for many names that are not there: it opens nothing.
+        let file = a.join("in").join("file");
+        let fastest = |f: &dyn Fn()| {
+            let once = |_| {
+                let begin = std::time::Instant::now();
+                (0..50).for_each(|_| f());
+                begin.elapsed()
+            };
+            (0..20).map(once).min().expect("rounds")
+        };
+        let miss = fastest(&|| assert!(!recover_missing(&a.join("in").join("no"))));
+        let open = fastest(&|| drop(File::open(&file).expect("open")));
+        assert!(
+            miss < open,
+            "{miss:?} to look for a name, {open:?} to open one"
+        );
+        std::fs::remove_dir_all(&top).expect("clean");
+    }
 }
