@@ -77,6 +77,8 @@ All notable changes to this project are written here. The format follows
   and macvlan and ipvlan.
 - A container that joined the network of another and was left without it lets go of the published ports it listened
   on, so the other serves them when started again.
+- A `poststart` hook runs to its end when the program of the container is over before it. It was killed, and the start
+  was said to have failed.
 - `logs` writes to standard error what the container wrote there, and the API marks it as such in `logs` and in the log
   that `attach` sends first (`logs=1`), and gives only the stream that was asked for. All of it was standard output.
 - `run --sig-proxy=false` and `start -a` of a container with a terminal follow Docker's rules for signals, and an `exec`

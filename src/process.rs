@@ -1247,6 +1247,7 @@ fn end(code: u32) -> ! {
             },
         }
         crate::charge::leaving();
+        crate::oci_hooks::settle();
         // Before anything of the container is written back or saved: the others could still write.
         tree::end_others();
         // What they wrote on the terminal is all there now.
@@ -1255,7 +1256,7 @@ fn end(code: u32) -> ! {
         tree::bequeath(code_by_signal(signals::SIGKILL, false));
     }
     if !CLONED.load(Ordering::Relaxed) {
-        crate::oci_hooks::settle();
+        crate::oci_hooks::keep_rootfs();
     }
     crate::status::finish(guest_exit_code(code));
     crate::files::close_sockets();

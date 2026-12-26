@@ -470,13 +470,13 @@ pub fn after_start(up: fn()) -> bool {
     true
 }
 
-/// The end of the container's process: waits for the `poststart` hooks.
+/// The end of the container's process waits for the `poststart` hooks, which are not of the
+/// container: they do not end with it.
 pub fn settle() {
     while STARTING.load(Ordering::Acquire) {
         // The ending thread may be inside a system call: the fork of a hook must not wait for it.
         crate::threads::run_blocking(|| std::thread::sleep(Duration::from_millis(5)));
     }
-    keep_rootfs();
 }
 
 /// Copies the rootfs into the bundle for the `poststop` hooks, when there are any.
