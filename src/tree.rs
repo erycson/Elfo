@@ -236,8 +236,13 @@ pub fn cache_shared() -> Option<&'static crate::files::cache::Shared> {
     table().map(|t| &t.cache)
 }
 
+/// Part of the name of the table, changed with its layout or with what its fields mean: the
+/// containers of two versions of Elfo that run at the same time do not read each other's.
+/// The first one, of 0.2.4 and before, has no number in the name.
+pub const VERSION: u32 = 2;
+
 fn name_table(root: u32) -> Vec<u16> {
-    format!("Local\\elfo-tree-{root}\0")
+    format!("Local\\elfo-tree{VERSION}-{root}\0")
         .encode_utf16()
         .collect()
 }

@@ -20,6 +20,7 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Containers started by 0.2.4 or before and still running: `unpause` and `stop` resume one that was paused, and `--pid container:` on one is refused with a message instead of reading its process table, whose layout changed. `pid: host` leaves them out.
 - A process made less important with `nice`, on a busy machine, answers about itself at once: its `/proc` entries and the calls about it no longer fail as if it did not exist.
 - A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
 - An exchange of names on disk, or a move of a folder in use, that a process ends in the middle of is finished or undone by the next look at the folder.

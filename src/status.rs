@@ -234,6 +234,7 @@ pub fn register(image: &str, restart: &str) {
     f.insert("image".into(), image.to_string());
     f.insert("started".into(), now().to_string());
     f.insert("restart".into(), restart.to_string());
+    f.insert("tree".into(), crate::tree::VERSION.to_string());
     // Which record this entry is about: the name alone may be given to another container later.
     if let Ok(n) = std::env::var("ELFO_NAME")
         && let Some(cid) = crate::containers::read(&n).get("id")
@@ -596,12 +597,23 @@ fn first_process(id: u32) -> u32 {
 }
 
 /// Stops a container: signal, grace period, then a hard kill.
+/// Whether the version of Elfo that started container `id` keeps its processes as this one does
+/// (see [`crate::tree::VERSION`]). `false` for one of 0.2.4 or before, which says nothing.
+pub fn same_version(id: u32) -> bool {
+    get(id, "tree").is_some_and(|v| v == crate::tree::VERSION.to_string())
+}
+
 /// `docker unpause`; false for one that is not paused.
 pub fn unpause(id: u32) -> bool {
     let Some(suspended) = get(id, "paused") else {
         return false;
     };
-    let suspended: Vec<u32> = (suspended.split(',').filter_map(|p| p.parse().ok())).collect();
+    // 0.2.4 and before wrote `1`, with every process of the run suspended.
+    let suspended: Vec<u32> = if suspended == "1" {
+        (crate::procs::tree(id).iter()).map(|p| p.pid).collect()
+    } else {
+        (suspended.split(',').filter_map(|p| p.parse().ok())).collect()
+    };
     crate::procs::thaw_tree(id, &suspended);
     unset(id, "paused");
     true
@@ -716,6 +728,19 @@ pub fn freezer_files(dir: &Path, id: u32) -> (PathBuf, PathBuf) {
         dir.join(format!("elfo-freeze-{id}")),
         dir.join(format!("elfo-frozen-{id}")),
     )
+}
+
+/// The `unpause` of a version of Elfo that does not know of the request to freeze takes the pause
+/// back and leaves the request, in `dir`: it is dropped here, for the threads to go on.
+pub fn drop_forgotten_freeze(dir: &Path, id: u32) {
+    let (ask, _) = freezer_files(dir, id);
+    if ask.is_file() {
+        let record = read_fields(&file(id));
+        // A record that could not be read says nothing of the pause.
+        if record.contains_key("pid") && !record.contains_key("paused") {
+            let _ = std::fs::remove_file(ask);
+        }
+    }
 }
 
 /// Asks container `id` to pause its processes, or to let them go on, and waits for it: the

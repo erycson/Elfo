@@ -24,6 +24,12 @@ pub fn prepare(mode: &str) -> Result<(), String> {
                     "cannot join PID of a non running container: {target}"
                 ));
             }
+            if containers::running(&name).is_some_and(|t| !status::same_version(t)) {
+                return Err(format!(
+                    "cannot join PID of container {target}: another version of Elfo started it, \
+                     restart it with this one"
+                ));
+            }
             // The namespace of one that joined another is that other's.
             let theirs = containers::running(&name)
                 .and_then(|t| status::all_fields(t).remove("pid_mode"))

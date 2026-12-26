@@ -1395,7 +1395,14 @@ pub fn wait(
     };
     let mut reloaded = Instant::now();
     let mut woken = false;
+    let mut thaw_after = Instant::now();
     loop {
+        if Instant::now() >= thaw_after
+            && let Some(dir) = &m.folder
+        {
+            crate::status::drop_forgotten_freeze(dir, id);
+            thaw_after = Instant::now() + Duration::from_millis(100);
+        }
         if !m.group.idle() {
             m.look();
             m.share();

@@ -2446,3 +2446,108 @@ fn a_paused_container_is_read_and_listed_and_refuses_exec() {
     assert_eq!(ok(&["wait", "p"]).trim(), "7");
     ok(&["rm", "p"]);
 }
+
+/// What the record of the run of container `name` is, and the number of the run.
+fn record(home: &Path, name: &str) -> (PathBuf, u32) {
+    let wanted = format!("name={name}");
+    std::fs::read_dir(home.join("run"))
+        .expect("the records")
+        .filter_map(Result::ok)
+        .find_map(|e| {
+            let id: u32 = e.file_name().to_str()?.parse().ok()?;
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            text.lines().any(|l| l == wanted).then(|| (e.path(), id))
+        })
+        .expect("the record of the container")
+}
+
+fn forget(record: &Path, key: &str) {
+    let text = std::fs::read_to_string(record).expect("the record");
+    let kept: String = (text.lines())
+        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k != key))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(record, kept).expect("write the record");
+}
+
+/// As `elfo pause` of 0.2.4 and before: every process of the run is suspended.
+fn suspend_all(root: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SUSPEND_RESUME};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+    }
+    let mut left = vec![root];
+    while let Some(pid) = left.pop() {
+        left.extend(children(pid).into_iter().map(|c| c.0));
+        // SAFETY: a handle opened and closed here, of a process the test started.
+        unsafe {
+            let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if !h.is_null() {
+                NtSuspendProcess(h);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// A command line of one version meets a container of another: nothing of the other's process
+/// table is read, and a pause made by either is undone by the other.
+#[test]
+fn containers_and_commands_of_0_2_4_meet_these_without_being_misread() {
+    let (home, ctx) = (folder("home-versions"), folder("ctx-versions"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    let script = "trap 'exit 7' TERM; while :; do echo tick; /bin/busybox sleep 0.2; done";
+    ok(&["run", "-d", "--name", "p", "bb", "sh", "-c", script]);
+    let ticks = || ok(&["logs", "p"]).matches("tick").count();
+    let goes_on = |after: &str| {
+        let (had, begin) = (ticks(), std::time::Instant::now());
+        while ticks() <= had + 2 {
+            assert!(begin.elapsed().as_secs() < 60, "nothing runs after {after}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    goes_on("the start");
+    let (at, id) = record(&home, "p");
+
+    // The `unpause` of 0.2.4 knows only of suspended processes: it takes the record back.
+    ok(&["pause", "p"]);
+    forget(&at, "paused");
+    goes_on("the unpause of 0.2.4");
+
+    // A container of 0.2.4 says nothing of its version.
+    forget(&at, "tree");
+    let join = elfo(
+        &home,
+        &["run", "--rm", "--pid", "container:p", "bb", "true"],
+    );
+    assert_ne!(join.status.code(), Some(0), "{}", describe(&join));
+    assert!(
+        String::from_utf8_lossy(&join.stderr).contains("another version of Elfo"),
+        "{}",
+        describe(&join)
+    );
+    ok(&["pause", "p"]);
+    ok(&["unpause", "p"]);
+    goes_on("an unpause of an older container");
+
+    // Paused by the command line of 0.2.4.
+    suspend_all(id);
+    let mut lines = std::fs::read_to_string(&at).expect("the record");
+    lines.push_str("paused=1\n");
+    std::fs::write(&at, lines).expect("write the record");
+    let held = ticks();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert_eq!(ticks(), held);
+    ok(&["unpause", "p"]);
+    goes_on("the unpause of a pause of 0.2.4");
+    ok(&["rm", "-f", "p"]);
+}
