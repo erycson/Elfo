@@ -2633,6 +2633,12 @@ fn refusals_are_written_as_docker_does() {
     daemon(&["rmi", "none"], 1, "No such image: none");
     let said = "network none-such not found";
     daemon(&["run", "--network=none-such", "bb"], 125, said);
+    let said = "conflicting options: hostname and the network mode";
+    let joined = ["--network=container:up", "--hostname=h", "bb"];
+    daemon(&[&["run"][..], &joined].concat(), 125, said);
+    daemon(&[&["create"][..], &joined].concat(), 1, said);
+    let said = "invalid IPC mode: bogus";
+    daemon(&["run", "--ipc=bogus", "bb"], 125, said);
     check(
         &["start", "none"],
         1,

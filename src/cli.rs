@@ -557,20 +557,19 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
             );
         }
         if user_ip {
-            return Err(
-                "user specified IP address is supported on user defined networks only".into(),
-            );
+            return Err(crate::engine::daemon(
+                "user specified IP address is supported on user defined networks only",
+            ));
         }
         if let Some(refused) = crate::netns::conflict(&svc) {
-            return Err(refused.into());
+            return Err(crate::engine::daemon(refused));
         }
     }
     if user_ip && networks.is_empty() {
-        return Err(
+        return Err(crate::engine::daemon(
             "invalid config for network bridge: invalid endpoint settings:
-user specified IP address is supported on user defined networks only"
-                .into(),
-        );
+user specified IP address is supported on user defined networks only",
+        ));
     }
     if health.off && health.any() {
         return Err("--no-healthcheck conflicts with --health-* options".into());

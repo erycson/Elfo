@@ -30,6 +30,18 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(SeqCst)
 }
 
+/// How the errors begin that are found while the options are read here, and that in Docker the
+/// daemon gives.
+const OF_THE_DAEMON: [&str; 7] = [
+    "Conflicting options: Nano CPUs",
+    "Range of CPUs",
+    "Range of blkio",
+    "Minimum memory",
+    "You should always set the Memory",
+    "Your kernel does not support",
+    "invalid IPC mode",
+];
+
 /// What Docker's client puts before an error of the daemon.
 pub const DAEMON: &str = "Error response from daemon: ";
 
@@ -169,7 +181,11 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
             .collect(),
         // As in Docker, a device that is not there fails the start, not the creation.
         Err(e) if e.contains("error gathering device information") => Vec::new(),
-        Err(e) => return Err(e),
+        Err(e) => {
+            let what = e.strip_prefix("compose: service app: ").unwrap_or(&e);
+            let theirs = OF_THE_DAEMON.iter().any(|w| what.starts_with(w));
+            return Err(if theirs { daemon(what) } else { e });
+        }
     };
     if !r.cidfile.is_empty() && std::path::Path::new(&r.cidfile).exists() {
         return Err(format!(
@@ -337,21 +353,22 @@ pub fn create(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            fail(e);
-            if misused(args) { 125 } else { 1 }
+            fail(&e);
+            if misused(args, &e) { 125 } else { 1 }
         }
     }
 }
 
-/// Are the arguments of `run` or `create` wrong by themselves?
-fn misused(args: &[String]) -> bool {
-    crate::cli::parse_run(args).is_err()
+/// Are the arguments of `run` or `create`, which failed with `error`, wrong by themselves? Those
+/// that Docker's client accepts are for the daemon to refuse.
+fn misused(args: &[String], error: &str) -> bool {
+    !error.starts_with(DAEMON) && crate::cli::parse_run(args).is_err()
 }
 
 /// The status of a `run` whose container could not be made because of `error`.
 fn not_created(args: &[String], error: &str) -> i32 {
     fail(error);
-    if misused(args) {
+    if misused(args, error) {
         125
     } else {
         c::start_status(error)
