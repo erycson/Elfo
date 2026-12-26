@@ -152,7 +152,9 @@ fn idle(nr: u64, a: &[u64; 6]) -> bool {
     }
 }
 
-fn good(addr: u64, write: bool) -> bool {
+/// Whether the byte at `addr` can be read (or written), after mapping it if that was still to be
+/// done.
+pub fn good(addr: u64, write: bool) -> bool {
     // SAFETY: the access is the first instruction of either, and the exception handler makes it
     // return 1 if it cannot be done.
     unsafe {

@@ -18,6 +18,10 @@ All notable changes to this project are written here. The format follows
 - A user that is not root opens the files of a named volume without asking Windows again about each folder on the
   way: a folder it went through is looked at again only after a mode or an owner was given or a folder renamed. An
   open went from 199 us to 132, and 16 processes from 18,600 files per second to 38,500.
+- A call that is given a buffer no longer waits for another thread of the program that is mapping
+  a file, when the buffer can already be used. With four threads that map files of a volume beside
+  four that read them, the readers went from 8,400 to 12,500 files per second, and `fstat` beside
+  seven other mapping threads from 170 us to 8.
 
 ### Added
 

@@ -437,7 +437,10 @@ impl Drop for Lock {
 }
 
 fn lock() -> Lock {
-    let g = STATE.lock().expect("memory mutex poisoned");
+    held(STATE.lock().expect("memory mutex poisoned"))
+}
+
+fn held(g: MutexGuard<'static, Option<State>>) -> Lock {
     WITH_LOCK.set(true);
     Lock(g)
 }
@@ -708,6 +711,9 @@ fn join_vmas(st: &mut State, a: u64, b: u64) {
 /// Registers a region (replaces what the registry had there, without touching memory).
 fn register(st: &mut State, addr: u64, len: u64, prot: u64, name: &str, obj: Obj) {
     let end = addr + len;
+    if rwx(prot) {
+        RUNS.store(true, SeqCst);
+    }
     divide_vma(st, addr);
     divide_vma(st, end);
     for s in vmas_em(st, addr, end) {
@@ -1028,6 +1034,9 @@ fn open_code(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
 fn rwx(prot: u64) -> bool {
     prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0
 }
+
+/// Has there been a region like that?
+static RUNS: AtomicBool = AtomicBool::new(false);
 
 /// Is the region of `addr` writable and executable for the program?
 fn em_rwx(st: &State, addr: u64) -> bool {
@@ -2679,6 +2688,9 @@ pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
                 i.code_overlaps(addr, end)
             }
         });
+        if rwx(prot) {
+            RUNS.store(true, SeqCst);
+        }
         let mut covered = 0;
         for k in vmas_em(st, addr, end) {
             let v = &st.vmas[&k];
@@ -3243,7 +3255,30 @@ pub fn reach(addr: u64, len: u64, write: bool) -> u64 {
 
 /// Commits, mounts and, to be written, opens what the kernel is about to copy at `addr`.
 fn ready(addr: u64, len: usize, write: bool) {
-    let Some(mut g) = outside_lock() else { return };
+    if WITH_LOCK.get() {
+        return;
+    }
+    let mut g = match STATE.try_lock() {
+        Ok(g) => held(g),
+        // Whoever has it may be mapping a file, which takes long, and most calls have a buffer: there
+        // is nothing to do where it can be read. Only a page that also runs may be closed to who
+        // writes.
+        Err(_) => {
+            /// Past so many bytes, looking at each page costs more than the wait.
+            const LOOKED: usize = 1 << 20;
+            let end = addr.saturating_add(len as u64);
+            let mut pages = (addr & !(PAGE - 1)..end).step_by(PAGE as usize);
+            // The unit tests have no handler to answer for a page that is not there.
+            if !cfg!(test)
+                && len <= LOOKED
+                && !(write && RUNS.load(SeqCst))
+                && pages.all(|p| crate::sys::pointers::good(p.max(addr), false))
+            {
+                return;
+            }
+            lock()
+        }
+    };
     let Some(st) = g.as_mut() else { return };
     if len == 0 || st.vmas.is_empty() {
         return;
