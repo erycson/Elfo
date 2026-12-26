@@ -1194,6 +1194,10 @@ fn attach(
             };
             let Ok(n @ 1..) = n else {
                 a.end_input();
+                // Docker's daemon ends the output too when that leaves the container's input open.
+                if tty || !c::input_once(name) {
+                    a.leave();
+                }
                 break;
             };
             if !tty {

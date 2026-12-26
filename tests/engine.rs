@@ -2924,6 +2924,79 @@ fn an_attached_client_types_into_the_container() {
     assert_eq!(ended(attach(&["attach", "n"], b"lost\n")).1.trim(), "0");
 }
 
+/// Runs the loader with `input` in a pipe that ends after it, as `echo | elfo ...` does.
+fn piped(home: &Path, args: &[&str], input: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(args)
+        .env("ELFO_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_in_time()
+        .expect("run the loader");
+    let mut stdin = child.stdin.take().expect("stdin");
+    std::io::Write::write_all(&mut stdin, input).expect("write");
+    drop(stdin);
+    child.wait_with_output().expect("wait")
+}
+
+/// Reads a line and answers, some time after the client's input is over.
+const ANSWER: &str = "read l; /bin/busybox sleep 0.3; echo \"got $l\"; echo err >&2; exit 7";
+
+/// What the container writes after the end of the client's input still reaches the client, with the
+/// status of the container.
+#[test]
+fn the_output_outlives_the_input_of_an_attached_client() {
+    let (home, ctx) = (folder("home-drain"), folder("ctx-drain"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &["run", "-di", "--name", "x", "bb", "sh", "-c", ANSWER],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let all = (Some(7), "got hello\n".to_string(), "err\n".to_string());
+    assert_eq!(ran(&piped(&home, &["attach", "x"], b"hello\n")), all);
+}
+
+/// The same when the record goes away with the container.
+#[test]
+fn a_removed_container_still_gives_its_client_output_and_status() {
+    let (home, ctx) = (folder("home-drain-rm"), folder("ctx-drain-rm"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let options = ["run", "-di", "--rm", "--name", "x", "bb", "sh", "-c"];
+    let o = elfo(&home, &[&options[..], &[ANSWER]].concat());
+    assert!(o.status.success(), "{}", describe(&o));
+    let all = (Some(7), "got hello\n".to_string(), "err\n".to_string());
+    assert_eq!(ran(&piped(&home, &["attach", "x"], b"hello\n")), all);
+    assert!(!home.join("containers").join("x").exists());
+}
+
+/// `--no-stdin`: what is in the pipe stays there, and the output comes all the same.
+#[test]
+fn a_client_without_stdin_types_nothing() {
+    let (home, ctx) = (folder("home-no-stdin"), folder("ctx-no-stdin"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let o = elfo(
+        &home,
+        &["run", "-di", "--name", "x", "bb", "sh", "-c", ANSWER],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let all = (Some(7), "got second\n".to_string(), "err\n".to_string());
+    std::thread::scope(|s| {
+        let first = s.spawn(|| piped(&home, &["attach", "--no-stdin", "x"], b"first\n"));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(!first.is_finished());
+        assert_eq!(ran(&piped(&home, &["attach", "x"], b"second\n")), all);
+        assert_eq!(ran(&first.join().expect("client")), all);
+    });
+}
+
 /// A restart policy brings the container back with an input for the next to attach.
 #[test]
 fn each_run_of_a_restart_policy_has_its_input() {

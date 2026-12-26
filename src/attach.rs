@@ -26,7 +26,8 @@ const CODE: u8 = 3;
 /// From the attached: what it wants (bits below), first of all.
 const HELLO: u8 = 4;
 const INPUT: u8 = 5;
-/// Its input is over; its output goes on if that closes the container's.
+/// Its input is over, and with `Hub::once` the container's. Its output goes on until the
+/// container ends.
 const END: u8 = 6;
 /// It goes, and nothing changes for the container.
 const LEAVE: u8 = 7;
@@ -187,13 +188,7 @@ impl Hub {
         loop {
             match next(&mut from) {
                 Ok((INPUT, data)) if wants.stdin => self.type_in(&data),
-                Ok((END, _)) if wants.stdin => {
-                    // Else the attachment is over, as Docker's daemon has it.
-                    if !self.once {
-                        self.remove(id);
-                    }
-                    self.close_input();
-                }
+                Ok((END, _)) if wants.stdin => self.close_input(),
                 Ok((LEAVE, _)) => {
                     self.remove(id);
                     return;
