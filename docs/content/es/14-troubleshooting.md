@@ -80,6 +80,12 @@ Para saberlo, lee la misma carpeta dos veces con un programa nativo de Windows: 
 
 Dejar una carpeta fuera del análisis, o tener los volúmenes en un Dev Drive, es una decisión del administrador de la máquina.
 
+## Muchos procesos a la vez en los archivos de un volumen
+
+Windows abre los archivos de una misma carpeta uno tras otro. En la máquina usada para estas mediciones, programas comunes de Windows abren de 22.000 a 24.000 archivos por segundo de la misma carpeta, sean 8 o 16 procesos, y con una carpeta para cada proceso 73.000 con 8 y 126.000 con 16. Cambiar archivos (crear, escribir, cerrar) está limitado en todo el volumen: con una carpeta cada uno, 8 procesos comunes de Windows hacen juntos 2,9 veces lo que hace uno.
+
+Un contenedor tiene los mismos límites en un volumen con nombre o en un bind mount. Reparte en varias carpetas los archivos que los procesos leen a la vez, por ejemplo una por worker, y deja en memoria los archivos que se crean y se descartan: la raíz del contenedor y un `tmpfs` no tienen ese límite.
+
 ## Errores de memoria en el invitado
 
 Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo recibe `SIGBUS` o `SIGSEGV`, como en Linux; sin manejador, muere con código de salida 135 o 139. Ejecuta con `LOADER_TRACE` para encontrar el acceso. En un contenedor con límite de memoria, un proceso que muere con 137 fue terminado por el OOM killer.

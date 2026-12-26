@@ -80,6 +80,12 @@ To tell, read the same folder twice with a native Windows program: if its first 
 
 Whether a folder is left out of the scan, or the volumes are kept on a Dev Drive, is a decision of the machine's administrator.
 
+## Many processes at once on the files of a volume
+
+Windows opens the files of one folder one after the other. On the machine used for these measurements, plain Windows programs open 22,000 to 24,000 files per second of the same folder, whether 8 or 16 processes do it, and with a folder for each process 73,000 with 8 and 126,000 with 16. Changing files (create, write, close) is held for the whole volume: with a folder each, 8 plain Windows processes together do 2.9 times what one does.
+
+A container has the same limits on a named volume or a bind mount. Spread the files that processes read at the same time over several folders, one per worker for instance, and keep files that are made and thrown away in memory: the root of the container and a `tmpfs` are not held by it.
+
 ## Memory errors in the guest
 
 A guest that touches memory past the end of a mapped file or outside any mapping receives `SIGBUS` or `SIGSEGV`, as on Linux; without a handler it dies with exit code 135 or 139. Run with `LOADER_TRACE` to find the access. In a container with a memory limit, a process that dies with 137 was killed by the OOM killer.

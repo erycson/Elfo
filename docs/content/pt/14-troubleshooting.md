@@ -80,6 +80,12 @@ Para saber, leia a mesma pasta duas vezes com um programa nativo do Windows: se 
 
 Deixar uma pasta fora da verificação, ou manter os volumes em um Dev Drive, é uma decisão do administrador da máquina.
 
+## Muitos processos ao mesmo tempo nos arquivos de um volume
+
+O Windows abre os arquivos de uma mesma pasta um após o outro. Na máquina usada nestas medições, programas comuns do Windows abrem de 22.000 a 24.000 arquivos por segundo da mesma pasta, sejam 8 ou 16 processos, e com uma pasta para cada processo 73.000 com 8 e 126.000 com 16. Mudar arquivos (criar, gravar, fechar) é limitado no volume inteiro: com uma pasta cada, 8 processos comuns do Windows fazem juntos 2,9 vezes o que um faz.
+
+Um contêiner tem os mesmos limites em um volume nomeado ou em um bind mount. Distribua por várias pastas os arquivos que os processos leem ao mesmo tempo, por exemplo uma por worker, e mantenha na memória os arquivos que são criados e descartados: a raiz do contêiner e um `tmpfs` não têm esse limite.
+
 ## Erros de memória no convidado
 
 Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento recebe `SIGBUS` ou `SIGSEGV`, como no Linux; sem handler, morre com código de saída 135 ou 139. Execute com `LOADER_TRACE` para encontrar o acesso. Em um contêiner com limite de memória, um processo que morre com 137 foi morto pelo OOM killer.
