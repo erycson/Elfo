@@ -113,6 +113,17 @@ fn files_of_the_root_are_not_charged() {
         let (code, out) = limited(&home, "64m", hog);
         assert_eq!(code, Some(137), "{hog}: {out}");
     }
+
+    // What a `tmpfs` no longer holds, or never held, leaves its room to the others.
+    let after = "dd if=/dev/zero of=/dev/null bs=40M count=1 2>/dev/null; echo dd=$?";
+    for less in [
+        "dd if=/dev/zero of=/t/big bs=1M count=110 2>/dev/null; rm /t/big",
+        "dd if=/dev/zero of=/t/big bs=1M count=110 2>/dev/null; : >/t/big",
+        "truncate -s 500M /t/hole; dd if=/dev/zero of=/t/big bs=1M count=10 2>/dev/null",
+    ] {
+        let (code, out) = limited(&home, "64m", &format!("{less}; {after}"));
+        assert_eq!((code, out.trim()), (Some(0), "dd=0"), "{less}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

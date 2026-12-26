@@ -94,8 +94,11 @@ All notable changes to this project are written here. The format follows
 - `memory.peak` was too low when a process with much memory ended quickly. With `--memory` it missed what the
   process had touched beyond its part of the limit, up to half, and without a limit what the other
   processes had. A program that read it while it was being written could also find too little.
-- `--memory` could go without its OOM killer for what is in a `tmpfs`: the folder where a container tells
-  what it holds was read from a file at its start, and one read that failed left it unknown.
+- `--memory` could go without its OOM killer for what is in a `tmpfs`. Who writes there now waits until
+  the killer has counted it: on a busy machine a program could fill it and end before the killer had its turn.
+  And the folder where a container tells what it did was read from a file at its start, which could fail once.
+- A `tmpfs` file that was removed or cut still counted for the limit of `--memory`, and so did the holes of a sparse
+  one: a program could be killed with memory free.
 
 ## [0.2.3] - 2026-12-25
 

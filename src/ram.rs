@@ -1356,6 +1356,16 @@ impl RamNode {
         self.local_size()
     }
 
+    /// Bytes of memory the content takes.
+    pub fn memory(&self) -> u64 {
+        self.with(|n, _| {
+            // SAFETY: vector of Seg.
+            let segs = unsafe { n.segs.slice::<Seg>() };
+            let own = segs.iter().filter(|s| s.id != 0).map(|s| s.with).sum();
+            if n.image != 0 { n.len } else { own }
+        })
+    }
+
     /// Copies up to `buf.len()` bytes from `off`, limited to the file size.
     pub fn read_checked(&self, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
         match self.remote() {
@@ -1584,6 +1594,7 @@ impl RamNode {
                 }
             }
             common::add_growth(self.no(), new_len.saturating_sub(n.len));
+            crate::files::gave_back(n.len.saturating_sub(new_len));
             n.len = new_len;
             Ok(())
         })

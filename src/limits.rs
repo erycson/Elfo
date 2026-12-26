@@ -545,6 +545,18 @@ pub fn publish_to_oom_killer() {
     publish_oom_score_adj(std::process::id());
 }
 
+/// The OOM killer adds up what this container uses. `update` may have set the limit since this
+/// process started, which then says where its record is.
+pub fn oom_killer_counts() -> bool {
+    if num("memory").is_none_or(|m| m <= 0) || num("memswap") == Some(-1) {
+        return false;
+    }
+    if !crate::charge::on() {
+        publish_to_oom_killer();
+    }
+    crate::charge::on()
+}
+
 fn say_where_the_account_is() {
     let file = crate::status::ctl_dir().join(format!("elfo-account-{}", std::process::id()));
     let _ = std::fs::write(file, (&raw const crate::charge::ACCOUNT).addr().to_string());

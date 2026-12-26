@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION};
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 /// The event that wakes the killer: a handle of the sandbox's parent, inherited by every process.
@@ -97,6 +98,10 @@ pub struct Account {
     /// Not zero in the first process of the container once its program has ended: what is left
     /// is the loader putting things away, which no limit of the program is to kill.
     pub leaving: AtomicU64,
+    /// What the `tmpfs` mounts of the container held when this process last said so, and when
+    /// that was (`now`): of all that said it, the last one counts.
+    pub tmpfs: AtomicU64,
+    pub tmpfs_at: AtomicU64,
     pub events: [Event; EVENTS],
     /// Entries of `cached` that were ever used.
     pub views: AtomicU64,
@@ -112,6 +117,8 @@ pub static ACCOUNT: Account = Account {
     ack: AtomicU64::new(0),
     refused: AtomicU64::new(0),
     leaving: AtomicU64::new(0),
+    tmpfs: AtomicU64::new(0),
+    tmpfs_at: AtomicU64::new(0),
     events: [const { Event::none() }; EVENTS],
     views: AtomicU64::new(0),
     cached: [const { Event::none() }; VIEWS],
@@ -314,7 +321,29 @@ fn unseen(addr: u64, len: u64) -> u64 {
 
 /// Waits for everything up to now to be accounted: what follows loses all the memory.
 pub fn sync() {
+    crate::files::tell_tmpfs(true);
     heard(ENDS);
+}
+
+/// A clock that all processes share, never 0.
+pub fn now() -> u64 {
+    let mut v = 0;
+    // SAFETY: valid output; the call does not fail.
+    unsafe { QueryPerformanceCounter(&mut v) };
+    v.max(1) as u64
+}
+
+/// The `tmpfs` mounts held `bytes` at `at`. Those pages are in no working set while nobody maps
+/// them, so the killer only knows of them from here. A writer has to wait (`heard`) now and then:
+/// it could otherwise fill the memory, and end, before the killer had its turn.
+pub fn tmpfs(bytes: u64, at: u64, heard: bool) {
+    ACCOUNT.tmpfs_at.store(0, SeqCst);
+    ACCOUNT.tmpfs.store(bytes, SeqCst);
+    ACCOUNT.tmpfs_at.store(at, SeqCst);
+    let seq = push(0, 0);
+    if heard {
+        wait(seq);
+    }
 }
 
 fn heard(why: u64) {

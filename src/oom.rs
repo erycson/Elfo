@@ -564,6 +564,15 @@ fn views(process: HANDLE, account: usize) -> Vec<(u64, u64)> {
     all
 }
 
+/// What the process last said the `tmpfs` mounts hold, and when.
+fn tmpfs(p: &Process) -> Option<(usize, u64)> {
+    let read = |field| read_u64(p.handle, p.account + field);
+    let at = read(offset_of!(Account, tmpfs_at)).filter(|&at| at != 0)?;
+    let bytes = read(offset_of!(Account, tmpfs))? as usize;
+    // Not one changed in between.
+    (read(offset_of!(Account, tmpfs_at)) == Some(at)).then_some((bytes, at))
+}
+
 fn write_u64(h: HANDLE, at: usize, v: u64) {
     // SAFETY: eight bytes of a local; an address that is not writable fails the call.
     unsafe {
@@ -739,6 +748,8 @@ struct Monitor {
     reported: Report,
     /// Looks in a row at which nothing moved: the pause grows while they pile up.
     calm: u32,
+    /// The bytes of the `tmpfs` mounts, and when a process said so.
+    tmpfs: (usize, u64),
     /// What the processes held and recorded at the last look.
     last: (usize, u64, usize),
 }
@@ -946,8 +957,14 @@ impl Monitor {
         for (&pid, p) in &mut self.processes {
             let folder = self.folder.as_deref();
             let mut why = 0;
+            let read = p.read;
             if drain(pid, p, bounded, folder, &mut self.known, &mut why) == Some(true) {
                 self.scan_after = Instant::now();
+            }
+            if p.read != read
+                && let Some(said) = tmpfs(p).filter(|said| said.1 > self.tmpfs.1)
+            {
+                self.tmpfs = said;
             }
             if why != 0 {
                 losing.push((pid, why == ENDS));
@@ -1088,12 +1105,7 @@ impl Monitor {
             self.resume();
             return;
         };
-        let tmpfs: usize = self
-            .folder
-            .as_ref()
-            .and_then(|f| std::fs::read_to_string(f.join("elfo-tmpfs")).ok())
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
+        let tmpfs = self.tmpfs.0;
         // Not a time to look. What is resident says nothing of the sum, since the limit bounds it:
         // taken for the sum, it would let those that wait go on.
         let Some(all) = self.charged(bound.saturating_sub(tmpfs)) else {
@@ -1369,6 +1381,7 @@ pub fn wait(
         held: 0,
         reported: Report::default(),
         calm: 0,
+        tmpfs: (0, 0),
         last: (0, 0, 0),
     };
     // SAFETY: an unnamed timer, closed below.
@@ -1550,6 +1563,7 @@ mod tests {
             held: 0,
             reported: Report::default(),
             calm: 0,
+            tmpfs: (0, 0),
             last: (0, 0, 0),
         };
         let mut killed = || panic!("the OOM killer is disabled");

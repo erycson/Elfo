@@ -751,6 +751,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
                             }
                             match t.ram.remove(&key) {
                                 Some(RamEntry::File(n) | RamEntry::Link(n, _)) => {
+                                    super::gave_back(n.local_size());
                                     n.meta.change(|a| a.nlink = a.nlink.saturating_sub(1));
                                 }
                                 // Counted before another process can look.
@@ -1029,6 +1030,7 @@ fn rename_ram(t: &mut Table, a: &str, b: &str, taken: Taken) -> Result<(), i64> 
         r => r?,
     };
     if let Some(RamEntry::File(n) | RamEntry::Link(n, _)) = replaced {
+        super::gave_back(n.local_size());
         n.meta.change(|x| x.nlink = x.nlink.saturating_sub(1));
     }
     // Counted before another process can look.

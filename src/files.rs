@@ -3772,12 +3772,16 @@ pub fn tmpfs_space(name: &str) -> Option<(u64, u64)> {
 
 /// Bytes in use under a folder (RAM files).
 fn used_under(root: &str) -> u64 {
+    sum_under(root, RamNode::size)
+}
+
+fn sum_under(root: &str, bytes: impl Fn(&Arc<RamNode>) -> u64) -> u64 {
     with(|t| {
         t.ram
             .paths(&format!("{root}/"))
             .iter()
             .filter_map(|k| match t.ram.get(k) {
-                Some(RamEntry::File(n)) => Some(n.size()),
+                Some(RamEntry::File(n)) => Some(bytes(&n)),
                 _ => None,
             })
             .sum()
@@ -3818,15 +3822,16 @@ fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Change of the `tmpfs` mounts the OOM killer is told of at once.
+const STEP: u64 = 4 << 20;
+
 /// tmpfs pages are memory of the cgroup, but a file that nobody maps is in no working set: tells
 /// the OOM killer, which runs outside, how much the `tmpfs` mounts hold each time they have
 /// grown by a few MiB.
 fn charge_tmpfs(more: u64) {
-    const STEP: u64 = 4 << 20;
     static SAID_AT: AtomicU64 = AtomicU64::new(0);
-    if crate::limits::num("memory").is_none_or(|m| m <= 0)
-        || std::env::var_os(crate::status::VAR_CTL).is_none()
-    {
+    static HEARD_AT: AtomicU64 = AtomicU64::new(0);
+    if !crate::limits::oom_killer_counts() {
         return;
     }
     let now = crate::ram::growth().saturating_add(more);
@@ -3835,18 +3840,48 @@ fn charge_tmpfs(more: u64) {
         return;
     }
     SAID_AT.store(now, Ordering::Relaxed);
-    let used = tmpfs_used();
-    let file = crate::status::ctl_dir().join("elfo-tmpfs");
-    let _ = std::fs::write(file, (used + more).to_string());
+    // Not at every step, which costs, but often enough for the limit.
+    let limit = crate::limits::num("memory").unwrap_or(0) as u64;
+    let wait = now - HEARD_AT.load(Ordering::Relaxed).min(now) >= (limit / 8).max(2 * STEP);
+    if wait {
+        HEARD_AT.store(now, Ordering::Relaxed);
+    }
+    say_tmpfs(more, wait);
 }
 
-/// Bytes in the `tmpfs` mounts and `/dev/shm`.
+fn say_tmpfs(more: u64, wait: bool) {
+    let at = crate::charge::now();
+    GAVE.store(0, Ordering::Relaxed);
+    let bytes = tmpfs_used() + more;
+    crate::trace!("the tmpfs mounts hold {bytes} bytes");
+    crate::charge::tmpfs(bytes, at, wait);
+}
+
+/// Bytes this process took out of files in memory since it last said what the `tmpfs` mounts hold.
+static GAVE: AtomicU64 = AtomicU64::new(0);
+
+/// A file in memory lost `bytes`, or its last name. Says nothing by itself: the caller may hold
+/// the lock of the files.
+pub fn gave_back(bytes: u64) {
+    GAVE.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Tells the OOM killer that the `tmpfs` mounts hold less, if this process made it so: a few
+/// MiB less, or anything at all when it is the `last` time it can.
+pub fn tell_tmpfs(last: bool) {
+    let gave = GAVE.load(Ordering::Relaxed);
+    if gave >= if last { 1 } else { STEP } && crate::limits::oom_killer_counts() {
+        say_tmpfs(0, false);
+    }
+}
+
+/// Bytes of memory the `tmpfs` mounts and `/dev/shm` have, which a hole does not take.
 pub fn tmpfs_used() -> u64 {
     crate::limits::tmpfs_mounts()
         .iter()
         .map(String::as_str)
         .chain(["/dev/shm"])
-        .map(used_under)
+        .map(|root| sum_under(root, |n| n.memory()))
         .sum()
 }
 
