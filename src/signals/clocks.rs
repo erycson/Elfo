@@ -10,9 +10,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
-    GetProcessTimes, INFINITE, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
-    WaitForMultipleObjects,
+    ALL_PROCESSOR_GROUPS, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW,
+    CreateWaitableTimerExW, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, INFINITE,
+    SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
 
 const SIGVTALRM: u32 = 26;
@@ -25,6 +25,8 @@ const SIGEV_THREAD_ID: u64 = 4;
 const TIMER_ABSTIME: u64 = 1;
 /// itimer identifiers below those of timer_create.
 const ITIMERS: usize = 3;
+/// The clock of ITIMER_VIRTUAL, which has no number for the programs.
+const VIRTUAL: u64 = u64::MAX;
 const MAX: usize = 64;
 
 #[derive(Clone, Copy)]
@@ -63,7 +65,7 @@ static THREAD_ALIVE: Mutex<u32> = Mutex::new(0);
 fn alarms() -> MutexGuard<'static, Vec<Alarm>> {
     let mut v = ALARMS.lock().expect("alarm mutex poisoned");
     if v.is_empty() {
-        for (signal, clock) in [(SIGALRM, 1), (SIGVTALRM, 2), (SIGPROF, 2)] {
+        for (signal, clock) in [(SIGALRM, 1), (SIGVTALRM, VIRTUAL), (SIGPROF, 2)] {
             v.push(Alarm {
                 signal,
                 clock,
@@ -88,7 +90,7 @@ pub fn no_exec() {
 }
 
 fn now(id: u64) -> Duration {
-    if id == 2 || id == 3 {
+    if id == 2 || id == 3 || id == VIRTUAL {
         let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -97,7 +99,9 @@ fn now(id: u64) -> Duration {
         // SAFETY: valid output pointers; pseudo-handle of the process.
         unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut s, &mut k, &mut u) };
         let t = |f: FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-        return Duration::from_nanos((t(k) + t(u)) * 100);
+        // ITIMER_VIRTUAL counts only the time in the program, not that in the system.
+        let system = if id == VIRTUAL { 0 } else { t(k) };
+        return Duration::from_nanos((system + t(u)) * 100);
     }
     clock(id).unwrap_or_default()
 }
@@ -128,6 +132,8 @@ fn serve() {
             TIMER_ALL_ACCESS,
         )
     };
+    // SAFETY: no preconditions.
+    let processors = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
     let targets = [CHANGED.load(SeqCst) as HANDLE, clock];
     loop {
         let port = threads::port_host();
@@ -156,9 +162,10 @@ fn serve() {
             }
             if let Some(q) = a.when {
                 let missing = q.saturating_sub(now(a.clock));
-                // CPU time advances at the program's pace: check every 10 ms.
-                let missing = if a.clock >= 2 {
-                    missing.min(Duration::from_millis(10))
+                // CPU time advances by at most one second per second and processor; close to the
+                // end, check every 10 ms.
+                let missing = if matches!(a.clock, 2 | 3 | 12..) {
+                    (missing / processors).max(missing.min(Duration::from_millis(10)))
                 } else {
                     missing
                 };

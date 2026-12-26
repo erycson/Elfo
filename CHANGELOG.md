@@ -55,6 +55,11 @@ All notable changes to this project are written here. The format follows
   neither the read nor whoever sent the signal went on; now the read is woken by a character of the
   console itself. What was typed of a line before the signal is kept for the next read, as on
   Linux, and so is what one program read of a line and did not take, for the others.
+- A program that only waits is charged about a quarter of the CPU time it was: in `select` or `poll` on pipes
+  and sockets, or in a read of a pipe, it was looked after a thousand times per second. The limits
+  counted in CPU time, as the `max_execution_time` of PHP, come later for it.
+- `ITIMER_VIRTUAL` counts only the time in the program, without the time in the system. A program with a
+  timer of CPU time is no longer interrupted a hundred times per second to look at it.
 
 ## [0.2.4] - 2026-12-25
 

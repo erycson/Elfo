@@ -16,6 +16,20 @@ thread_local! {
     static NO_SPIN: Cell<u32> = const { Cell::new(0) };
 }
 
+/// How long to sleep before looking again, after waiting for `passed`. When something wakes the sleeper
+/// anyway, a look only finds what nobody announces (the other end belongs to a program that was
+/// ended, or to one outside the container): it comes at most a quarter late, and a program that only
+/// waits is not charged for a thousand looks per second.
+fn next_look(passed: Duration, deaf: bool) -> Duration {
+    const SHORTEST: Duration = Duration::from_millis(1);
+    const LONGEST: Duration = Duration::from_millis(10);
+    if deaf && passed < Duration::from_secs(1) {
+        SHORTEST
+    } else {
+        (passed / 4).clamp(SHORTEST, LONGEST)
+    }
+}
+
 /// Repeats `check` until there is a result, the deadline passes (`None`) or a signal runs a
 /// handler. `watch` names what should wake it before the next timed look.
 fn until<T>(
@@ -81,11 +95,7 @@ fn until<T>(
                 continue;
             }
         }
-        let step = if passed < Duration::from_secs(1) {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_millis(10)
-        };
+        let step = next_look(passed, watched.deaf);
         let step = deadline.map_or(step, |p| step.min(p - passed));
         let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
         if false_wakes > 4 {

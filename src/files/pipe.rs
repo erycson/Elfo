@@ -288,7 +288,10 @@ fn wait_turn(ino: u64, turns: &mut u32, listening: &mut Option<bell::Listening>)
     } else if ino != 0 && listening.is_none() {
         *listening = Some(bell::listen(bell::of(ino)));
     } else {
-        let step = u64::from(*turns - 63).min(100) * 10;
+        // With a bell, a look only finds what nobody rings for: the sleeps go on growing, always a
+        // small part of the time waited.
+        let longest = if listening.is_some() { 1000 } else { 100 };
+        let step = u64::from(*turns - 63).min(longest) * 10;
         let bells: Vec<_> = listening.iter().flat_map(|l| l.handles()).collect();
         signals::sleep_or(Duration::from_micros(step), &bells);
     }

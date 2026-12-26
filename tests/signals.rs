@@ -31,6 +31,18 @@ fn without_trampolines() {
     signals(&[("ELFO_NO_TRAMP", "1")]);
 }
 
+/// The CPU timers count the work of a program and not its waits, and ITIMER_VIRTUAL not the system's.
+#[test]
+fn cpu_timers_count_the_work() {
+    let out = run_loader(&fixture("musl/cputimer"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "waited: nearly free\nworked: in time\nvirtual: only the program\n",
+        "{}",
+        describe(&out)
+    );
+}
+
 /// A signal always ends the wait of a write in a full pipe, and what the reader took is counted.
 #[test]
 fn a_signal_ends_a_write_that_waits_in_a_pipe() {
