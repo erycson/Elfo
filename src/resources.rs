@@ -1702,47 +1702,93 @@ fn talks(net: &str) -> bool {
         && !isolated("ipvlan_flag")
 }
 
+/// A container as the others see it. Read once for all of them: each one asking again who runs and
+/// where read the files of N containers N times for each of N.
+struct Peer {
+    name: String,
+    running: bool,
+    index: Option<u32>,
+    /// The start of its id, another of its names.
+    id: String,
+    project: Option<String>,
+    service: Option<String>,
+    nets: Vec<Place>,
+    link_local: Vec<String>,
+}
+
+/// What a container has on one of its networks.
+struct Place {
+    net: String,
+    aliases: Vec<String>,
+    talks: bool,
+    addresses: Vec<String>,
+}
+
+/// The containers of `running` and what the networks give them. Call after `endpoints::allocate`.
+fn peers(running: &[(u32, status::Fields)]) -> Vec<Peer> {
+    let mut talking: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for name in c::names() {
+        let named = |e: &&(u32, status::Fields)| e.1.get("name") == Some(&name);
+        let mut entries = running.iter().filter(named).peekable();
+        if entries.peek().is_none() {
+            continue;
+        }
+        let record = c::read(&name);
+        let live = entries.any(|(_, f)| record.is_empty() || status::same_container(f, &record));
+        let spec = c::spec(&name);
+        let nets = container_networks(&name)
+            .into_iter()
+            .map(|(net, aliases)| Place {
+                talks: *talking.entry(net.clone()).or_insert_with(|| talks(&net)),
+                addresses: [false, true]
+                    .into_iter()
+                    .filter_map(|six| crate::endpoints::address(&name, &net, six))
+                    .map(|a| a.to_string())
+                    .collect(),
+                net,
+                aliases,
+            });
+        out.push(Peer {
+            running: live,
+            index: spec.get("index").and_then(|i| i.parse().ok()),
+            id: record
+                .get("id")
+                .map_or_else(String::new, |i| i.chars().take(12).collect()),
+            project: spec.get("label.com.docker.compose.project").cloned(),
+            service: spec.get("label.com.docker.compose.service").cloned(),
+            nets: nets.collect(),
+            link_local: link_local_addresses(&name),
+            name,
+        });
+    }
+    out
+}
+
 /// What the container knows of the others: for each running peer on a shared network its
 /// addresses (`#<number>` entries, which the loader routes to it) and, on user-defined
 /// networks, its name, id prefix and aliases; then its own interfaces (`@if` entries).
-pub fn hosts_of(name: &str) -> Vec<(String, String)> {
+fn hosts_of(name: &str, peers: &[Peer]) -> Vec<(String, String)> {
     let mine = container_networks(name);
     let mut out: Vec<(String, String)> = Vec::new();
-    for peer in c::names() {
-        if c::running(&peer).is_none() && peer != name {
-            continue;
-        }
-        let Some(idx) = c::spec(&peer)
-            .get("index")
-            .and_then(|i| i.parse::<u32>().ok())
-        else {
+    for peer in peers.iter().filter(|p| p.running || p.name == name) {
+        let Some(idx) = peer.index else {
             continue;
         };
-        let id: String = c::read(&peer)
-            .get("id")
-            .map_or_else(String::new, |i| i.chars().take(12).collect());
-        for (net, aliases) in container_networks(&peer) {
-            if !mine.iter().any(|(x, _)| *x == net) || (peer != name && !talks(&net)) {
+        for place in &peer.nets {
+            let shared = mine.iter().any(|(x, _)| *x == place.net);
+            if !shared || (peer.name != name && !place.talks) || place.addresses.is_empty() {
                 continue;
             }
-            let addresses: Vec<String> = [false, true]
-                .into_iter()
-                .filter_map(|six| crate::endpoints::address(&peer, &net, six))
-                .map(|a| a.to_string())
-                .collect();
-            if addresses.is_empty() {
-                continue;
-            }
-            let route = format!("#{idx}");
-            for a in addresses.iter().cloned().chain(link_local_addresses(&peer)) {
-                out.push((route.clone(), a));
+            for a in place.addresses.iter().chain(&peer.link_local) {
+                out.push((format!("#{idx}"), a.clone()));
             }
             // The default bridge has no names.
-            if net == "bridge" {
+            if place.net == "bridge" {
                 continue;
             }
-            for n in aliases.iter().chain([&peer, &id]) {
-                for a in &addresses {
+            for n in place.aliases.iter().chain([&peer.name, &peer.id]) {
+                for a in &place.addresses {
                     let entry = (n.clone(), a.clone());
                     if !n.is_empty() && !out.contains(&entry) {
                         out.push(entry);
@@ -1752,7 +1798,7 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
         }
     }
     let spec = c::spec(name);
-    out.extend(links_of(&spec, &mine));
+    out.extend(links_of(&spec, &mine, peers));
     // `network connect --link other:alias`: another name for a peer.
     let links: Vec<(String, String)> = mine
         .iter()
@@ -1784,6 +1830,7 @@ pub fn hosts_of(name: &str) -> Vec<(String, String)> {
 fn links_of(
     spec: &std::collections::BTreeMap<String, String>,
     mine: &[(String, Vec<String>)],
+    peers: &[Peer],
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(links) = spec.get("links") else {
@@ -1792,32 +1839,22 @@ fn links_of(
     let project = spec.get("label.com.docker.compose.project");
     for link in links.split(',').filter(|l| !l.is_empty()) {
         let (other, alias) = link.split_once(':').unwrap_or((link, link));
-        for peer in c::names() {
-            let theirs = c::spec(&peer);
+        for peer in peers.iter().filter(|p| p.running) {
             let service = project.is_some()
-                && theirs.get("label.com.docker.compose.project") == project
-                && theirs
-                    .get("label.com.docker.compose.service")
-                    .map(String::as_str)
-                    == Some(other);
-            if (peer != other && !service) || c::running(&peer).is_none() {
+                && peer.project.as_ref() == project
+                && peer.service.as_deref() == Some(other);
+            if peer.name != other && !service {
                 continue;
             }
-            for (net, _) in container_networks(&peer) {
-                if !mine.iter().any(|(x, _)| *x == net) || !talks(&net) {
+            for place in &peer.nets {
+                if !place.talks || !mine.iter().any(|(x, _)| *x == place.net) {
                     continue;
                 }
-                for a in [false, true]
-                    .into_iter()
-                    .filter_map(|six| crate::endpoints::address(&peer, &net, six))
-                {
-                    if net == "bridge" {
-                        let id: String = c::read(&peer)
-                            .get("id")
-                            .map_or_else(String::new, |i| i.chars().take(12).collect());
-                        out.push((format!("!{alias} {id} {peer}"), a.to_string()));
+                for a in &place.addresses {
+                    if place.net == "bridge" {
+                        out.push((format!("!{alias} {} {}", peer.id, peer.name), a.clone()));
                     } else {
-                        out.push((alias.to_string(), a.to_string()));
+                        out.push((alias.to_string(), a.clone()));
                     }
                 }
             }
@@ -1839,9 +1876,10 @@ fn hosts_file_of(id: u32, ctl: Option<&str>) -> PathBuf {
 /// Writes, for each running container on user networks, the file its control thread reads to keep
 /// `/etc/hosts` current. Called when containers start, stop, connect or disconnect. One process at
 /// a time: with the list taken before another container ended, the news of that end would be
-/// written over, and nobody would tell it again.
+/// written over, and nobody would tell it again. Of those that wait meanwhile, one tells the news of
+/// all.
 pub fn publish_hosts() {
-    crate::endpoints::locked(publish_running);
+    crate::endpoints::locked_for_all(publish_running);
 }
 
 fn publish_running() {
@@ -1852,6 +1890,7 @@ fn publish_running() {
         .filter_map(|(_, f)| f.get("name").cloned())
         .collect();
     crate::endpoints::allocate(&names);
+    let peers = peers(&running);
     for (pid, f) in running {
         let Some(name) = f.get("name") else {
             continue;
@@ -1859,7 +1898,7 @@ fn publish_running() {
         if !c::spec(name).contains_key("networks") {
             continue;
         }
-        let text: String = hosts_of(name)
+        let text: String = hosts_of(name, &peers)
             .iter()
             .map(|(h, ip)| format!("{ip}\t{h}\n"))
             .collect();

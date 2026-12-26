@@ -34,6 +34,12 @@ All notable changes to this project are written here. The format follows
 - A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
 - An exchange of names on disk, or a move of a folder in use, that a process ends in the middle of is finished or undone by the next look at the folder.
 - Renaming over a file that a Windows program holds without delete sharing answers `EBUSY`, as the other ways of taking its name do, instead of `EACCES`.
+### Fixed
+
+- Many containers at once start and end in the time they take, and no longer wait for each other: each
+  start and each end read the files of every running container once for each pair of them. 24
+  that start together took over 100 s and take 2.4; with `-m` and more memory touched than it
+  allows, over 150 s became 3.6.
 
 ## [0.2.4] - 2026-12-25
 

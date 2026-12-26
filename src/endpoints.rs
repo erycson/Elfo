@@ -8,7 +8,9 @@ use crate::ports::Nic;
 use crate::resources::{container_networks, network_meta, save_network};
 use serde_json::Value;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 use windows_sys::Win32::System::Threading::{INFINITE, ReleaseMutex, WaitForSingleObject};
 
 /// The address configuration of one network, for one family.
@@ -49,21 +51,69 @@ pub fn pools(net: &str) -> (Option<Pool>, Option<Pool>) {
 
 /// Runs `f` with no other process changing networks or addresses.
 pub fn locked<T>(f: impl FnOnce() -> T) -> T {
+    held(&lock_name(), |_| (), |(), _| f())
+}
+
+/// The same for an `f` that tells everybody all there is to tell. Who waits for its turn does not run it
+/// if somebody else began to after it asked: many containers that start together would otherwise
+/// each tell all the others of every one.
+pub fn locked_for_all(f: impl FnOnce()) {
+    for_all(&lock_name(), f);
+}
+
+fn for_all(lock: &str, f: impl FnOnce()) {
+    // How many asked, and how many of them were answered. The memory lives while somebody
+    // holds it, and whoever waits does.
+    held(
+        lock,
+        |turns| turns.map_or(0, |t| t[0].fetch_add(1, SeqCst) + 1),
+        |mine, turns| {
+            let Some([asked, answered]) = turns else {
+                return f();
+            };
+            if answered.load(SeqCst) < mine {
+                let all = asked.load(SeqCst);
+                f();
+                answered.store(all, SeqCst);
+            }
+        },
+    )
+}
+
+fn lock_name() -> String {
     let home = crate::store::home().to_string_lossy().to_lowercase();
-    let name = format!(
+    format!(
         r"Local\elfo-ipam-{}",
         &crate::sha256::hex(home.as_bytes())[..16]
-    );
-    let Some((_section, mutex)) = crate::section::with_name(&name, 4096) else {
-        return f();
+    )
+}
+
+/// Runs `before`, waits for the lock and runs `f` with what it gave. Both get the two counters all
+/// processes share.
+fn held<A, T>(
+    lock: &str,
+    before: impl FnOnce(Option<&[AtomicU64; 2]>) -> A,
+    f: impl FnOnce(A, Option<&[AtomicU64; 2]>) -> T,
+) -> T {
+    let Some((section, mutex)) = crate::section::with_name(lock, 4096) else {
+        return f(before(None), None);
     };
+    let view = crate::section::map(&section, 0, 4096, PAGE_READWRITE, None).ok();
+    // SAFETY: atomics at the start of the page mapped above, which starts zeroed.
+    let turns = view
+        .as_ref()
+        .map(|v| unsafe { &*(v.base as *const [AtomicU64; 2]) });
+    let asked = before(turns);
     // SAFETY: the mutex just opened; released and closed below.
     unsafe { WaitForSingleObject(mutex, INFINITE) };
-    let out = f();
+    let out = f(asked, turns);
     // SAFETY: held since the wait.
     unsafe {
         ReleaseMutex(mutex);
         CloseHandle(mutex);
+    }
+    if let Some(v) = view {
+        crate::section::unmap(v.base);
     }
     out
 }
@@ -296,4 +346,37 @@ pub fn nics(name: &str) -> Vec<Nic> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Ten that ask while somebody is telling are answered by one more telling, which begins after
+    /// they all asked and so knows of all of them.
+    #[test]
+    fn who_waits_together_is_told_once() {
+        let lock = format!(r"Local\elfo-ipam-test-{}", std::process::id());
+        let (asked, told) = (AtomicU64::new(0), Mutex::new(Vec::new()));
+        let turns = || held(&lock, |t| t.map(|t| t[0].load(SeqCst)), |n, _| n);
+        std::thread::scope(|s| {
+            for_all(&lock, || {
+                told.lock().unwrap().push(asked.load(SeqCst));
+                for _ in 0..10 {
+                    s.spawn(|| {
+                        asked.fetch_add(1, SeqCst);
+                        for_all(&lock, || told.lock().unwrap().push(asked.load(SeqCst)));
+                    });
+                }
+                // The counter is read through a second view: the lock is this thread's.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while turns() != Some(11) {
+                    assert!(std::time::Instant::now() < until, "they did not ask");
+                    std::thread::yield_now();
+                }
+            });
+        });
+        assert_eq!(*told.lock().unwrap(), [0, 10]);
+    }
 }
