@@ -76,6 +76,10 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `stat`, `access`, `readlink`, `chdir`, `exec`, `connect` and the rest of the calls that name a file give `EACCES` to a
+  user other than root below a folder that they may not search, as `open` did, also on the way to a link or a `..`. A path
+  that starts at the current folder or at a descriptor asks nothing of the folders above it: `open` did. `truncate`
+  needs the permission to write the file.
 - Processes that share an open file on disk, by a `fork` or a descriptor sent in a message, share its position as on
   Linux: a `pread` or `pwrite` of one made a `read`, `write` or `lseek` of another take the wrong place, and lose data. A
   `readv` or `writev` too large for one buffer takes its part of the file whole, in memory too.

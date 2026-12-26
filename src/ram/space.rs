@@ -260,9 +260,15 @@ impl Space {
         path.len()
     }
 
-    /// Shows the root and each name of the directory `path` to `see`, until it says no. Returns how
-    /// much of the path was seen, and what `see` said last.
-    pub fn along(&self, path: &str, mut see: impl FnMut(&Stat) -> bool) -> (usize, bool) {
+    /// Shows the directory `path` and those that lead to it to `see`, from the one whose name takes
+    /// `from` bytes, until it says no. Returns how much of the path was seen, and what `see` said
+    /// last.
+    pub fn along(
+        &self,
+        path: &str,
+        from: usize,
+        mut see: impl FnMut(&Stat) -> bool,
+    ) -> (usize, bool) {
         let _t = common::lock();
         let ends = path.match_indices('/').map(|(i, _)| i).skip(1);
         let mut seen = 0;
@@ -270,7 +276,7 @@ impl Space {
             let Some(s) = self.stat(&path[..end]) else {
                 break;
             };
-            if !see(&s) {
+            if end >= from && !see(&s) {
                 return (seen, false);
             }
             seen = end;
@@ -608,8 +614,8 @@ mod tests {
             modes.push(s.mode & 0o777);
             s.mode & 0o777 != 0o711
         };
-        assert_eq!(space.along("/a/none", &mut see), ("/a".len(), true));
-        assert_eq!(space.along("/a/b/file", &mut see), ("/a".len(), false));
+        assert_eq!(space.along("/a/none", 1, &mut see), ("/a".len(), true));
+        assert_eq!(space.along("/a/b/file", 1, &mut see), ("/a".len(), false));
         assert_eq!(modes, [0o755, 0o700, 0o755, 0o700, 0o711]);
         let s = space.stat("/a/link").expect("link");
         assert_eq!((s.size, s.mode), (1, S_IFLNK | 0o777));

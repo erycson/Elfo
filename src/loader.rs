@@ -446,7 +446,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::cred::define_user(&m.user)?;
     crate::cred::add_groups(&m.limits.list("group_add"))?;
     crate::caps::init();
-    files::ops::chdir(&workdir).map_err(|e| format!("workdir {workdir}: errno {}", -e))?;
+    files::ops::chdir_at_start(&workdir).map_err(|e| format!("workdir {workdir}: errno {}", -e))?;
     let mut envp = base.clone();
     if m.tty {
         add_term(&mut envp);

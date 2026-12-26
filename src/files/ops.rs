@@ -54,21 +54,22 @@ fn in_memory<'a>(t: &Names, guest: &'a str) -> &'a str {
     part
 }
 
-/// Shows `see` the folders that lead to `guest`, from the root, as far as they are in memory. Returns
-/// how much of the path that was, and whether it liked them all.
-pub fn folders_in_memory(guest: &str, see: impl FnMut(&Stat) -> bool) -> (usize, bool) {
-    let above = match guest.trim_end_matches('/').rfind('/') {
-        None | Some(0) => "/",
-        Some(end) => &guest[..end],
-    };
+/// Shows `see` the folder `guest` and those that lead to it, from the one whose name takes `from`
+/// bytes, as far as they are in memory. Returns how much of the path that was, and whether it liked
+/// them all.
+pub fn folders_in_memory(
+    guest: &str,
+    from: usize,
+    see: impl FnMut(&Stat) -> bool,
+) -> (usize, bool) {
     apart(|t| {
-        let part = in_memory(t, above);
+        let part = in_memory(t, guest);
         // What these folders answer is made up.
         if part.is_empty() || part.starts_with("/dev") || is_proc(part) {
             return (0, true);
         }
         match step(t, part) {
-            Ok(_step) => t.ram.along(part, see),
+            Ok(_step) => t.ram.along(part, from, see),
             // The call starts again.
             Err(_) => (0, true),
         }
@@ -98,6 +99,26 @@ struct Seen {
     directories: Vec<String>,
     /// The links at the end of the way, which may not be the caller's to follow.
     followed: Vec<String>,
+    /// The folders a name was looked up in, which must let the caller through: from the first to
+    /// the second of each pair, one inside the other. Only for who needs a permission.
+    searched: Vec<(String, String)>,
+}
+
+impl Seen {
+    /// A name is looked up in the folder `at`.
+    fn search(&mut self, at: &str) {
+        let inside = |inner: &str, outer: &str| {
+            inner
+                .strip_prefix(outer.trim_end_matches('/'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        match self.searched.last_mut() {
+            Some((from, to)) if inside(to, at) && inside(at, from) => {}
+            // One name further than the last.
+            Some((_, to)) if inside(at, to) => *to = at.to_string(),
+            _ => self.searched.push((at.to_string(), at.to_string())),
+        }
+    }
 }
 
 /// Absolute guest path, resolving "..", and the symbolic links of the components. On
@@ -138,12 +159,27 @@ fn walk(
         String::new()
     };
     let whole = |done: &str| if done.is_empty() { "/" } else { done }.to_string();
+    // How many names are only how to say where the way starts: no folder of theirs is searched.
+    let names = |path: &str| path.split('/').filter(|c| !c.is_empty()).count();
+    let mut given = if path.starts_with('/') {
+        0
+    } else {
+        names(base)
+    };
+    let judged = !crate::cred::root();
     let mut links = 0;
     // How much of the way was seen to have no link in memory; None when it became another way.
     let mut plain = None;
     while let Some(c) = queue.pop() {
         let was_climbing = climbing && matches!(c.as_str(), "" | "." | "..");
         climbing = was_climbing || c == "..";
+        if judged && !c.is_empty() {
+            if given > 0 {
+                given -= 1;
+            } else if !is_proc(&done) {
+                seen.search(if done.is_empty() { "/" } else { &done });
+            }
+        }
         match c.as_str() {
             "" => {}
             // What a "." ends at, or a ".." leaves, has to be a directory: the caller looks,
@@ -195,6 +231,7 @@ fn walk(
                     && let Some(target) = held(t, table, link)
                 {
                     done.clear();
+                    given = names(&target);
                     queue.extend(target.split('/').rev().map(str::to_string));
                     look_disk = true;
                     plain = None;
@@ -478,7 +515,12 @@ fn resolved(dirfd: u64, path: &str, follow: bool, everything: bool) -> Result<St
             Ok::<_, i64>(base)
         })?;
     }
-    let name = looking(|t, table| walk(t, table, &base, path, follow, everything, &mut seen))?;
+    let name = looking(|t, table| walk(t, table, &base, path, follow, everything, &mut seen));
+    // A name that a folder hides is not even said not to be there.
+    for (from, to) in &seen.searched {
+        crate::cred::search(from, to)?;
+    }
+    let name = name?;
     for d in &seen.directories {
         match stat_guest(d) {
             Ok(s) if !matches!(s.mode & S_IFMT, S_IFDIR | S_IFLNK) => return Err(-ENOTDIR),
@@ -1337,8 +1379,8 @@ fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Re
     not_virtual(&destination)?;
     // A taken name is reported first, then what may not be linked, then the folder.
     if parted.is_none()
-        && stat_at(0, &destination, false).is_err()
-        && let Ok(s) = stat_at(0, &origin, false)
+        && stat_guest(&destination).is_err()
+        && let Ok(s) = stat_guest(&origin)
     {
         crate::cred::hard_link(&s)?;
     }
@@ -1733,11 +1775,18 @@ fn change_handle(
     Ok(())
 }
 
+/// The folder a process of the container starts in: as runc, with the access of root, and with
+/// that of its user only where root has none.
+pub fn chdir_at_start(path: &str) -> Result<(), i64> {
+    crate::cred::as_root(|| chdir(path)).or_else(|_| chdir(path))
+}
+
 pub fn chdir(path: &str) -> Result<(), i64> {
     with_path(AT_FDCWD, path, true, |g| {
         if !stat_guest(g)?.is_dir() {
             return Err(-ENOTDIR);
         }
+        crate::cred::search(g, g)?;
         let anchor = apart(|t| {
             let _step = match ram_key(t, g) {
                 Some(key) => step(t, &key)?,
@@ -1754,6 +1803,13 @@ pub fn chdir(path: &str) -> Result<(), i64> {
 
 pub fn fchdir(fd: u64) -> Result<(), i64> {
     follow::settle_fd(fd);
+    let name = with(|t| match t.fds.get(fd as usize) {
+        Some(Some(Fd::Dir { name, .. })) => Some(name.clone()),
+        _ => None,
+    });
+    if let Some(name) = name.filter(|name| !is_proc(name)) {
+        crate::cred::search(&name, &name)?;
+    }
     let done = with(|t| match t.fds.get(fd as usize) {
         Some(Some(Fd::Dir { name, anchor, .. })) => {
             (t.cwd, t.cwd_anchor) = (name.clone(), anchor.clone());
@@ -1805,6 +1861,7 @@ pub fn umask(new: u32) -> u32 {
 pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
     with_path(AT_FDCWD, path, true, |g| {
         not_virtual(g)?;
+        crate::cred::truncate(g)?;
         let target = apart(|t| {
             if let Some(key) = ram_key(t, g) {
                 return match t.ram.get(&key) {

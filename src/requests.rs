@@ -447,7 +447,7 @@ fn become_process(workdir: &str, user: &str) {
     // The container's sets, not what the main process kept of them.
     crate::caps::init();
     if !workdir.is_empty()
-        && let Err(e) = ops::chdir(workdir)
+        && let Err(e) = ops::chdir_at_start(workdir)
     {
         // runc's words; the code is the one moby picks from them.
         let (code, why) = match -e {

@@ -283,46 +283,56 @@ thread_local! {
     static PASSED: RefCell<(Since, HashSet<String>)> = RefCell::default();
 }
 
-/// Every folder of the path (without the last component) must allow traversal (x).
-fn search(g: &str) -> Result<(), i64> {
+/// A name is looked up in the folder `above`: it and those that lead to it, no higher than `from`,
+/// where the way starts, must let the user through (x).
+pub fn search(from: &str, above: &str) -> Result<(), i64> {
+    if root() {
+        return Ok(());
+    }
+    files::permissions::settled(|| may_search(from, above))
+}
+
+fn may_search(from: &str, above: &str) -> Result<(), i64> {
     let passes = |s: &Stat| s.mode & S_IFMT != S_IFDIR || allow(s, X);
-    let (seen, passed) = files::ops::folders_in_memory(g, passes);
+    let (seen, passed) = files::ops::folders_in_memory(above, from.len(), passes);
     if !passed {
         return Err(-EACCES);
     }
-    let above = parent(g);
     if above.len() <= seen {
         return Ok(());
     }
     // Read before the folders: a change that comes in between makes the next one look again.
     let since = files::ops::folders_on_disk(above, seen).map(|f| (stamp(), f));
+    let way = if from == "/" {
+        above.to_string()
+    } else {
+        format!("{from}\0{above}")
+    };
     if let Some(since) = since {
         let known = PASSED.with_borrow_mut(|(when, folders)| {
             if *when != since || folders.len() > 1000 {
                 *when = since;
                 folders.clear();
             }
-            folders.contains(above)
+            folders.contains(&way)
         });
         if known {
             return Ok(());
         }
     }
     if seen == 0
+        && from == "/"
         && let Ok(s) = files::ops::stat_guest("/")
         && !allow(&s, X)
     {
         return Err(-EACCES);
     }
-    let mut acc = String::new();
-    let comps: Vec<&str> = g.split('/').filter(|c| !c.is_empty()).collect();
-    for c in &comps[..comps.len().saturating_sub(1)] {
-        acc.push('/');
-        acc.push_str(c);
-        if acc.len() <= seen {
+    let ends = above.match_indices('/').map(|(i, _)| i).skip(1);
+    for end in ends.chain([above.len()]) {
+        if end <= seen || end < from.len() || above == "/" {
             continue;
         }
-        match files::ops::stat_guest(&acc) {
+        match files::ops::stat_guest(&above[..end]) {
             Ok(s) if !passes(&s) => return Err(-EACCES),
             Ok(_) => {}
             // What does not exist is reported by the file system itself.
@@ -332,11 +342,21 @@ fn search(g: &str) -> Result<(), i64> {
     if let Some(since) = since {
         PASSED.with_borrow_mut(|(when, folders)| {
             if *when == since {
-                folders.insert(above.to_string());
+                folders.insert(way);
             }
         });
     }
     Ok(())
+}
+
+/// Runs `f` with the access of root to files.
+pub fn as_root<T>(f: impl FnOnce() -> T) -> T {
+    let user = FSUID.swap(0, Relaxed);
+    let r = f();
+    FSUID.store(user, Relaxed);
+    // What root was let through says nothing of the user.
+    renewed();
+    r
 }
 
 /// Open/create/truncate: permission on the file (or, if it is about to be created, on the folder).
@@ -347,8 +367,18 @@ pub fn open(g: &str, flags: u64, exist: impl Fn() -> Option<Stat>) -> Result<(),
     files::permissions::settled(|| may_open(g, flags, &exist))
 }
 
+/// A new size for the file `g`: the permission to write it.
+pub fn truncate(g: &str) -> Result<(), i64> {
+    if root() {
+        return Ok(());
+    }
+    files::permissions::settled(|| match files::ops::stat_guest(g) {
+        Ok(s) if s.mode & S_IFMT == S_IFREG && !allow(&s, W) => Err(-EACCES),
+        _ => Ok(()),
+    })
+}
+
 fn may_open(g: &str, flags: u64, exist: &impl Fn() -> Option<Stat>) -> Result<(), i64> {
-    search(g)?;
     const O_ACCMODE: u64 = 3;
     const O_TRUNC: u64 = 0o1000;
     const O_CREAT: u64 = 0o100;
@@ -374,14 +404,6 @@ fn may_open(g: &str, flags: u64, exist: &impl Fn() -> Option<Stat>) -> Result<()
     }
 }
 
-/// Naming a file without opening it (O_PATH): its folders need x.
-pub fn reach(g: &str) -> Result<(), i64> {
-    if root() {
-        return Ok(());
-    }
-    files::permissions::settled(|| search(g))
-}
-
 /// Creating or removing a name: the name's folder needs w and x.
 pub fn folder(g: &str) -> Result<(), i64> {
     if root() {
@@ -391,7 +413,6 @@ pub fn folder(g: &str) -> Result<(), i64> {
 }
 
 fn may_write_folder(g: &str) -> Result<(), i64> {
-    search(g)?;
     match files::ops::stat_guest(parent(g)) {
         Ok(s) if !allow(&s, W | X) => Err(-EACCES),
         _ => Ok(()),
@@ -402,10 +423,7 @@ fn may_write_folder(g: &str) -> Result<(), i64> {
 /// as Linux does (`mkdir -p` counts on it). That includes root: Windows answers "access denied"
 /// for the folder a volume is mounted on.
 pub fn create(g: &str) -> Result<(), i64> {
-    if !root() {
-        files::permissions::settled(|| search(g))?;
-    }
-    if files::ops::stat_at(0, g, false).is_ok() {
+    if files::ops::stat_guest(g).is_ok() {
         return Err(-EEXIST);
     }
     folder(g)
@@ -436,7 +454,7 @@ const S_IFIFO: u32 = 0o010000;
 /// may_follow_link: the last link of a path, in a sticky folder all may write in, is followed by
 /// its owner only, unless it is the folder's owner's. Root too.
 pub fn follow(g: &str) -> Result<(), i64> {
-    let Ok(link) = files::ops::stat_at(0, g, false) else {
+    let Ok(link) = files::ops::stat_guest(g) else {
         return Ok(());
     };
     if link.uid == fsuid() {
@@ -496,7 +514,6 @@ pub fn change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
 }
 
 fn may_change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
-    search(g)?;
     let Ok(s) = files::ops::stat_guest(g) else {
         return Ok(());
     };

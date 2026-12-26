@@ -135,6 +135,90 @@ fn what_another_process_just_created_is_already_its_users() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What a user is told of a folder closed to them, by path, from inside it and through a link.
+const SEARCHED: &str = "\
+closed
+\x20stat: secret/file=EACCES secret/none=EACCES open/in=EACCES open/../secret/file=EACCES secret/../open/file=EACCES secret/link=EACCES secret/.=EACCES secret=ok secret/=ok open/file=ok
+\x20lstat: secret/link=EACCES open/in=ok
+\x20secret/file: open=EACCES path=EACCES create=EACCES access=EACCES statx=EACCES truncate=EACCES chmod=EACCES chown=EACCES utime=EACCES unlink=EACCES rename=EACCES link=EACCES symlink=EACCES mkdir=EACCES rmdir=EACCES mknod=EACCES exec=EACCES connect=EACCES readlink=EACCES
+\x20from where it is: x=ok open x=ok .=ok ..=ok ../file=EACCES
+\x20from a descriptor: secret,file=EACCES secret,itself=ok sub,x=ok sub,open x=ok
+\x20chdir: sub=ok secret=EACCES secret/sub=EACCES secret by name=EACCES
+others may
+\x20stat: secret/file=ok secret/none=ENOENT open/in=ok open/../secret/file=ok secret/../open/file=ok secret/link=ok secret/.=ok secret=ok secret/=ok open/file=ok
+\x20lstat: secret/link=ok open/in=ok
+\x20secret/file: open=ok path=ok create=EACCES access=ok statx=ok truncate=EACCES chmod=EPERM chown=EPERM utime=EPERM unlink=EACCES rename=EACCES link=EPERM symlink=EACCES mkdir=EACCES rmdir=EACCES mknod=EACCES exec=EACCES connect=EACCES readlink=ok
+\x20from where it is: x=ok open x=ok .=ok ..=ok ../file=ok
+\x20from a descriptor: secret,file=ok secret,itself=ok sub,x=ok sub,open x=ok
+\x20chdir: sub=ok secret=ok secret/sub=ENOENT secret by name=ok
+closed again
+\x20stat: secret/file=EACCES secret/none=EACCES open/in=EACCES open/../secret/file=EACCES secret/../open/file=EACCES secret/link=EACCES secret/.=EACCES secret=ok secret/=ok open/file=ok
+\x20lstat: secret/link=EACCES open/in=ok
+\x20secret/file: open=EACCES path=EACCES create=EACCES access=EACCES statx=EACCES truncate=EACCES chmod=EACCES chown=EACCES utime=EACCES unlink=EACCES rename=EACCES link=EACCES symlink=EACCES mkdir=EACCES rmdir=EACCES mknod=EACCES exec=EACCES connect=EACCES readlink=EACCES
+\x20from where it is: x=ok open x=ok .=ok ..=ok ../file=EACCES
+\x20from a descriptor: secret,file=EACCES secret,itself=ok sub,x=ok sub,open x=ok
+\x20chdir: sub=ok secret=EACCES secret/sub=EACCES secret by name=EACCES
+group:  stat=ok
+";
+
+#[test]
+fn a_folder_that_a_user_may_not_search_hides_what_is_in_it() {
+    let root = root_new("search");
+    for (dir, folders) in [("/disk", ""), ("/ram", "/ram")] {
+        std::fs::create_dir_all(root.join(&dir[1..])).expect("create the folder");
+        let base = format!("{dir}/base");
+        let env = [
+            ("ELFO_ROOT", root.to_str().expect("UTF-8")),
+            ("ELFO_TMPFS", folders),
+        ];
+        let out = run_loader(&fixture("musl/searched"), &[&base], &env);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            SEARCHED,
+            "{dir}: {}",
+            describe(&out)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_container_hides_closed_folders_from_its_user() {
+    let root = root_new("search-container");
+    for dir in ["ctx", "bind"] {
+        std::fs::create_dir_all(root.join(dir)).expect("create the folder");
+    }
+    let ctx = root.join("ctx");
+    std::fs::copy(fixture("musl/searched"), ctx.join("searched")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY searched /\nENTRYPOINT [\"/searched\"]\n",
+    )
+    .expect("write");
+    let elfo = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", root.join("home"))
+            .stdin(std::process::Stdio::null())
+            .output_in_time()
+            .expect("run the loader");
+        assert!(out.status.success(), "{args:?}: {}", describe(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    elfo(&["build", "-t", "searched:1", ctx.to_str().expect("UTF-8")]);
+    let bind = format!("{}:/bind", root.join("bind").display());
+    let run = ["run", "--rm", "-v", "searched:/data", "-v", &bind];
+    for base in ["/base", "/data/base", "/bind/base"] {
+        let said = elfo(&[&run[..], &["searched:1", base]].concat());
+        assert_eq!(said, SEARCHED, "{base}");
+    }
+    // Docker takes the process there before it gives it its user.
+    let there = ["-w", "/data/base/secret", "-u", "2000", "searched:1"];
+    let said = elfo(&[&run[..], &there].concat());
+    assert_eq!(said, "/data/base/secret: sub=EACCES\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Makes every creator wait with the name on disk and nothing recorded yet, far longer than a
 /// busy machine would hold it.
 const SLOW: (&str, &str) = ("ELFO_SLOW_CREATION", "200");

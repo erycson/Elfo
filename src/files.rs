@@ -2360,12 +2360,9 @@ fn open_unnamed_disk(t: &Names, guest: &str, flags: u64, perm: u32) -> Result<Fd
     })
 }
 
-/// O_PATH: needs no permission on the file itself, only the search of its folders. None for a
-/// file or a directory, which open as usual.
+/// O_PATH: needs no permission on the file itself. None for a file or a directory, which open as
+/// usual.
 fn open_path_only(guest: &str, flags: u64) -> Option<i64> {
-    if let Err(e) = crate::cred::reach(guest) {
-        return Some(e);
-    }
     let kind = match ops::stat_guest(guest) {
         Ok(s) => s.mode & S_IFMT,
         Err(e) => return Some(e),
