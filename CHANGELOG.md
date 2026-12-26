@@ -85,6 +85,10 @@ All notable changes to this project are written here. The format follows
   one: what that one left behind is removed.
 - Of two TCP sockets bound to one port with `SO_REUSEADDR`, connections reach the one that listens, also when it is
   not the last one bound.
+- Where Windows has little memory left to give, a thread that went more than 128 KB down its stack ended the program
+  with a segmentation fault: a program with 300 MB under a Job of 2 GB was enough. The stack now grows as it is used, to
+  its end. Memory asked for in pieces under 1 MB is promised as on Linux, and no longer `ENOMEM`: it is the OOM killer that
+  answers when it is touched.
 - A port is taken where Linux says so: `127.0.0.1:P` could be bound beside `0.0.0.0:P` in one container, which now
   gives `EADDRINUSE`, and sockets that share a port with `SO_REUSEPORT`, of the same user, or UDP sockets with
   `SO_REUSEADDR`, share it in one container and across the containers of one network.

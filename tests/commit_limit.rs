@@ -59,6 +59,30 @@ fn many_stacks_fit_in_little() {
     }
 }
 
+/// A stack that is committed as it is touched is there to its end, whether the program goes down it
+/// a little at a time or in frames of half a megabyte.
+#[test]
+fn a_stack_grows_when_little_is_left() {
+    let program = fixture("musl/deepstack");
+    if !program.is_file() {
+        return;
+    }
+    let program = program.to_str().expect("utf8");
+    for (held, step, depth) in [
+        ("300", "4", "8000"),
+        ("300", "64", "8000"),
+        ("300", "512", "7680"),
+        ("1000", "4", "8000"),
+        ("1880", "16", "7680"),
+    ] {
+        let o = sharing(&[program, held, step, depth], 2048 * MB);
+        let frames: u64 = depth.parse::<u64>().unwrap() / step.parse::<u64>().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        let case = format!("{held} {step} {depth}: {}", describe(&o));
+        assert_eq!(out.trim(), format!("frames={frames}"), "{case}");
+    }
+}
+
 /// Threads there is no room for are refused as Linux refuses them, and the others go on.
 #[test]
 fn a_thread_there_is_no_room_for_is_an_error() {
@@ -89,6 +113,16 @@ fn the_oom_killer_makes_room() {
 #[test]
 fn a_container_alone_is_killed_when_there_is_no_more() {
     let Some(o) = contained("memhog", &[], &["3000", "0", "0"], 1024 * MB) else {
+        return;
+    };
+    assert_eq!(o.status.code(), Some(137), "{}", describe(&o));
+}
+
+/// Linux promises more than there is however little is asked for: the program is killed when it
+/// touches it, and is not told that there is no memory.
+#[test]
+fn small_pieces_are_promised_too() {
+    let Some(o) = contained("smallmaps", &[], &["256", "3000"], 1024 * MB) else {
         return;
     };
     assert_eq!(o.status.code(), Some(137), "{}", describe(&o));

@@ -81,16 +81,17 @@ fn around(left: u64) -> u64 {
 
 /// [`spare`] for the Jobs around this one. Asking takes longer the more there is to keep (some
 /// 4 us for each GB), so an answer holds for a while.
-fn spare_around(len: u64, kept: &Kept, left: u64) -> bool {
+fn spare_around(len: u64, kept: &Kept, left: u64, stacks: u64) -> bool {
     const WHILE: u64 = 50;
     static ASKED: AtomicU64 = AtomicU64::new(0);
     static SINCE: AtomicU64 = AtomicU64::new(0);
     let around = around(left);
     let whole = kept.0 == FROM_WHOLE.0;
-    // A fork commits all of it once more, and what was never touched would be most of that. Stacks
-    // may take more: only so much of them that there is some for the next ones.
-    let part = if whole { 16 } else { 4 };
-    if around != u64::MAX && committed().saturating_add(len) > around / part {
+    // A fork commits all of it once more, and what was never touched would be most of that.
+    if around != u64::MAX && whole && committed().saturating_add(len) > around / 16 {
+        return false;
+    }
+    if stacks > around / 8 {
         return false;
     }
     let keep = (around / kept.0).min(kept.1);
@@ -125,7 +126,14 @@ fn committed() -> u64 {
 
 /// Is what is `kept` still there after `len` more bytes?
 pub fn spare(len: u64, kept: &Kept) -> bool {
-    let fits = |left: u64, total: u64| left.saturating_sub(len) >= (total / kept.0).min(kept.1);
+    // Of stacks, only so much that there is some for the other threads.
+    let stacks = match kept.0 == FROM_WHOLE.0 {
+        true => 0,
+        false => len.saturating_mul(crate::threads::alive() as u64),
+    };
+    let fits = |left: u64, total: u64| {
+        left.saturating_sub(len) >= (total / kept.0).min(kept.1) && stacks <= total / 8
+    };
     // SAFETY: structures that carry their size.
     unsafe {
         let mut m: MEMORYSTATUSEX = std::mem::zeroed();
@@ -144,6 +152,6 @@ pub fn spare(len: u64, kept: &Kept) -> bool {
             }
             left = left.min(own);
         }
-        spare_around(len, kept, left)
+        spare_around(len, kept, left, stacks)
     }
 }

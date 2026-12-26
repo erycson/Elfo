@@ -47,8 +47,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{ERROR_USER_MAPPED_FILE, HANDLE};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    VirtualAlloc, VirtualFree, VirtualQuery,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
 pub const PAGE: u64 = 4096;
@@ -2765,16 +2765,15 @@ const LAZY: u64 = 16 << 20;
 const LAZY_SHORT: u64 = 1 << 20;
 /// Can a stretch Windows did not commit whole (the limit of the Job or the machine's) be committed
 /// as it is used? As the overcommit of Linux: not when it could never fit in the machine. It is
-/// not done from the start because Windows ends a process whose stack is not committed.
+/// not done from the start because each step of it takes an exception.
 fn may_wait(prot: u64, len: u64) -> bool {
-    prot & PROT_WRITE != 0
-        && len >= LAZY_SHORT
-        && len <= crate::sandbox::default_memory() as u64 * 2
+    prot & PROT_WRITE != 0 && len <= crate::sandbox::default_memory() as u64 * 2
 }
 
-/// Is it one of those, with so little left to commit that it is better not to try?
+/// Is it one of those, and not a short one, with so little left to commit that it is better not to
+/// try?
 fn spares(prot: u64, len: u64) -> bool {
-    may_wait(prot, len) && !room::spare(len, &room::FROM_WHOLE)
+    len >= LAZY_SHORT && may_wait(prot, len) && !room::spare(len, &room::FROM_WHOLE)
 }
 
 /// How much of it is committed at a time.
@@ -2844,8 +2843,13 @@ fn commit_used(st: &State, page: u64) -> Option<bool> {
         return None;
     }
     let (&k, v) = st.vmas.range(..=page).next_back()?;
-    if v.end <= page || v.prot == 0 || !matches!(v.obj, Obj::Closed) || protection(page) != 0 {
+    if v.end <= page || v.prot == 0 || !matches!(v.obj, Obj::Closed) {
         return None;
+    }
+    match protection(page) {
+        0 => {}
+        p if p & PAGE_GUARD != 0 => return Some(grow(st, page)),
+        _ => return None,
     }
     let step = page & !(LAZY_STEP - 1);
     let (a, b) = (step.max(k), (step + LAZY_STEP).min(v.end));
@@ -2872,39 +2876,107 @@ fn starved(page: u64) {
     }
 }
 
+/// How far from the end of what is committed of a stack its last guard is, and how far each is from
+/// the next. A guard is one page, and what is below it is not: Windows writes there the record of
+/// the exception, with all the registers of the processor.
+const UNDER_GUARD: u64 = 16 << 10;
+const GUARDS_EACH: u64 = 12 << 10;
+/// The most of a stack that has guards. A frame longer than a page may jump over some.
+const GUARDED: u64 = 256 << 10;
+/// What is committed of a stack at a time, the most first, and what has to be left for it.
+const STACK_STEPS: [(u64, Option<room::Kept>); 4] = [
+    (8 << 20, Some(room::FROM_STACKS)),
+    (1 << 20, Some(room::FROM_STACKS)),
+    // Only of one that grows: there may be thousands that never do.
+    (512 << 10, None),
+    (128 << 10, None),
+];
+
 /// A stack that ends at `top` and has up to `len` bytes. Windows writes the record of a fault on the
 /// stack in use: a page of it that is not committed yet would end the process in silence instead of
-/// being committed when touched, so what can be is committed now.
-pub fn commit_stack(top: u64, len: u64) {
+/// being committed when touched. So a part of it is committed now, with guards near its end that
+/// tell when the program gets there ([`grow`]). `false`: Windows has no memory for it.
+pub fn commit_stack(top: u64, len: u64) -> bool {
     if !LAZILY.load(SeqCst) {
-        return;
+        return true;
     }
-    let Some(g) = outside_lock() else { return };
-    let Some(st) = g.as_ref() else { return };
+    let Some(g) = outside_lock() else { return true };
+    let Some(st) = g.as_ref() else { return true };
     let Some((&k, v)) = st.vmas.range(..top).next_back() else {
-        return;
+        return true;
     };
     if v.end < top || v.prot == 0 || !matches!(v.obj, Obj::Closed) {
-        return;
+        return true;
     }
-    // As much as Windows gives: the bound may be near.
-    let steps = [
-        (8 << 20, Some(room::FROM_WHOLE)),
-        (1 << 20, Some(room::FROM_STACKS)),
-        (128 << 10, None),
-    ];
-    for (most, kept) in steps {
-        if kept.is_some_and(|kept| !room::spare(most, &kept)) {
-            continue;
+    let start = (top.saturating_sub(len) & !(PAGE - 1)).max(k);
+    commit_down(start, align_up(top, PAGE), false)
+}
+
+/// Commits what Windows gives of the stack [start, end), from its end.
+fn commit_down(start: u64, end: u64, grows: bool) -> bool {
+    STACK_STEPS.iter().any(|(most, kept)| {
+        let may = match kept {
+            Some(kept) => room::spare(*most, kept),
+            None => grows || *most <= 128 << 10,
+        };
+        if !may {
+            return false;
         }
-        let a = (top.saturating_sub(len.min(most)) & !(PAGE - 1)).max(k);
-        let ok = section::regions(a, align_up(top, PAGE) - a, |a, n, info| match info.State {
-            MEM_COMMIT => Ok(()),
+        let a = end.saturating_sub(*most).max(start);
+        let ok = section::regions(a, end - a, |a, n, info| match info.State {
+            // The guards of who had this stack before.
+            MEM_COMMIT => without_guard(a, n, info.Protect),
             _ => commit_rw(a, n).map_err(|_| -ENOMEM),
         });
-        if ok.is_ok() {
-            return;
+        if ok.is_ok() && a > start {
+            let guarded = a + UNDER_GUARD..a + (most / 2).min(GUARDED);
+            for page in guarded.step_by(GUARDS_EACH as usize) {
+                let _ = section::protect(page, PAGE, PAGE_READWRITE | PAGE_GUARD);
+            }
         }
+        ok.is_ok()
+    })
+}
+
+fn without_guard(a: u64, n: u64, protect: u32) -> Result<(), i64> {
+    match protect & PAGE_GUARD {
+        0 => Ok(()),
+        _ => section::protect(a, n, protect & !PAGE_GUARD),
+    }
+}
+
+/// The program got to `page`, a guard of a stack: commits more of it, further down. `false`:
+/// Windows has no memory to give.
+fn grow(st: &State, page: u64) -> bool {
+    let vma = st.vmas.range(..=page).next_back();
+    let Some((&k, v)) = vma.filter(|(_, v)| v.end > page && v.prot != 0) else {
+        return true;
+    };
+    if !matches!(v.obj, Obj::Closed) {
+        return true;
+    }
+    if commit_down(k, page, true) {
+        // Those it jumped over, and `page`, which a system call may be about to use.
+        let end = (page + GUARDED).min(v.end);
+        let _ = section::regions(page, end - page, |a, n, info| match info.State {
+            MEM_COMMIT => without_guard(a, n, info.Protect),
+            _ => Ok(()),
+        });
+        return true;
+    }
+    let _ = section::protect(page, PAGE, win_anon(v.prot) | PAGE_GUARD);
+    false
+}
+
+/// A guard of a stack was touched, at `addr`.
+pub fn stack_grows(addr: u64) {
+    let page = addr & !(PAGE - 1);
+    // The loader itself, with the lock held: the program goes on with what it has.
+    let Some(g) = outside_lock() else { return };
+    let grown = g.as_ref().is_none_or(|st| grow(st, page));
+    drop(g);
+    if !grown {
+        starved(page);
     }
 }
 

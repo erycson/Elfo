@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 
+const EXCEPTION_GUARD_PAGE: u32 = 0x8000_0001;
 const EXCEPTION_BREAKPOINT: u32 = 0x8000_0003;
 const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const EXCEPTION_SINGLE_STEP: u32 = 0x8000_0004;
@@ -162,6 +163,13 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == 0xC000_0008
         && (TOLERATE_INVALID_HANDLE.with(std::cell::Cell::get) || ENDING.load(Ordering::Relaxed))
     {
+        return CONTINUE_EXECUTION;
+    }
+    if code == EXCEPTION_GUARD_PAGE {
+        // SAFETY: the parameters are the same as on access faults.
+        let addr = unsafe { (*(*info).ExceptionRecord).ExceptionInformation[1] as u64 };
+        let _d = threads::enter();
+        crate::mm::stack_grows(addr);
         return CONTINUE_EXECUTION;
     }
     if code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR {

@@ -911,6 +911,11 @@ pub fn resume_world() {
 }
 
 /// In the fork's child only the thread that called it exists, and it becomes the leader.
+/// How many threads run guest code.
+pub fn alive() -> usize {
+    ALIVE.load(SeqCst)
+}
+
 /// Only the calling thread runs guest code.
 pub fn alone() -> bool {
     ALIVE.load(SeqCst) == 1
@@ -1013,7 +1018,11 @@ pub fn create(
         tree::drop_task();
         return -EAGAIN;
     };
-    crate::mm::commit_stack(stack, u64::MAX);
+    if !crate::mm::commit_stack(stack, u64::MAX) {
+        LINES[i].id.store(0, SeqCst);
+        tree::drop_task();
+        return -EAGAIN;
+    }
     let mut r = Box::new(Records(*ctx));
     let new = &mut r.0;
     new.ContextFlags = CONTEXT_FULL;
