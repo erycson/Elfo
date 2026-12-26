@@ -12,7 +12,7 @@ use crate::images::human;
 use crate::{containers as c, sha256, status, store, template};
 use serde_json::{Map, Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn nanos() -> u128 {
@@ -377,22 +377,43 @@ pub fn remove_volume_files(name: &str) {
 }
 
 /// The containers (any state) that mount the volume.
-fn volume_users(name: &str) -> Vec<String> {
+pub fn volume_users(name: &str) -> Vec<String> {
     let path = store::home().join("volumes").join(name);
-    let needle = path.to_string_lossy().replace('\\', "\\\\");
-    let plain = path.to_string_lossy().to_string();
+    let mounts = |file: PathBuf| {
+        let services = fs::read_to_string(file).ok().and_then(|text| {
+            let doc = crate::yaml::parse(&text).ok()?;
+            doc.map()?.iter().find(|(k, _)| k == "services").cloned()
+        });
+        let services = services.as_ref().and_then(|(_, v)| v.map());
+        (services.unwrap_or_default().iter())
+            .filter_map(|(_, s)| s.map()?.iter().find(|(k, _)| k == "volumes")?.1.list())
+            .flatten()
+            .any(|v| is_of(v, name, &path))
+    };
     c::names()
         .into_iter()
         .filter(|n| {
             c::anonymous_volumes(n).iter().any(|v| v == name)
-                || fs::read_to_string(c::dir(n).join("compose.json"))
-                    .map(|t| t.contains(&needle) || t.contains(&plain))
-                    .unwrap_or(false)
-                || fs::read_to_string(c::spec(n).get("file").cloned().unwrap_or_default())
-                    .map(|t| t.contains(&needle) || t.contains(&plain))
-                    .unwrap_or(false)
+                || mounts(c::dir(n).join("compose.json"))
+                || c::spec(n).get("file").is_some_and(|f| mounts(f.into()))
         })
         .collect()
+}
+
+/// Whether an entry of the `volumes` of a service mounts the volume `name`, whose folder is
+/// `path`: by its name, or as that folder or one in it.
+fn is_of(entry: &crate::yaml::Value, name: &str, path: &Path) -> bool {
+    use crate::yaml::Value;
+    let source = match entry {
+        Value::Scalar(s) => match s.strip_prefix(name) {
+            Some(rest) if rest.starts_with(':') => return true,
+            // The first `:` may be that of the drive.
+            _ => s.get(2..).and_then(|r| Some(&s[..2 + r.find(':')?])),
+        },
+        Value::Map(m) => (m.iter().find(|(k, _)| k == "source")).and_then(|(_, v)| v.text()),
+        Value::List(_) => None,
+    };
+    source.is_some_and(|s| s == name || Path::new(s).starts_with(path))
 }
 
 fn anonymous(name: &str) -> bool {

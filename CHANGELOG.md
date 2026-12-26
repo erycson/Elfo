@@ -54,6 +54,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `volume rm` and `volume prune -a` leave alone the volumes that a container mounts by name
+  (`-v data:/data`): only those given as a folder of the store were seen as in use.
 - What a program does to files in a bind mount is told once to `inotify`. On a busy machine the notice
   of Windows could come before the program was done, and pass for a change made on Windows. A file
   made and renamed or removed at once no longer appears to move back to its first name.
