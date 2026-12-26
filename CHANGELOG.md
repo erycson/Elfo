@@ -38,6 +38,10 @@ All notable changes to this project are written here. The format follows
   memory, worked out when Elfo is compiled, and no longer by a number raised by hand: one that was
   forgotten made two builds write over each other. What every version shares (file locks, ports,
   addresses) keeps the format of 0.2.4, and a change to it fails the build.
+- A new file in a bind mount or in a named volume costs the same however many were made there before, and a container that
+  mounts folders with a long past starts without holding up the others: part of the table of modes and owners was moved
+  with each file, under a lock of all the containers. Beside 700,000 records of old files a new one took 1.57 ms, and
+  now 0.28.
 
 ### Added
 

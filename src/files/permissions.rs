@@ -15,9 +15,10 @@
 //! network shares) keeps only the in-memory table.
 
 use crate::hostfs::Open as OpenOptions;
-use crate::ram::common::{self, Vector};
+use crate::ram::common;
 use crate::shape::{shapes, shared};
 use crate::sys::errno::{EACCES, EPERM};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -35,12 +36,26 @@ use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, Wait
 pub const HAS_MODE: u32 = 1;
 pub const HAS_UID: u32 = 2;
 pub const HAS_GID: u32 = 4;
+const HAS: u32 = HAS_MODE | HAS_UID | HAS_GID;
+/// In memory only: the place in the table is taken.
+const TAKEN: u32 = 8;
+/// In memory only: the bits above tell the disk the file is on (0: not one that numbers files as
+/// NTFS does).
+const DISK: u32 = 4;
 const MAGIC: u32 = 0xE1F0;
 const SIZE: usize = 32;
 /// Required to open a stream of a directory.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const STREAM: &str = ":elfo.perms";
+const FILE_FS_VOLUME_INFORMATION: u32 = 1;
+const FILE_FS_DEVICE_INFORMATION: u32 = 4;
 const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
+const FILE_REMOTE_DEVICE: u32 = 0x10;
+const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005_u32 as i32;
+/// An NTFS identity is the number of a record, in these bits, and the times it was used.
+const NUMBER: u64 = 0xFFFF_FFFF_FFFF;
+/// Spreads the numbers of records over the table.
+const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Access right to wait on a thread.
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
@@ -63,7 +78,8 @@ pub struct Reg {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
-    /// `TEM_*` bits in the low part; `MAGIC` in the high part (validates the record in the log).
+    /// `HAS_*` bits. In the log, `MAGIC` in the high part (validates the record); in the table,
+    /// `TAKEN` and the disk.
     pub flags: u32,
 }
 shared!(Reg {
@@ -75,9 +91,6 @@ shared!(Reg {
 });
 
 impl Reg {
-    fn key(&self) -> u64 {
-        self.id
-    }
     pub fn has(&self, bit: u32) -> bool {
         self.flags & bit != 0
     }
@@ -87,7 +100,7 @@ impl Reg {
         b[16..20].copy_from_slice(&self.mode.to_le_bytes());
         b[20..24].copy_from_slice(&self.uid.to_le_bytes());
         b[24..28].copy_from_slice(&self.gid.to_le_bytes());
-        b[28..32].copy_from_slice(&(self.flags & 0xFFFF | MAGIC << 16).to_le_bytes());
+        b[28..32].copy_from_slice(&(self.flags & HAS | MAGIC << 16).to_le_bytes());
         b
     }
     fn from_bytes(b: &[u8]) -> Option<Reg> {
@@ -98,7 +111,7 @@ impl Reg {
             mode: u32_(16),
             uid: u32_(20),
             gid: u32_(24),
-            flags: flags & 0xFFFF,
+            flags: flags & HAS,
         })
     }
 }
@@ -115,31 +128,119 @@ fn place() -> *mut u64 {
     unsafe { &raw mut (*common::bus()).permissions }
 }
 
-fn table() -> &'static mut Vector {
-    let p = place();
-    // SAFETY: header field; zero means "not created yet". With the lock held.
+/// The table: a block of the bus with this and then the places, a power of two of them. A file is
+/// looked for from the place its record number falls on, so that nothing moves when one comes or
+/// goes, however many there are. Up to three quarters are taken.
+#[repr(C)]
+struct Head {
+    places: u64,
+    taken: u64,
+}
+// With what tells a place that is taken, and where a file is looked for.
+shared!(Head { places, taken } TAKEN, DISK, NUMBER, SPREAD);
+
+/// The table, None if nobody defined anything. With the lock held.
+fn table() -> Option<(&'static mut Head, &'static mut [Reg])> {
+    // SAFETY: header field; a block made by `room`. With the lock held.
     unsafe {
-        if *p == 0 {
-            *p = common::sure(|| common::allocate_of::<Vector>(common::bus_base()));
-        }
-        &mut *(*p as *mut Vector)
+        let at = *place();
+        (at != 0).then(|| table_at(at, (*(at as *const Head)).places))
     }
 }
 
-fn regs() -> &'static mut [Reg] {
-    // SAFETY: the vector holds `Reg`. With the lock held.
-    unsafe { table().slice::<Reg>() }
+/// # Safety
+/// `at` is a block of the size `places` take, zeroed or filled by `room`, and the lock is held.
+unsafe fn table_at(at: u64, places: u64) -> (&'static mut Head, &'static mut [Reg]) {
+    // SAFETY: of the caller; `Reg` is only integers.
+    unsafe {
+        let head = &mut *(at as *mut Head);
+        head.places = places;
+        let first = std::ptr::from_mut(head).add(1).cast::<Reg>();
+        (head, std::slice::from_raw_parts_mut(first, places as usize))
+    }
 }
 
-/// Puts the record in the table, replacing the one with the same key. With the lock held.
-fn put(r: Reg) {
-    match regs().binary_search_by_key(&r.key(), Reg::key) {
-        Ok(i) => regs()[i] = r,
-        Err(i) => {
-            common::sure(|| table().insert(i, r));
+/// What the block has after its head, in bytes.
+fn after(places: u64) -> usize {
+    places as usize * size_of::<Reg>()
+}
+
+/// Makes `more` files fit. With the lock held.
+fn room(more: usize) {
+    let (places, taken) = table().map_or((0, 0), |(h, _)| (h.places, h.taken));
+    let need = taken + more as u64;
+    if need * 4 <= places * 3 {
+        return;
+    }
+    let new = (need * 4 / 3 + 1).next_power_of_two().max(256);
+    let at = common::sure(|| common::allocate_with::<Head>(common::bus_base(), after(new)));
+    // SAFETY: the block just made, with this layout. With the lock held.
+    let (head, regs) = unsafe { table_at(at, new) };
+    for r in table().iter().flat_map(|(_, regs)| regs.iter()) {
+        if r.flags & TAKEN != 0 {
+            let i = look(regs, r.id, 0).0;
+            regs[i.unwrap_or_else(|free| free)] = *r;
+            head.taken += 1;
         }
     }
+    // Seen only when all is in it: this process may be killed at any moment.
+    // SAFETY: header field. With the lock held.
+    let before = unsafe { std::mem::replace(&mut *place(), at) };
+    common::release_with::<Head>(before, after(places));
+}
+
+/// Where the file `id` is, or the free place for it; and where an earlier file of `disk` with the
+/// same record number is, which was deleted then: a record holds one file at a time.
+fn look(regs: &[Reg], id: u64, disk: u32) -> (Result<usize, usize>, Option<usize>) {
+    let all = regs.len() - 1;
+    let mut i = ((id & NUMBER).wrapping_mul(SPREAD) >> 32) as usize & all;
+    let mut other = None;
+    loop {
+        let r = &regs[i];
+        if r.flags & TAKEN == 0 {
+            return (Err(i), other);
+        }
+        if r.id == id {
+            return (Ok(i), other);
+        }
+        if disk != 0 && r.flags >> DISK == disk && (r.id ^ id) & NUMBER == 0 {
+            other = Some(i);
+        }
+        i = (i + 1) & all;
+    }
+}
+
+/// Puts the record of a file of `disk` in the table, in the place of the one it had. With `old`,
+/// from a log, only if the table does not know better. With the lock held.
+fn put(r: Reg, disk: u32, old: bool) {
+    room(1);
+    let (head, regs) = table().expect("there is room");
+    let i = match look(regs, r.id, disk) {
+        (Ok(_), _) if old => return,
+        (Ok(i), _) => i,
+        // The times it was used go around.
+        (Err(_), Some(i))
+            if old && ((r.id >> 48) as u16).wrapping_sub((regs[i].id >> 48) as u16) > 1 << 15 =>
+        {
+            return;
+        }
+        (Err(_), Some(i)) => i,
+        (Err(i), None) => {
+            head.taken += 1;
+            i
+        }
+    };
+    regs[i] = Reg {
+        flags: r.flags & HAS | TAKEN | disk << DISK,
+        ..r
+    };
     given().fetch_add(1, SeqCst);
+}
+
+/// What the table knows of the file `id`. With the lock held.
+fn known(id: u64) -> Option<Reg> {
+    let (_, regs) = table()?;
+    look(regs, id, 0).0.ok().map(|i| regs[i])
 }
 
 fn given() -> &'static AtomicU64 {
@@ -177,7 +278,7 @@ shared!(Creations {
 });
 
 /// What is kept in the common memory.
-pub const KEPT: &[u64] = shapes!(Reg);
+pub const KEPT: &[u64] = shapes!(Head, Reg);
 
 fn creations() -> &'static Creations {
     // SAFETY: field of the shared block, mapped for good; only atomics.
@@ -310,8 +411,7 @@ pub fn query(id: u64) -> Option<Reg> {
         return None;
     }
     let _t = lock();
-    let r = regs();
-    r.binary_search_by_key(&id, Reg::key).ok().map(|i| r[i])
+    known(id)
 }
 
 struct Root {
@@ -321,9 +421,20 @@ struct Root {
     stream: PathBuf,
     /// Append handle, belonging to this process (the handle is not valid in another process).
     file: Option<(u32, Option<File>)>,
+    /// The disk it is on, as in [`Reg::flags`]. A link made on the Windows side does not take the
+    /// guest out of it, so all that is recorded in its log is there.
+    disk: u32,
 }
 
 static ROOTS: Mutex<Vec<Root>> = Mutex::new(Vec::new());
+
+/// The root that records what happens to `path`: the one with the longest prefix that has it.
+fn root_of<'a>(roots: &'a mut [Root], path: &Path) -> Option<&'a mut Root> {
+    roots
+        .iter_mut()
+        .filter(|r| path.starts_with(&r.prefix))
+        .max_by_key(|r| r.prefix.components().count())
+}
 
 fn open_log(stream: &Path) -> Option<File> {
     OpenOptions::new()
@@ -334,60 +445,62 @@ fn open_log(stream: &Path) -> Option<File> {
         .ok()
 }
 
-/// The records of a log that still count, in key order: the last one of each file. With
-/// `numbered`, an identity is a record number (low 48 bits) and the times that record was used: it
-/// holds one file at a time, so a later record with the same number tells that the earlier file
-/// was deleted. Without it those of deleted files would pile up for as long as the volume lives.
+/// The records of a log that still count, in its order: the last one of each file. With
+/// `numbered`, a record number holds one file at a time, so a later record with the same number
+/// tells that the earlier file was deleted.
 fn live(log: &[u8], numbered: bool) -> Vec<Reg> {
-    let file = |r: &Reg| {
-        if numbered {
-            r.id & 0xFFFF_FFFF_FFFF
-        } else {
-            r.id
-        }
-    };
+    let mut seen = HashSet::new();
     let mut all: Vec<Reg> = log
         .as_chunks::<SIZE>()
         .0
         .iter()
+        .rev()
         .filter_map(|c| Reg::from_bytes(c))
+        .filter(|r| seen.insert(if numbered { r.id & NUMBER } else { r.id }))
         .collect();
-    // The sort is stable: after the reversal the latest of each file comes first and stays.
     all.reverse();
-    all.sort_by_key(file);
-    all.dedup_by_key(|r| file(r));
-    all.sort_unstable_by_key(Reg::key);
     all
 }
 
-/// Whether the file system of `dir` numbers files as NTFS does.
-fn numbers_records(dir: &Path) -> bool {
-    let Ok(f) = OpenOptions::new()
-        .access_mode(0)
-        .custom_flags(BACKUP_SEMANTICS)
-        .open(dir)
-    else {
-        return false;
+/// Which local disk `f` is on, if its file system numbers files as NTFS does; 0 otherwise.
+fn disk_of(f: &File) -> u32 {
+    let ask = |class, info: &mut [u32]| {
+        // SAFETY: the structure is only integers.
+        let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        // SAFETY: valid handle; the output has the length given.
+        let status = unsafe {
+            NtQueryVolumeInformationFile(
+                f.as_raw_handle() as HANDLE,
+                &mut io,
+                info.as_mut_ptr().cast(),
+                size_of_val(info) as u32,
+                class,
+            )
+        };
+        // The name of a volume may not fit: what comes before it is there.
+        status >= 0 || status == STATUS_BUFFER_OVERFLOW
     };
-    // FILE_FS_ATTRIBUTE_INFORMATION: attributes, longest name, length of the name, name.
-    let mut info = [0u32; 3 + 16];
-    // SAFETY: the structure is only integers.
-    let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: valid handle; the output has the length given.
-    let status = unsafe {
-        NtQueryVolumeInformationFile(
-            f.as_raw_handle() as HANDLE,
-            &mut io,
-            info.as_mut_ptr().cast(),
-            size_of_val(&info) as u32,
-            FILE_FS_ATTRIBUTE_INFORMATION,
-        )
-    };
+    // Attributes, longest name, length of the name, name.
+    let mut system = [0u32; 3 + 16];
+    // Type and characteristics. A server may say NTFS and number its files in another way.
+    let mut device = [0u32; 2];
+    // Creation time (2), serial number, and more.
+    let mut volume = [0u32; 6 + 32];
     let ntfs = [
         u32::from_le_bytes(*b"N\0T\0"),
         u32::from_le_bytes(*b"F\0S\0"),
     ];
-    status >= 0 && info[2] == 8 && info[3..5] == ntfs
+    if ask(FILE_FS_ATTRIBUTE_INFORMATION, &mut system)
+        && system[2] == 8
+        && system[3..5] == ntfs
+        && ask(FILE_FS_DEVICE_INFORMATION, &mut device)
+        && device[1] & FILE_REMOTE_DEVICE == 0
+        && ask(FILE_FS_VOLUME_INFORMATION, &mut volume)
+    {
+        ((volume[2] ^ volume[2] >> 28) & (u32::MAX >> DISK)).max(1)
+    } else {
+        0
+    }
 }
 
 /// Registers a guest root and loads its log into the table.
@@ -398,6 +511,12 @@ pub fn register_root(dir: &Path) {
     let mut stream = abs.into_os_string();
     stream.push(STREAM);
     let stream = PathBuf::from(stream);
+    let here = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(dir)
+        .ok();
+    let disk = here.as_ref().map_or(0, disk_of);
     {
         let mut rs = ROOTS.lock().expect("roots");
         if rs.iter().any(|r| r.prefix == dir) {
@@ -407,23 +526,27 @@ pub fn register_root(dir: &Path) {
             prefix: dir.to_path_buf(),
             stream: stream.clone(),
             file: None,
+            disk,
         });
     }
-    let mut bytes = Vec::new();
+    let mut log = Vec::new();
     if let Ok(mut f) = OpenOptions::new()
         .read(true)
         .custom_flags(BACKUP_SEMANTICS)
         .open(&stream)
     {
-        let _ = f.read_to_end(&mut bytes);
+        let _ = f.read_to_end(&mut log);
     }
-    let read = bytes.len() / SIZE;
-    let live = live(&bytes, crate::hostfs::own(dir) && numbers_records(dir));
-    let _t = lock();
-    for &r in &live {
-        put(r);
+    let live = live(&log, crate::hostfs::own(dir) && disk != 0);
+    // The lock is of every container: they do not wait for the whole of a long log.
+    for some in live.chunks(1024) {
+        let _t = lock();
+        for &r in some {
+            put(r, disk, true);
+        }
     }
     // Too many stale records in the log: rewrite with only those that still count.
+    let read = log.len() / SIZE;
     if read > 4096 && read > 4 * live.len() {
         let new: Vec<u8> = live.iter().flat_map(Reg::encode).collect();
         if let Ok(mut f) = OpenOptions::new()
@@ -440,18 +563,16 @@ pub fn register_root(dir: &Path) {
 /// Sets mode, owner and/or group of file `path` (with identity `id`): updates the
 /// table and appends the record to the log of the root that contains the path.
 pub fn define(path: &Path, id: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>) {
+    let disk = root_of(&mut ROOTS.lock().expect("roots"), path).map_or(0, |r| r.disk);
     let reg = {
         let _t = lock();
-        let mut r = match regs().binary_search_by_key(&id, Reg::key) {
-            Ok(i) => regs()[i],
-            Err(_) => Reg {
-                id,
-                mode: 0,
-                uid: 0,
-                gid: 0,
-                flags: 0,
-            },
-        };
+        let mut r = known(id).unwrap_or(Reg {
+            id,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            flags: 0,
+        });
         if let Some(m) = mode {
             (r.mode, r.flags) = (m, r.flags | HAS_MODE);
         }
@@ -461,16 +582,11 @@ pub fn define(path: &Path, id: u64, mode: Option<u32>, uid: Option<u32>, gid: Op
         if let Some(g) = gid {
             (r.gid, r.flags) = (g, r.flags | HAS_GID);
         }
-        put(r);
+        put(r, disk, false);
         r
     };
     let mut rs = ROOTS.lock().expect("roots");
-    // The root with the longest prefix that contains the path.
-    let Some(root) = rs
-        .iter_mut()
-        .filter(|r| path.starts_with(&r.prefix))
-        .max_by_key(|r| r.prefix.components().count())
-    else {
+    let Some(root) = root_of(&mut rs, path) else {
         return;
     };
     let self_pid = std::process::id();
@@ -501,28 +617,85 @@ mod tests {
         assert_eq!(Reg::from_bytes(&bad), None);
     }
 
-    #[test]
-    fn a_reused_file_record_drops_the_deleted_file() {
-        let reg = |id, mode| Reg {
+    fn reg(id: u64, mode: u32) -> Reg {
+        Reg {
             id,
             mode,
             uid: 0,
             gid: 0,
             flags: HAS_MODE,
-        };
+        }
+    }
+
+    fn bytes(log: &[Reg]) -> Vec<u8> {
+        log.iter().flat_map(Reg::encode).collect()
+    }
+
+    #[test]
+    fn a_reused_file_record_drops_the_deleted_file() {
         let old = (1 << 48) | 40;
         let new = (2 << 48) | 40;
         let other = (1 << 48) | 41;
-        let log: Vec<u8> = [reg(old, 1), reg(other, 2), reg(new, 3), reg(other, 4)]
-            .iter()
-            .flat_map(Reg::encode)
-            .collect();
-        assert_eq!(live(&log, true), [reg(other, 4), reg(new, 3)]);
-        assert_eq!(live(&log, false), [reg(old, 1), reg(other, 4), reg(new, 3)]);
+        let log = bytes(&[reg(old, 1), reg(other, 2), reg(new, 3), reg(other, 4)]);
+        assert_eq!(live(&log, true), [reg(new, 3), reg(other, 4)]);
+        assert_eq!(live(&log, false), [reg(old, 1), reg(new, 3), reg(other, 4)]);
+    }
+
+    /// The modes in the table; the files of one test have record numbers of their own.
+    fn mode(id: u64) -> Option<u32> {
+        query(id).map(|r| r.mode)
+    }
+
+    #[test]
+    fn the_table_holds_one_file_of_each_record() {
+        let at = |times: u64| times << 48 | 0x7001_0000_0000;
+        let put = |r, disk, old| {
+            let _t = lock();
+            put(r, disk, old);
+        };
+        put(reg(at(5), 1), 9, false);
+        put(reg(at(6), 2), 9, false);
+        assert_eq!([mode(at(5)), mode(at(6))], [None, Some(2)]);
+        // The same number on another disk is another file.
+        put(reg(at(4), 3), 8, false);
+        put(reg(at(3), 4), 0, false);
+        assert_eq!(
+            [mode(at(6)), mode(at(4)), mode(at(3))],
+            [Some(2), Some(3), Some(4)]
+        );
+        // A log does not take back what was done since, nor bring a deleted file back.
+        put(reg(at(6), 5), 9, true);
+        put(reg(at(2), 5), 9, true);
+        assert_eq!([mode(at(6)), mode(at(2))], [Some(2), None]);
+        // But it may tell of a later file.
+        put(reg(at(7), 6), 9, true);
+        assert_eq!([mode(at(6)), mode(at(7))], [None, Some(6)]);
+    }
+
+    #[test]
+    fn a_new_file_costs_the_same_among_many() {
+        const N: u64 = 200_000;
+        // In no order, as the logs of two folders of one disk.
+        let id = |i: u64| 1 << 48 | 0x7002_0000_0000 | (i * 7919 % N);
+        let since = Instant::now();
+        for i in 0..N {
+            let _t = lock();
+            put(reg(id(i), i as u32), 7, false);
+        }
+        let took = since.elapsed();
+        assert!((0..N).all(|i| mode(id(i)) == Some(i as u32)));
+        // In order, each one moved a megabyte or two of the others.
+        assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    fn open_folder(dir: &Path) -> File {
+        let mut how = OpenOptions::new();
+        how.access_mode(0).custom_flags(BACKUP_SEMANTICS);
+        how.open(dir).expect("folder")
     }
 
     #[test]
     fn the_project_folder_is_on_a_file_system_that_numbers_records() {
-        assert!(numbers_records(Path::new(".")));
+        assert_ne!(disk_of(&open_folder(Path::new("."))), 0);
     }
 }
