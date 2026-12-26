@@ -81,6 +81,8 @@ impl From<String> for Failure {
         } else if low.contains("already")
             || low.contains("is not running")
             || low.contains("is running")
+            || low.contains("is restarting")
+            || low.contains("cannot join network of")
             || low.contains("is in use")
             || low.contains("being used")
         {

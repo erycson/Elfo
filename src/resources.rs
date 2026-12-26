@@ -1926,13 +1926,20 @@ fn publish_running() {
         };
         // A container that joined another has that other's network.
         let owner = crate::netns::owner(name);
-        if !c::spec(&owner).contains_key("networks") {
+        // The network it joined went with the run of the container that had it.
+        let detached = f
+            .get(crate::netns::RUN_FIELD)
+            .is_some_and(|run| crate::netns::run_of(&owner).as_ref() != Some(run));
+        let text: String = if detached {
+            format!("!\t{}\n", crate::files::etc::DETACHED)
+        } else if c::spec(&owner).contains_key("networks") {
+            hosts_of(&owner, &peers)
+                .iter()
+                .map(|(h, ip)| format!("{ip}\t{h}\n"))
+                .collect()
+        } else {
             continue;
-        }
-        let text: String = hosts_of(&owner, &peers)
-            .iter()
-            .map(|(h, ip)| format!("{ip}\t{h}\n"))
-            .collect();
+        };
         let Some(ctl) = f.get("ctl_dir") else {
             continue;
         };

@@ -270,9 +270,8 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                     "none" | "host" | "bridge" | "default" => {
                         svc.insert("network_mode".into(), json!(n));
                     }
-                    "container:" => {
-                        return Err("invalid container format container:<name|id>".into());
-                    }
+                    // No container has an empty name.
+                    "container:" => return Err("No such container: ".into()),
                     _ if crate::netns::target_of(&n).is_some() => {
                         svc.insert("network_mode".into(), json!(n));
                     }
@@ -538,8 +537,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
         }
         if !aliases.is_empty() {
             return Err(
-                "network-scoped alias is supported only for containers in user defined networks"
-                    .into(),
+                "network-scoped aliases are only supported for user-defined networks".into(),
             );
         }
         if user_ip {

@@ -78,8 +78,12 @@ All notable changes to this project are written here. The format follows
   Compose's `network_mode` accepted: the container joins the network of `x`, which has to be running, `inspect`
   shows `container:<id>`, and the options Docker refuses with it are refused with its messages. A program of the
   joined container is reached on the ports that `x` publishes.
+- Containers of one network namespace (also with Compose's `network_mode`) have the same `/etc/hosts`,
+  `/etc/hostname` and `/etc/resolv.conf`, a port that one listens on is taken in the others (`EADDRINUSE`), and one
+  whose target stopped or started again keeps only its loopback until it is started again, as with Docker.
 - `exec` and the health check no longer lose their output when the first process of the container has closed its
   standard input, as `nc -lk -e` does, and no longer receive the other files it has open.
+- A file mounted by itself in memory shared between containers is refused to `rm` with `EBUSY`, not `EISDIR`.
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
   were always 0.
 - A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an

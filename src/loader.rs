@@ -261,6 +261,9 @@ fn default_nic(m: &Manifest) -> crate::ports::Nic {
 /// The hostname the container gets when none is given (set by the parent process).
 pub const VAR_HOSTNAME: &str = "ELFO_HOSTNAME";
 
+/// The id of the container whose network this one has (set by the parent process).
+pub const VAR_NETNS_OWNER: &str = "ELFO_NETNS_OWNER";
+
 /// Runs an image (step 7): the rootfs layer lives in RAM and the volumes point to the
 /// host. `extra` replaces the manifest's `cmd`. Only returns on error.
 pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallible, String> {
@@ -273,7 +276,14 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     crate::limits::init(&m.limits);
     crate::limits::publish_to_oom_killer();
     files::share_ipc();
-    files::share_volumes(&m.shared_tmpfs, &m.nfs)?;
+    // The id of the container whose network this one has, its own unless it joined another.
+    let mut shared = m.shared_tmpfs.clone();
+    let mut joined = false;
+    if let Ok(owner) = std::env::var(VAR_NETNS_OWNER) {
+        joined = std::env::var(VAR_HOSTNAME).is_ok_and(|own| own != owner);
+        shared.extend(files::etc::shared_files(&owner)?);
+    }
+    files::share_volumes(&shared, &m.nfs)?;
     let container = crate::status::current_id().and_then(|id| crate::status::field(id, "name"));
     let rules = container
         .as_deref()
@@ -315,7 +325,7 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         // Not on a network of the engine: the interface Docker's default bridge would give.
         crate::ports::set_nics(vec![default_nic(m)]);
     }
-    files::etc::install(m.network == crate::compose::Network::Host)?;
+    files::etc::install(m.network == crate::compose::Network::Host, joined)?;
     files::socket::table::keep();
     if m.init {
         let cmd = std::iter::once("/sbin/docker-init".to_string())

@@ -1303,6 +1303,10 @@ impl Image {
         // What else the container runtime puts in /dev, whatever the image has.
         files::seed("/dev/mqueue", S_IFDIR | 0o1777, 0, 0, &[], None)?;
         files::seed("/dev/pts", S_IFDIR | 0o755, 0, 0, &[], None)?;
+        // Where the runtime's files go (see `files::etc`).
+        if !files::present("/etc") {
+            files::seed("/etc", S_IFDIR | 0o755, 0, 0, &[], None)?;
+        }
         // `<(...)` of bash opens /dev/fd/N.
         for (name, target) in [
             ("/dev/core", "/proc/kcore"),

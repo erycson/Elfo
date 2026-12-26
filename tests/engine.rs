@@ -3076,6 +3076,17 @@ fn network_of_another_container() {
     let answer = fetched(port);
     assert!(answer.contains("joined"), "{answer:?}");
 
+    // /etc/hosts, /etc/hostname and /etc/resolv.conf are the same files in both.
+    for (writer, reader) in [("elfonc-b", "elfonc-t"), ("elfonc-t", "elfonc-b")] {
+        let write =
+            format!("for f in hosts hostname resolv.conf; do echo '# {writer}' >> /etc/$f; done");
+        ok(&["exec", writer, "/bin/busybox", "sh", "-c", &write]);
+        for file in ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"] {
+            let read = ok(&["exec", reader, "/bin/busybox", "cat", file]);
+            assert!(read.contains(&format!("# {writer}\n")), "{file}: {read}");
+        }
+    }
+
     // One that joins a joined container is in the same namespace.
     let got = ok(&[
         "run",
@@ -3090,6 +3101,59 @@ fn network_of_another_container() {
         &get("127.0.0.1", 7000),
     ]);
     assert_eq!(got, "target\n");
+
+    // A port that one of them listens on is taken in the others, on any address of theirs.
+    for taken in ["0.0.0.0 -p 7000", "127.0.0.1 -p 7000"] {
+        let bind = format!("/bin/busybox timeout -k 5 20 /bin/busybox nc -l -s {taken}");
+        let o = elfo(
+            &home,
+            &["exec", "elfonc-b", "/bin/busybox", "sh", "-c", &bind],
+        );
+        assert!(!o.status.success(), "{taken}: {}", describe(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("in use"),
+            "{taken}: {}",
+            describe(&o)
+        );
+    }
+    for taken in ["0.0.0.0 -p 8000", "127.0.0.1 -p 8000"] {
+        let bind = format!("/bin/busybox timeout -k 5 20 /bin/busybox nc -l -s {taken}");
+        let o = elfo(
+            &home,
+            &["exec", "elfonc-t", "/bin/busybox", "sh", "-c", &bind],
+        );
+        assert!(!o.status.success(), "{taken}: {}", describe(&o));
+    }
+
+    // The target starts again in a network of its own: who joined the one before is left with
+    // the loopback, until it too starts again.
+    let addresses = || ok(&["exec", "elfonc-b", "/bin/busybox", "ip", "addr"]);
+    let outside = |all: &str| {
+        all.lines()
+            .any(|l| l.contains("inet ") && !l.contains("127."))
+    };
+    assert!(outside(&addresses()));
+    ok(&["restart", "-t", "1", "elfonc-t"]);
+    let alone = until(
+        &home,
+        &["exec", "elfonc-b", "/bin/busybox", "ip", "addr"],
+        |o| !outside(&text(o)),
+    );
+    assert!(!outside(&text(&alone)), "{}", describe(&alone));
+    let gone = "/bin/busybox nc -w 2 127.0.0.1 7000 </dev/null; echo end";
+    let said = ok(&["exec", "elfonc-b", "/bin/busybox", "sh", "-c", gone]);
+    assert_eq!(said, "end\n");
+    ok(&["restart", "-t", "1", "elfonc-b"]);
+    assert!(outside(&addresses()));
+    let said = ok(&[
+        "exec",
+        "elfonc-b",
+        "/bin/busybox",
+        "sh",
+        "-c",
+        &get("127.0.0.1", 7000),
+    ]);
+    assert_eq!(said, "target\n");
 
     for name in ["elfonc-t", "elfonc-b"] {
         let mode = ok(&["inspect", "-f", "{{.HostConfig.NetworkMode}}", name]);
@@ -3175,7 +3239,7 @@ fn network_of_another_container_refusals() {
     told(&["create", joined, "bb"], "No such container: elfonc-s");
     told(
         &["create", "--network=container:", "bb"],
-        "invalid container format container:<name|id>",
+        "No such container: ",
     );
     ok(&["create", "--name", "elfonc-s", "bb", "true"]);
     let id = ok(&["inspect", "-f", "{{.Id}}", "elfonc-s"]);
@@ -3209,7 +3273,7 @@ fn network_of_another_container_refusals() {
         ),
         (
             "--network-alias=x",
-            "network-scoped alias is supported only",
+            "network-scoped aliases are only supported for user-defined networks",
         ),
         (
             "--ip=172.17.0.9",

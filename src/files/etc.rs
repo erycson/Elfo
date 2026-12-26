@@ -69,6 +69,10 @@ struct Extra {
 /// Replaces the names of the container's network peers (`/etc/hosts` shows them from now on).
 /// The `@` entries are the container's own interfaces.
 pub fn set_peers(peers: Vec<(String, String)>) {
+    if peers.iter().any(|(h, _)| h == DETACHED) {
+        crate::ports::detach();
+        return;
+    }
     let (own, peers): (Vec<_>, Vec<_>) = peers.into_iter().partition(|(h, _)| h.starts_with('@'));
     if !own.is_empty() {
         crate::ports::set_nics(
@@ -97,6 +101,9 @@ pub fn set_peers(peers: Vec<(String, String)>) {
     }
     x.written = Some(lines);
 }
+
+/// The entry of the peers file that says the network this container joined is gone.
+pub const DETACHED: &str = "%detached";
 
 /// What Docker writes after the fixed lines: the links of the default bridge (`!` entries of
 /// the peers) and one line for each address of the container. Other containers are not listed:
@@ -153,7 +160,30 @@ fn fixed_lines(x: &Extra, host_network: bool) -> String {
     t
 }
 
-pub fn install(host_network: bool) -> Result<(), String> {
+/// The files the runtime writes, which the containers of one network namespace have in common.
+const SHARED: [&str; 3] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"];
+
+/// What `share_volumes` is to mount for the container to have the [`SHARED`] files of `owner`,
+/// the id of the container whose network it has: each one in memory the others mount too, so a
+/// write in one is seen in all. Before the volumes are mounted, and not for a file that a volume
+/// of the user is over.
+pub fn shared_files(owner: &str) -> Result<Vec<(String, String, bool)>, String> {
+    let mut shared = Vec::new();
+    for path in SHARED {
+        // Where the mount goes, and what the memory starts with when nobody has it yet.
+        super::mount_file(path, b"")?;
+        if super::own_file(path).is_some() {
+            shared.push((path.to_string(), format!("\u{1}{owner}{path}"), false));
+        }
+    }
+    Ok(shared)
+}
+
+/// `joined` is a container in the network of another, which wrote the files already.
+pub fn install(host_network: bool, joined: bool) -> Result<(), String> {
+    if joined {
+        return Ok(());
+    }
     let (hosts, hostname) = {
         let mut g = EXTRA.lock().expect("etc");
         let Some(x) = g.as_mut() else {
@@ -175,7 +205,12 @@ pub fn install(host_network: bool) -> Result<(), String> {
         ("/etc/hostname", format!("{name}\n").into_bytes()),
         ("/etc/resolv.conf", resolv()),
     ] {
-        super::mount_file(path, &data)?;
+        // In place where the file is shared: its memory is the others' too.
+        if super::own_file(path).is_some() {
+            super::replace_contents(path, &data);
+        } else {
+            super::mount_file(path, &data)?;
+        }
     }
     Ok(())
 }

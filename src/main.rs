@@ -587,9 +587,27 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             ports::forget(&ports::project_key(&c.project), c.service_index);
         }
     }
+    let netns_owner = status::current_id()
+        .and_then(|id| status::get(id, "name").map(|n| (id, n)))
+        .and_then(|(id, name)| {
+            let owner = netns::owner(&name);
+            // The host's network stays when the container that was joined goes.
+            let host = compose
+                .as_ref()
+                .is_some_and(|c| c.network == compose::Network::Host);
+            if owner != name && !host {
+                let run = netns::run_of(&owner).unwrap_or_default();
+                status::set(id, netns::RUN_FIELD, &run);
+            }
+            containers::read(&owner).remove("id")
+        });
     // The manifest limits apply through the Job Object.
     // SAFETY: there is still only one thread, before any loader work.
     unsafe {
+        match netns_owner {
+            Some(id) => env::set_var(loader::VAR_NETNS_OWNER, id),
+            None => env::remove_var(loader::VAR_NETNS_OWNER),
+        }
         match short_id {
             Some(short) => env::set_var(loader::VAR_HOSTNAME, short),
             None => env::remove_var(loader::VAR_HOSTNAME),

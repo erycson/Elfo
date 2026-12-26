@@ -855,6 +855,10 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
             }
             apart(|t| {
                 if let Some(key) = ram_key(t, g) {
+                    // The mount of one file is not a folder.
+                    if Space::is_mount(&key) && matches!(t.ram.get(&key), Some(RamEntry::File(_))) {
+                        return Err(if dir { -ENOTDIR } else { -EBUSY });
+                    }
                     if t.tmpfs.contains(&key) || Space::is_mount(&key) {
                         return Err(if dir { -EBUSY } else { -EISDIR });
                     }

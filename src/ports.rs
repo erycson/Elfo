@@ -279,6 +279,10 @@ fn sctp() -> bool {
 /// Publishes that this service's guest port `guest` is the host port `real`, to the others or,
 /// for a `private` one, to the containers of its namespace.
 fn publish(guest: u16, real: u16, udp: bool, private: bool) {
+    // The number in the shared table is now of who started again.
+    if detached() {
+        return;
+    }
     let guard = NETWORK.lock().expect("ports");
     let Some(n) = guard.as_ref() else { return };
     // A server's port is nobody's source port.
@@ -314,6 +318,9 @@ fn table_key(service: u32, guest: u16, udp: bool) -> u32 {
 
 /// Host port of service `service`'s guest port, if it is listening.
 fn lookup(service: u32, guest: u16, udp: bool) -> Option<u16> {
+    if detached() {
+        return None;
+    }
     let guard = NETWORK.lock().expect("ports");
     let n = guard.as_ref()?;
     listening(entries(n), table_key(service, guest, udp))
@@ -331,13 +338,51 @@ fn listening(table: &[Entry], key: u32) -> Option<u16> {
 /// Host port of what listens on `guest` in this container's network namespace, in whichever of
 /// its containers.
 fn in_namespace(guest: u16, udp: bool) -> Option<u16> {
-    if HOST.load(Relaxed) {
+    if HOST.load(Relaxed) || detached() {
         return None;
     }
     let guard = NETWORK.lock().expect("ports");
     let n = guard.as_ref()?;
     let key = table_key(n.service, guest, udp);
     listening(local_entries(n), key).or_else(|| listening(entries(n), key))
+}
+
+/// Whether another container of this network namespace holds guest port `guest`: Linux refuses
+/// it to a second socket, on the loopback or on any address. The host ports behind them differ,
+/// so Windows would not. An entry stays after its socket closes: only one still bound counts.
+pub fn held_elsewhere(guest: u16, udp: bool) -> bool {
+    if HOST.load(Relaxed) || detached() {
+        return false;
+    }
+    let theirs: Vec<u16> = {
+        let guard = NETWORK.lock().expect("ports");
+        let Some(n) = guard.as_ref() else {
+            return false;
+        };
+        let key = table_key(n.service, guest, udp);
+        [local_entries(n), entries(n)]
+            .into_iter()
+            .filter_map(|table| listening(table, key))
+            .collect()
+    };
+    // What this container had there itself, Windows answers for.
+    let own = real_known(guest, udp);
+    theirs
+        .into_iter()
+        .filter(|&real| own != Some(real))
+        .any(|real| bound(real, udp))
+}
+
+/// Whether a socket has the host port `real`, on a loopback address or on every address.
+fn bound(real: u16, udp: bool) -> bool {
+    ["0.0.0.0", "127.0.0.1", "::1"].into_iter().any(|ip| {
+        let tried = if udp {
+            std::net::UdpSocket::bind((ip, real)).map(drop)
+        } else {
+            std::net::TcpListener::bind((ip, real)).map(drop)
+        };
+        tried.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 /// The container and guest port that listen on the host port `real`.
@@ -514,8 +559,8 @@ pub fn route(h: &mut [u8], udp: bool) -> Result<Route, i64> {
     let gateway = nics.iter().any(|n| {
         n.gw4.is_some_and(|g| IpAddr::V4(g) == ip) || n.gw6.is_some_and(|g| IpAddr::V6(g) == ip)
     }) || ip == IpAddr::V4(HOST_GATEWAY)
-        && (HOST.load(Relaxed) || !CLOSED.load(Relaxed) && !nics.is_empty());
-    if CLOSED.load(Relaxed) {
+        && (HOST.load(Relaxed) || !is_closed() && !nics.is_empty());
+    if is_closed() {
         // An internal network reaches its gateway, and nothing beyond.
         if !gateway {
             return Err(-ENETUNREACH);
@@ -692,6 +737,9 @@ pub fn set_nics(nics: Vec<Nic>) {
 }
 
 pub fn nics() -> Vec<Nic> {
+    if detached() {
+        return Vec::new();
+    }
     NICS.lock().expect("ports").clone()
 }
 
@@ -704,14 +752,26 @@ pub fn isolate() {
 
 /// The network reaches nothing beyond the containers (`none`, `internal`).
 pub fn is_closed() -> bool {
-    CLOSED.load(Relaxed)
+    CLOSED.load(Relaxed) || detached()
 }
 
 pub fn isolated() -> bool {
-    ISOLATED.load(Relaxed)
+    ISOLATED.load(Relaxed) || detached()
 }
 
 static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
+
+/// The container whose network this one joined stopped or started again. As with Docker, this one
+/// stays in the namespace that is left, which has only the loopback, until it is started again.
+/// Every process of the container sees it.
+pub fn detach() {
+    // No listener is on guest port 0: its place in the container's table says this.
+    cell(0, false).store(1, Relaxed);
+}
+
+fn detached() -> bool {
+    tree::port_table().is_some() && cell(0, false).load(Relaxed) != 0
+}
 
 /// Where the host port behind guest port `guest` is kept.
 fn cell(guest: u16, udp: bool) -> &'static AtomicU16 {

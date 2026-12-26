@@ -1786,6 +1786,9 @@ impl Socket {
                     }
                 }
             }
+            if map && crate::ports::held_elsewhere(guest, udp) {
+                return Err(-EADDRINUSE);
+            }
             if map && private {
                 h[2..4].copy_from_slice(&crate::ports::to_bind_private(guest, udp).to_be_bytes());
             } else if map {

@@ -16,10 +16,10 @@ pub fn resolve(mode: &str) -> Result<String, String> {
     let Some(given) = target_of(mode) else {
         return Ok(mode.to_string());
     };
-    if given.is_empty() {
-        return Err("invalid container format container:<name|id>".to_string());
-    }
-    let id = c::resolve(given)
+    // An empty name is no container's, as for the daemon.
+    let id = (!given.is_empty())
+        .then(|| c::resolve(given))
+        .flatten()
         .and_then(|n| c::read(&n).remove("id"))
         .ok_or_else(|| format!("No such container: {given}"))?;
     Ok(format!("container:{id}"))
@@ -87,6 +87,18 @@ pub fn owner(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
+/// The field of a running container with a network of its own: the one it joined at its start.
+pub const RUN_FIELD: &str = "netns_run";
+
+/// What tells one run of the container from the next; None when it is not running.
+pub fn run_of(name: &str) -> Option<String> {
+    let pid = c::running(name)?;
+    if status::get(pid, "died").is_some() {
+        return None;
+    }
+    status::get(pid, "ctl_dir")
+}
+
 /// The mode of the container's file: what `inspect` shows as `HostConfig.NetworkMode`.
 pub fn mode_of(name: &str) -> String {
     let spec = c::spec(name);
@@ -139,6 +151,11 @@ pub fn join(name: &str) -> Result<(), String> {
     let pid = c::running(&target).ok_or_else(|| {
         format!("Error response from daemon: cannot join network of a non running container: {id}")
     })?;
+    if status::get(pid, "died").is_some() {
+        return Err(format!(
+            "container {id} is restarting, wait until the container is running"
+        ));
+    }
     let theirs = status::all_fields(pid);
     if !status::same_processes(pid)
         || !status::same_memory(pid)

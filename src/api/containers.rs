@@ -346,6 +346,32 @@ fn options(body: &Value) -> Result<(Vec<String>, Map<String, Value>), Failure> {
     Ok((args, svc))
 }
 
+/// A container in the network of another has no endpoint of its own to name or to address.
+fn shared_network_endpoints(body: &Value) -> Result<(), Failure> {
+    let mode = body["HostConfig"]["NetworkMode"].as_str().unwrap_or("");
+    if crate::netns::target_of(mode).is_none() {
+        return Ok(());
+    }
+    let endpoints = body["NetworkingConfig"]["EndpointsConfig"].as_object();
+    for e in endpoints.into_iter().flat_map(Map::values) {
+        if !strings(&e["Aliases"]).is_empty() {
+            return Err(Failure(
+                400,
+                "network-scoped alias is supported only for containers in user defined networks"
+                    .into(),
+            ));
+        }
+        let address = |k: &str| e["IPAMConfig"][k].as_str().is_some_and(|s| !s.is_empty());
+        if address("IPv4Address") || address("IPv6Address") {
+            return Err(Failure(
+                400,
+                "user specified IP address is supported on user defined networks only".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn networks(body: &Value, args: &mut Vec<String>) {
     let mode = body["HostConfig"]["NetworkMode"].as_str().unwrap_or("");
     let special = matches!(mode, "" | "default" | "bridge");
@@ -448,6 +474,7 @@ fn create(req: &Request, conn: &mut Connection, s: &Stream) -> Reply {
         .ok_or_else(|| Failure(400, "no image".into()))?;
     // Creating does not download: the client pulls and asks again.
     images::resolve(image).map_err(|_| Failure(404, format!("No such image: {image}")))?;
+    shared_network_endpoints(&body)?;
     let (options, svc) = options(&body)?;
     let mut args = vec!["create".to_string(), "--pull=never".into()];
     let name = req

@@ -965,10 +965,19 @@ fn network_of_another_container_over_the_api() {
     let id = v["Id"].as_str().expect("id").to_string();
     let (status, v) = server.json("POST", "/containers/create?name=elfonc-apij", joined);
     assert_eq!(status, 201, "{v}");
+    let aliased = r#"{"Image":"bb","HostConfig":{"NetworkMode":"container:elfonc-api"},
+        "NetworkingConfig":{"EndpointsConfig":{"x":{"Aliases":["y"]}}}}"#;
+    let (status, v) = server.json("POST", "/containers/create?name=elfonc-apia", aliased);
+    assert_eq!(status, 400, "{v}");
+    assert!(
+        v.to_string()
+            .contains("alias is supported only for containers in user defined"),
+        "{v}"
+    );
     let (status, body) = server.call("POST", "/containers/elfonc-apij/start", b"");
     let said = String::from_utf8_lossy(&body);
     assert!(
-        status >= 400 && said.contains("cannot join network of a non running container"),
+        status == 409 && said.contains("cannot join network of a non running container"),
         "{status} {said}"
     );
     let with_port = r#"{"Image":"bb","HostConfig":{"NetworkMode":"container:elfonc-api",
