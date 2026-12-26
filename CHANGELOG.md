@@ -218,6 +218,7 @@ All notable changes to this project are written here. The format follows
 - What Elfo keeps of the modes and owners in a bind mount no longer grows with every file ever made there: a start that
   finds nobody writing to it drops the files that are gone, also from the records of 0.2.4 and before. One of 22 MB, of
   700,000 files, came down to 41 kB. Such a start may take half a second more for each folder.
+- With `ELFO_SANDBOX=1` a container is recorded with the status its program ended with, and no longer always with 137.
 
 ## [0.2.4] - 2026-12-25
 

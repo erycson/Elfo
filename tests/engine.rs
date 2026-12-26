@@ -3180,6 +3180,9 @@ fn a_foreground_run_is_apart_from_its_client() {
         drop(to);
         let all = (Some(7), "a=one\nb=\n".to_string(), String::new());
         assert_eq!(ran(&other.wait_with_output().expect("wait")), all, "{name}");
+        // The record says how the program ended, whatever process keeps it.
+        let o = elfo(&home, &["wait", &name]);
+        assert_eq!(text(&o), "7\n", "{name}: {}", describe(&o));
     }
 }
 

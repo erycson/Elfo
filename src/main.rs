@@ -264,10 +264,14 @@ fn main() {
     }
     if sandbox::request() {
         match sandbox::run_child() {
-            Ok(code) => exit(code as i32),
+            Ok(code) => {
+                // The child is not the one the registry knows, so it leaves the end to this one.
+                status::finish(process::guest_exit_code(code));
+                exit(code as i32)
+            }
             Err(e) => {
                 engine::say(&e);
-                exit(1);
+                exit(start_failed(&e));
             }
         }
     }
