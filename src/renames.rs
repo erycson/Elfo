@@ -391,6 +391,32 @@ fn exchange_files(a: &Path, b: &Path, top: &Path) -> io::Result<bool> {
     r
 }
 
+/// The file `a` gets the name `b`, whose file Windows does not let another replace: it does that for
+/// as long as its own kernel has the file, and then still moves it. It goes aside first, so for a
+/// moment nothing has the name. `top`: the top of their volume.
+pub fn replace_aside(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
+    if is_folder(b)? {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    let aside = hidden_name(top, 'e');
+    let journal = Journal::start(ASIDE, [a, b], [&aside])?;
+    let r = insist(|| step(b, &aside, false)).and_then(|()| {
+        point("aside");
+        // Over a file that somebody made there in the meantime, too.
+        insist(|| step(a, b, true)).inspect_err(|_| {
+            if insist(|| step(&aside, b, false)).is_err() {
+                let _ = std::fs::remove_file(&aside);
+            }
+        })
+    });
+    if r.is_ok() {
+        point("named");
+        let _ = insist(|| std::fs::remove_file(&aside));
+    }
+    journal.end();
+    r
+}
+
 /// Ends the process at the step `ELFO_END_IN_EXCHANGE` names, for the tests of [`recover`].
 fn point(step: &str) {
     if std::env::var_os("ELFO_END_IN_EXCHANGE").is_some_and(|at| at == step) {
@@ -402,10 +428,11 @@ fn point(step: &str) {
 pub const JOURNAL: &str = ".elfo~j";
 
 /// What a journal says is being done: a move of a folder with files open in it, an exchange by
-/// three renames, or one of two files by their second names.
+/// three renames, one of two files by their second names, or a file going aside for another.
 const MOVE: &str = "m";
 const THREE: &str = "x";
 const LINKS: &str = "f";
+const ASIDE: &str = "r";
 /// A journal that only says where the other one is.
 const SEE: &str = "@";
 /// A record of something moved out of a folder.
@@ -580,6 +607,14 @@ pub fn recover_journal(at: &Path) -> bool {
                 }
             }
         }
+        ASIDE => {
+            let (b, aside) = (path(2), path(3));
+            if there(&b) {
+                let _ = std::fs::remove_file(&aside);
+            } else {
+                let _ = insist(|| step(&aside, &b, false));
+            }
+        }
         LINKS => {
             let (b, was_a, was_b) = (path(2), path(3), path(4));
             match (there(&was_a), there(&was_b)) {
@@ -732,6 +767,37 @@ mod tests {
         assert_eq!(read(&top.join("in")) + &read(&top.join("a/x")), "bx");
         assert_eq!(left(&top), 0);
         drop(x);
+        std::fs::remove_dir_all(&top).expect("clean");
+    }
+
+    #[test]
+    fn a_file_goes_aside_for_another() {
+        let top = at("aside");
+        let (a, b, aside) = (top.join("a"), top.join("b"), top.join(".elfo~e1"));
+        put(&a, "new");
+        put(&b, "old");
+        let held = File::open(&b).expect("open");
+        replace_aside(&a, &b, &top).expect("replaced");
+        assert_eq!(read(&b), "new");
+        assert!(!a.exists());
+        assert_eq!(left(&top), 0);
+        drop(held);
+        // Its process ended with nothing done, with the file aside, and with the new one named.
+        for (steps, end) in [(0, "old"), (1, "old"), (2, "new")] {
+            put(&a, "new");
+            put(&b, "old");
+            drop(Journal::start(ASIDE, [&a, &b], [&aside]).expect("a journal"));
+            if steps > 0 {
+                step(&b, &aside, false).expect("aside");
+            }
+            if steps > 1 {
+                step(&a, &b, false).expect("named");
+            }
+            assert!(recover_journal(&journal_of(&b).expect("a name")));
+            assert_eq!(read(&b), end, "{steps} steps");
+            assert_eq!(a.exists(), steps < 2, "{steps} steps");
+            assert_eq!(left(&top), 0, "{steps} steps");
+        }
         std::fs::remove_dir_all(&top).expect("clean");
     }
 }

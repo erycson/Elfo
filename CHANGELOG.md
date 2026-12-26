@@ -114,6 +114,10 @@ All notable changes to this project are written here. The format follows
   process, which had just left.
 - A process started while another one ends no longer loses its place in the container now and then: it was given the
   number of its Windows process, a normal end was taken for a kill, and its files in memory could be let go of while open.
+- A file on disk that is being replaced with `rename` is there at every moment for who opens it or asks about it: now and
+  then Windows says for an instant that the name has no file, and the program was told so.
+- `rename` over a file on disk no longer fails with `EACCES` now and then: Windows refuses to replace a file for as long
+  as its own kernel has it, which may last minutes, and then the old file goes aside first.
 
 ## [0.2.4] - 2026-12-25
 

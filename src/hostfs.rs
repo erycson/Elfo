@@ -60,6 +60,7 @@ const OP_FOLDER_NEW: u8 = 30;
 const OP_FOLDER_IN_USE: u8 = 31;
 const OP_FOLDER_IN_USE_NEW: u8 = 32;
 const OP_EXCHANGE: u8 = 33;
+const OP_ASIDE: u8 = 61;
 const OP_RECOVER: u8 = 60;
 const OP_NAME: u8 = 34;
 const OP_SYMBOLIC: u8 = 9;
@@ -1025,6 +1026,14 @@ pub fn exchange(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
     three(OP_EXCHANGE, a, b, top)
 }
 
+/// Renames the file `a` over `b`, which cannot be replaced where it is: see [`renames::replace_aside`].
+pub fn replace_aside(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
+    if !remote() {
+        return renames::replace_aside(a, b, top);
+    }
+    three(OP_ASIDE, a, b, top)
+}
+
 fn three(op: u8, a: &Path, b: &Path, top: &Path) -> io::Result<()> {
     let mut m = Msg::new(op);
     m.path(a);
@@ -1861,16 +1870,16 @@ impl Broker {
                     return Err(io::ErrorKind::NotFound.into());
                 }
             }
-            OP_FOLDER_IN_USE | OP_FOLDER_IN_USE_NEW | OP_EXCHANGE => {
+            OP_FOLDER_IN_USE | OP_FOLDER_IN_USE_NEW | OP_EXCHANGE | OP_ASIDE => {
                 let (a, b, top) = (l.path(), l.path(), l.path());
                 for p in [&a, &b, &top.join("x")] {
                     self.check_real(p)?;
                     self.guard(p, false)?;
                 }
-                if op == OP_EXCHANGE {
-                    renames::exchange(&a, &b, &top)?;
-                } else {
-                    renames::folder_in_use(&a, &b, op == OP_FOLDER_IN_USE, &top)?;
+                match op {
+                    OP_EXCHANGE => renames::exchange(&a, &b, &top)?,
+                    OP_ASIDE => renames::replace_aside(&a, &b, &top)?,
+                    _ => renames::folder_in_use(&a, &b, op == OP_FOLDER_IN_USE, &top)?,
                 }
             }
             OP_SYMBOLIC => {

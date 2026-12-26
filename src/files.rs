@@ -2109,7 +2109,7 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         if sync {
             cache_release(guest)?;
         }
-        match open_disk(&path, flags, perm) {
+        match ops::unless_replaced(&path, || open_disk(&path, flags, perm)) {
             Ok(f) => {
                 let acc = flags & O_ACCMODE;
                 // A write-only handle does not allow reading attributes: then query by path.

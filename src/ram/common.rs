@@ -97,6 +97,8 @@ pub struct Bus {
     pub cuts: AtomicU64,
     /// Who has each [`turn`] (see [`me`]; 0 is free).
     turns: [AtomicU64; TURNS],
+    /// Starts and ends of the renames over a name on disk, by the turn of that name.
+    replaced: [AtomicU64; TURNS],
     /// Odd while names on disk are on their way to another place (see `files::follow`).
     pub swaps: AtomicU64,
 }
@@ -599,6 +601,42 @@ pub fn turn(what: u64) -> Turn {
         }
     }
     Turn(word)
+}
+
+/// A rename over the name `what`, whose turn the caller has: counted now and when this is dropped.
+pub struct Replacing(&'static AtomicU64);
+
+impl Replacing {
+    pub fn start(what: u64) -> Replacing {
+        let count = replaced(what);
+        count.fetch_add(1, Ordering::SeqCst);
+        Replacing(count)
+    }
+}
+
+impl Drop for Replacing {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn replaced(what: u64) -> &'static AtomicU64 {
+    // SAFETY: a field of the bus, only touched atomically.
+    unsafe { &(*bus()).replaced[turn_of(what)] }
+}
+
+/// The count of the renames over the name `what`, for [`replaced_since`].
+pub fn replacements(what: u64) -> u64 {
+    replaced(what).load(Ordering::SeqCst)
+}
+
+/// Whether a rename over the name `what` may have been under way at some moment since the count
+/// was `seen`.
+pub fn replaced_since(what: u64, seen: u64) -> bool {
+    // SAFETY: a field of the bus, only touched atomically.
+    let turn = unsafe { &(*bus()).turns[turn_of(what)] };
+    // Who has the turn gives it up only after counting the end.
+    turn.load(Ordering::SeqCst) != 0 || replacements(what) != seen
 }
 
 fn wait_for_lock(h: &Heap, me: u64) {

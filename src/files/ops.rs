@@ -365,6 +365,32 @@ fn name_turn(path: &std::path::Path) -> common::Turn {
     common::turn(name_number(path))
 }
 
+/// What `ask` finds at `path`, on disk. While a rename gives the name another file, Windows may say
+/// for a moment that nothing has it, or refuse it: then it is asked again after the rename.
+/// Not with a [`name_turn`].
+pub(super) fn unless_replaced<T>(
+    path: &std::path::Path,
+    mut ask: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let name = name_number(path);
+    let mut tries = 0;
+    loop {
+        let seen = common::replacements(name);
+        match ask() {
+            Err(e)
+                if matches!(e.kind(), NotFound | PermissionDenied)
+                    && tries < MOST_TRIES
+                    && common::replaced_since(name, seen) =>
+            {
+                tries += 1;
+                drop(common::turn(name));
+            }
+            r => return r,
+        }
+    }
+}
+
 fn name_number(path: &std::path::Path) -> u64 {
     use std::hash::{Hash, Hasher};
     // The same in every process: `new` has fixed keys.
@@ -647,7 +673,7 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
             return Ok(super::overlay::stat(&n));
         }
         let path = resolve(&t.root, guest)?;
-        match disk::stat(&path) {
+        unless_replaced(&path, || match disk::stat(&path) {
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
                     && crate::hostfs::recover_missing(&path) =>
@@ -655,7 +681,7 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
                 disk::stat(&path)
             }
             r => r,
-        }
+        })
         .map_err(|e| io_errno(&e))
     });
     match r {
@@ -961,7 +987,8 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
             let a = resolve(&t.root, &origin)?;
             let b = resolve(&t.root, &destination)?;
             super::overlay::before_dir(&a)?;
-            let _turn = name_turn(&a);
+            let over = name_number(&b);
+            let _turns = common::turns(name_number(&a), over);
             let sa = disk::stat(&a).map_err(|e| io_errno(&e))?;
             if sa.is_dir() && super::mounted_below(t, &origin) {
                 return Err(-EBUSY);
@@ -986,7 +1013,8 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
             if without_replace {
                 crate::hostfs::rename_new(&a, &b)
             } else {
-                crate::hostfs::rename(&a, &b)
+                let _replacing = common::Replacing::start(over);
+                rename_over(&a, &b, &super::top_of(t, &origin).0)
             }
             .map_err(|e| held_errno(&e, &[&a, &b]))?;
             follow::moved();
@@ -1063,6 +1091,32 @@ fn exchange_disk(t: &Names, a: &str, b: &str) -> Result<(), i64> {
     // Also after a failure, which may have moved one and put it back.
     follow::folder_moved();
     r.map_err(|e| held_errno(&e, &[&from, &to]))
+}
+
+/// Renames the file `a` over `b`. Windows refuses it while somebody is still on the way out of the
+/// file that had the name before, which is soon over, and while its own kernel has that file, which
+/// may last. `top`: the folder of their mount.
+fn rename_over(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    top: &std::path::Path,
+) -> std::io::Result<()> {
+    const SOON: u32 = 5;
+    let mut tries = 0;
+    loop {
+        match crate::hostfs::rename(a, b) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied && !crate::renames::held(b) =>
+            {
+                if tries == SOON {
+                    return crate::hostfs::replace_aside(a, b, top).map_err(|_| e);
+                }
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// For a refusal to take one of `names` away: `EBUSY` when a program of Windows holds it, which
@@ -1853,4 +1907,54 @@ pub fn make_node(dirfd: u64, path: &str, mode: u32) -> Result<(String, u64), i64
         },
     )?;
     Ok((made.into_inner(), ino.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind::NotFound};
+
+    #[test]
+    fn a_name_being_replaced_is_asked_about_again() {
+        let path = std::path::Path::new(r"D:\nowhere\replaced");
+        let name = name_number(path);
+        // Nobody renames over it: what it answers is what there is.
+        let mut asked = 0;
+        let r = unless_replaced(path, || {
+            asked += 1;
+            Err::<(), _>(Error::from(NotFound))
+        });
+        assert!(r.is_err() && asked >= 1);
+        // A rename that ends while it is asked about, and one that goes on.
+        for ends in [true, false] {
+            let mut held = Some((common::turn(name), common::Replacing::start(name)));
+            std::thread::scope(|s| {
+                let (tell, told) = std::sync::mpsc::channel();
+                let reader = s.spawn(move || {
+                    let mut asked = 0;
+                    unless_replaced(path, || {
+                        asked += 1;
+                        if asked > 1 {
+                            return Ok(());
+                        }
+                        let (go, went) = std::sync::mpsc::channel();
+                        tell.send(go).expect("sent");
+                        if ends {
+                            went.recv().expect("the end of the rename");
+                        }
+                        Err(Error::from(NotFound))
+                    })
+                });
+                let go: std::sync::mpsc::Sender<()> = told.recv().expect("asked");
+                if !ends {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let (turn, replacing) = held.take().expect("held");
+                drop(replacing);
+                drop(turn);
+                let _ = go.send(());
+                assert!(reader.join().expect("the reader").is_ok(), "ends: {ends}");
+            });
+        }
+    }
 }
