@@ -98,6 +98,7 @@ mod tar;
 mod template;
 mod threads;
 mod tls;
+mod top;
 mod trace;
 mod tree;
 mod tty;

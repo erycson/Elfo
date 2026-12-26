@@ -48,6 +48,14 @@ pub fn asked(rest: &[&str]) -> bool {
     )
 }
 
+/// Runs `f` on a thread of the loader that looks at the processes for somebody outside.
+pub fn answering<T>(f: impl FnOnce() -> T) -> T {
+    let before = SERVING.replace(true);
+    let r = f();
+    SERVING.set(before);
+    r
+}
+
 fn pipe(pid: u32) -> String {
     format!("proc-{pid}")
 }

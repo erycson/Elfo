@@ -75,7 +75,7 @@ pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_n
 
 与 Docker 的差异：
 
-- 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
+- 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。`top` 按给定的 `ps` 选项显示程序的命令行（默认 `-ef`；也支持 `aux`，以及带列名列表的 `-o`、`-eo`）。PID 是 Windows 的 PID，root 以外的用户显示为数字。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
 - `-t` 的终端（`run`、`exec`、`start -ai`、Compose 和 API）是容器中的单个对象，由其进程共享。设置（`stty`）、大小、会话和前台进程组都属于终端：子进程可以读取按键，编辑器退出后 shell 的设置会恢复。即使没有进程在读取，`^C`、`^\` 和 `^Z` 也会送达前台进程组；后台进程读取时会因 `SIGTTIN` 停止；窗口大小变化以 `SIGWINCH` 通知。与 Docker 有两点不同：关闭前台 `run -it` 的窗口会挂断终端（`SIGHUP`），通常会使容器结束；没有用于分离的按键（`ctrl-p,ctrl-q`）。
 - `rm` 保留匿名卷；`rm -v` 和 `--rm` 删除它们。

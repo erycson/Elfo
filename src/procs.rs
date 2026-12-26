@@ -4,7 +4,6 @@ use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
 };
@@ -15,15 +14,8 @@ unsafe extern "system" {
     fn NtResumeProcess(h: *mut core::ffi::c_void) -> i32;
 }
 
-pub struct Proc {
-    pub pid: u32,
-    pub ppid: u32,
-    pub exe: String,
-    /// Working set, in bytes.
-    pub mem: u64,
-}
-
-fn all() -> Vec<(u32, u32, String)> {
+/// Every process of the machine and its parent.
+fn all() -> Vec<(u32, u32)> {
     let mut v = Vec::new();
     // SAFETY: snapshot handle closed below; the entry is initialised with its size.
     unsafe {
@@ -35,14 +27,9 @@ fn all() -> Vec<(u32, u32, String)> {
         e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut ok = Process32FirstW(s, &mut e);
         while ok != 0 {
-            let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
             // Without threads it is what holds the files of a container (`section::keeper`).
             if e.cntThreads != 0 {
-                v.push((
-                    e.th32ProcessID,
-                    e.th32ParentProcessID,
-                    String::from_utf16_lossy(&e.szExeFile[..n]),
-                ));
+                v.push((e.th32ProcessID, e.th32ParentProcessID));
             }
             ok = Process32NextW(s, &mut e);
         }
@@ -51,59 +38,35 @@ fn all() -> Vec<(u32, u32, String)> {
     v
 }
 
-fn memory(pid: u32) -> u64 {
-    // SAFETY: handle opened and closed here; the counters have their size set.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return 0;
-        }
-        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        let r = if GetProcessMemoryInfo(h, &mut c, c.cb) != 0 {
-            c.WorkingSetSize as u64
-        } else {
-            0
-        };
-        CloseHandle(h);
-        r
-    }
+/// The process that started `pid`.
+pub fn parent(pid: u32) -> Option<u32> {
+    all().iter().find(|p| p.0 == pid).map(|p| p.1)
 }
 
 /// The process and all its descendants.
-pub fn tree(root: u32) -> Vec<Proc> {
+pub fn tree(root: u32) -> Vec<u32> {
     let all = all();
     let mut ids = vec![root];
     let mut i = 0;
     while i < ids.len() {
         let p = ids[i];
-        for (pid, ppid, _) in &all {
+        for (pid, ppid) in &all {
             if *ppid == p && !ids.contains(pid) {
                 ids.push(*pid);
             }
         }
         i += 1;
     }
-    ids.iter()
-        .filter_map(|id| {
-            all.iter()
-                .find(|(p, _, _)| p == id)
-                .map(|(pid, ppid, exe)| Proc {
-                    pid: *pid,
-                    ppid: *ppid,
-                    exe: exe.clone(),
-                    mem: memory(*pid),
-                })
-        })
-        .collect()
+    ids.retain(|id| all.iter().any(|(pid, _)| pid == id));
+    ids
 }
 
 /// The processes of the container that `root` keeps: the sandbox's own parent is outside its
 /// cgroup.
-pub fn container(root: u32) -> Vec<Proc> {
+pub fn container(root: u32) -> Vec<u32> {
     let mut all = tree(root);
     if crate::status::get(root, "root").is_some() {
-        all.retain(|p| p.pid != root);
+        all.retain(|&p| p != root);
     }
     all
 }
@@ -114,7 +77,7 @@ pub fn cpu_time(root: u32) -> u64 {
     for p in tree(root) {
         // SAFETY: handle opened and closed here.
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p);
             if h.is_null() {
                 continue;
             }
@@ -174,7 +137,6 @@ pub fn freeze_tree(id: u32) -> Vec<u32> {
     };
     // Those of the container that did not answer, and those that run no guest.
     let late: Vec<u32> = (container(id).into_iter())
-        .map(|p| p.pid)
         .filter(|p| !held.contains(p))
         .collect();
     late.iter().for_each(|&p| suspend(p, true));

@@ -2549,6 +2549,75 @@ fn a_paused_container_refuses_attach_and_gets_its_signals() {
     ok(&["rm", "free", "told"]);
 }
 
+/// `top`, as the `ps` of the daemon's machine shows the processes of a container.
+#[test]
+fn top_shows_the_commands_of_the_guest() {
+    let (home, ctx) = (folder("home-top"), folder("ctx-top"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    // `sleep 501` is left by its parent, and the first process takes it.
+    let script = "(/bin/busybox sleep 501 &); /bin/busybox sleep 502 & wait";
+    ok(&["run", "-d", "--name", "t", "bb", "sh", "-c", script]);
+    ok(&["exec", "-dt", "t", "/bin/busybox", "sleep", "503"]);
+    let commands = |options: &[&str]| -> Vec<Vec<String>> {
+        let out = ok(&[&["top", "t"], options].concat());
+        let mut lines = out.lines().map(|l| {
+            (l.split("  ").map(str::trim).filter(|w| !w.is_empty()))
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        });
+        let titles = lines.next().expect("the titles");
+        std::iter::once(titles).chain(lines).collect()
+    };
+    let begin = std::time::Instant::now();
+    let seen = loop {
+        let seen = commands(&[]);
+        if ["501", "502", "503"].iter().all(|n| {
+            let whole = format!("/bin/busybox sleep {n}");
+            seen.iter().any(|l| l.last() == Some(&whole))
+        }) {
+            break seen;
+        }
+        assert!(begin.elapsed().as_secs() < 60, "{seen:?}");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let titles = ["UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD"];
+    assert_eq!(seen[0], titles);
+    let find = |what: &str| {
+        let found = seen.iter().find(|l| l[7].ends_with(what));
+        found.unwrap_or_else(|| panic!("no {what}: {seen:?}"))
+    };
+    let first = find(script);
+    assert_eq!((&*first[0], &*first[5]), ("root", "?"));
+    assert_eq!(find("sleep 501")[2], first[1]);
+    assert_eq!(find("sleep 502")[2], first[1]);
+    assert_eq!(find("sleep 503")[5], "pts/0");
+    assert_eq!(seen.len(), 5, "{seen:?}");
+
+    ok(&["pause", "t"]);
+    assert_eq!(commands(&[]).len(), 5);
+    let users = commands(&["aux"]);
+    assert_eq!(users[0][0], "USER");
+    assert!(users[1].last().is_some_and(|c| c.ends_with(script)));
+    let few = commands(&["-eo", "pid,comm"]);
+    assert_eq!(few[0], ["PID", "COMMAND"]);
+    assert_eq!(few[1], [first[1].as_str(), "busybox"]);
+    let o = elfo(&home, &["top", "t", "-o", "comm"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("Couldn't find PID field in ps output"),
+        "{err}"
+    );
+    ok(&["rm", "-f", "t"]);
+}
+
 /// What the record of the run of container `name` is, and the number of the run.
 fn record(home: &Path, name: &str) -> (PathBuf, u32) {
     let wanted = format!("name={name}");

@@ -363,6 +363,30 @@ fn containers_over_the_api() {
     let (status, body) = api.call("GET", "/containers/c/archive?path=/note", b"");
     assert_eq!(status, 200);
     assert!(find(&body, b"sent\n").is_some());
+    // What a paused container answers, and what it refuses.
+    assert_eq!(api.call("POST", "/containers/c/pause", b"").0, 204);
+    let (status, v) = api.json("GET", "/containers/c/top?ps_args=-o%20pid,args", "");
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["Titles"], serde_json::json!(["PID", "COMMAND"]), "{v}");
+    let command = v["Processes"][0][1].as_str().unwrap_or("");
+    assert!(command.ends_with("sleep 60"), "{v}");
+    let (status, v) = api.json("GET", "/containers/c/top", "");
+    assert_eq!(
+        (status, v["Titles"].as_array().map(Vec::len)),
+        (200, Some(8))
+    );
+    let (status, v) = api.json("POST", "/containers/c/attach?stream=1&stdout=1", "");
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(
+        v["message"],
+        "container c is paused, unpause the container before attach"
+    );
+    let (status, v) = api.json("POST", "/containers/c/start", "");
+    assert_eq!(status, 409, "{v}");
+    assert_eq!(
+        v["message"],
+        "cannot start a paused container, try unpause instead"
+    );
     let (status, _) = api.call("POST", "/containers/c/kill", b"");
     assert_eq!(status, 204);
     let (_, v) = api.json("POST", "/containers/c/wait", "");

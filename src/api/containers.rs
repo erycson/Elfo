@@ -1098,31 +1098,16 @@ fn attach(state: &State, req: &Request, conn: &mut Connection, s: &Stream, name:
 // ---- top, stats, changes, files ------------------------------------------------------------
 
 fn top(req: &Request, name: &str, s: &Stream) -> Reply {
-    let mut args = vec!["top".to_string(), name.to_string()];
-    if let Some(a) = req.param("ps_args").filter(|a| !a.is_empty()) {
-        args.extend(a.split_whitespace().map(str::to_string));
+    if c::running(name).is_none() {
+        return Err(Failure(409, format!("container {name} is not running")));
     }
-    let text = run(&args)?;
-    let mut lines = text.lines();
-    let titles: Vec<&str> = lines.next().unwrap_or("").split_whitespace().collect();
-    let processes: Vec<Vec<String>> = lines
-        .map(|l| {
-            // The last column is the command, with its spaces.
-            let mut rest = l.trim_start();
-            let mut row = Vec::new();
-            for _ in 1..titles.len() {
-                let (word, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                row.push(word.to_string());
-                rest = tail.trim_start();
-            }
-            row.push(rest.to_string());
-            row
-        })
-        .collect();
+    let options = req.param("ps_args").unwrap_or("");
+    let table = engine::processes(name, options).map_err(|e| Failure(500, e))?;
+    engine::announce(Some(name), "top");
     Ok(http::respond_json(
         s,
         200,
-        &json!({"Titles": titles, "Processes": processes}),
+        &json!({"Titles": table.titles, "Processes": table.rows}),
     )?)
 }
 
@@ -1141,7 +1126,7 @@ fn sample(name: &str) -> Sample {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
     match c::running(name) {
         Some(pid) => {
-            let pids: Vec<u32> = crate::procs::container(pid).iter().map(|p| p.pid).collect();
+            let pids = crate::procs::container(pid);
             Sample {
                 cpu_nanos: crate::procs::cpu_time(pid) * 100,
                 wall_nanos: at.saturating_mul(cpus),

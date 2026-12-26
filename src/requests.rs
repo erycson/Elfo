@@ -175,6 +175,10 @@ pub fn serve(req: &Value, base: &Path) -> i32 {
         "cp-in" => cp_in(req, base, &err),
         "diff" => diff(&out),
         "dump" => dump(&out),
+        "top" => {
+            let facts = crate::procpeer::answering(crate::top::facts);
+            i32::from(std::fs::write(&out, facts.to_string()).is_err())
+        }
         // Asked before a container is stopped from outside.
         "save" => {
             crate::oci_hooks::keep_rootfs();

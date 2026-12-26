@@ -80,7 +80,7 @@ pub fn current_id() -> Option<u32> {
     std::env::var(VAR_ID).ok()?.parse().ok()
 }
 
-fn now() -> u64 {
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -625,7 +625,7 @@ pub fn unpause(id: u32) -> bool {
     };
     // 0.2.4 and before wrote `1`, with every process of the run suspended.
     let suspended: Vec<u32> = if suspended == "1" {
-        (crate::procs::tree(id).iter()).map(|p| p.pid).collect()
+        crate::procs::tree(id)
     } else {
         (suspended.split(',').filter_map(|p| p.parse().ok())).collect()
     };

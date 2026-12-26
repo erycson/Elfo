@@ -1803,21 +1803,40 @@ pub fn port(args: &[String]) -> i32 {
     0
 }
 
+/// `docker top`: the processes of a running container under the options of `ps`, `-ef` unless
+/// others are given.
+pub fn processes(name: &str, options: &str) -> Result<crate::top::Table, String> {
+    let options = if options.trim().is_empty() {
+        "-ef"
+    } else {
+        options
+    };
+    crate::top::check(options)?;
+    let pid = c::running(name).ok_or_else(|| format!("container {name} is not running"))?;
+    let (code, out) = request(name, json!({"kind": "top"}), None)?;
+    let facts: Option<serde_json::Value> = serde_json::from_slice(&out).ok().filter(|_| code == 0);
+    let facts = facts.ok_or_else(|| format!("container {name} does not tell its processes"))?;
+    // Its first process, if nothing else of Elfo holds it, is the child of who started it.
+    let first = facts[0]["pid"].as_u64() == Some(pid.into());
+    let outer = if first {
+        crate::procs::parent(pid).unwrap_or(0)
+    } else {
+        pid
+    };
+    crate::top::table(&facts, options, outer)
+}
+
 pub fn top(args: &[String]) -> i32 {
-    let Some(n) = args.first() else {
-        return fail("usage: elfo top <container>");
+    let Some((n, options)) = args.split_first() else {
+        return fail("usage: elfo top <container> [ps options]");
     };
-    let Ok(r) = target(n) else {
-        return fail(format!("no such container: {n}"));
-    };
-    let Some(pid) = c::running(&r) else {
-        return fail(format!("container {r} is not running"));
-    };
-    println!("{:<8} {:<8} {:<10} CMD", "PID", "PPID", "MEM(KB)");
-    for p in crate::procs::tree(pid) {
-        println!("{:<8} {:<8} {:<10} {}", p.pid, p.ppid, p.mem / 1024, p.exe);
+    match target(n).and_then(|r| processes(&r, &options.join(" "))) {
+        Ok(table) => {
+            print!("{}", table.text());
+            0
+        }
+        Err(e) => fail(e),
     }
-    0
 }
 
 pub fn stats(args: &[String]) -> i32 {
@@ -1865,7 +1884,7 @@ pub fn stats(args: &[String]) -> i32 {
             let cpu = dt / w.elapsed().as_secs_f64() * 100.0;
             let procs = crate::procs::container(*p);
             // The same figure the container reads in `memory.current`.
-            let used = crate::oom::used(&procs.iter().map(|x| x.pid).collect::<Vec<_>>()) as f64;
+            let used = crate::oom::used(&procs) as f64;
             let state = c::read(n);
             let limit = memory_limit(n) as f64;
             let id = state.get("id").cloned().unwrap_or_else(|| p.to_string());

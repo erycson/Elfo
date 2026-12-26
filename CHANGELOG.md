@@ -28,6 +28,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `top` shows the command lines of the programs, as `docker top` does, and not the names of Windows
+  processes. It takes the options of `ps`: `-ef` (the default), `aux`, and `-o` or `-eo` with columns.
 - `attach` and `start` of a paused container are refused with the messages of Docker, and `kill` of one
   resumes it to deliver the signal; one that is not the container's own stop signal waits for `unpause`.
 - The terminal of `run -it`, `exec -it` and `start -ai` is one, shared by the processes of the container.
