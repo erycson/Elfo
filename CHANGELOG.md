@@ -42,6 +42,9 @@ All notable changes to this project are written here. The format follows
   mounts folders with a long past starts without holding up the others: part of the table of modes and owners was moved
   with each file, under a lock of all the containers. Beside 700,000 records of old files a new one took 1.57 ms, and
   now 0.28.
+- The processes of a container fork at the same time: only what the child is listed in is changed under the
+  lock they share, and no longer the clone made. 8 processes that fork at once went from 265 forks per second to 893,
+  and 16 from 252 to 1,149.
 
 ### Added
 

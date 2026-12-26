@@ -87,7 +87,7 @@ Un acceso no válido (más allá del final de un mapeo de archivo, a un rango no
 
 ## Procesos
 
-- `fork`, `vfork` y `clone` usan `RtlCloneUserProcess`, la clonación nativa de procesos de NT, que ofrece semántica de copia en escritura. El hijo es un proceso nuevo de Windows.
+- `fork`, `vfork` y `clone` usan `RtlCloneUserProcess`, la clonación nativa de procesos de NT, que ofrece semántica de copia en escritura. El hijo es un proceso nuevo de Windows. Los procesos de un mismo contenedor hacen `fork` a la vez.
 - `execve` reemplaza el programa dentro del mismo proceso de Windows (`exec.rs`).
 - Una imagen que el programa nuevo también carga se queda en memoria: el mismo programa, o el mismo
   cargador dinámico. Su código ya está reescrito, así que solo se renuevan sus datos desde el

@@ -87,7 +87,7 @@ Linux 程序通过 `fs` 段访问线程局部数据。借助 FSGSBASE 指令（2
 
 ## 进程
 
-- `fork`、`vfork` 和 `clone` 使用 `RtlCloneUserProcess`，即原生的 NT 进程克隆，它提供写时复制语义。子进程是一个新的 Windows 进程。
+- `fork`、`vfork` 和 `clone` 使用 `RtlCloneUserProcess`，即原生的 NT 进程克隆，它提供写时复制语义。子进程是一个新的 Windows 进程。同一容器的进程可以同时 `fork`。
 - `execve` 在同一个 Windows 进程内替换程序（`exec.rs`）。
 - 新程序同样要加载的映像会留在内存中：同一个程序，或同一个动态加载器。它的代码已经改写过，
   因此只需从文件恢复数据，对 busybox 小程序做 500 次 `fork` + `exec` 由 1.29 秒降为 0.95 秒。

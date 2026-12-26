@@ -87,7 +87,7 @@ Um acesso inválido (além do fim de um mapeamento de arquivo, a um intervalo n�
 
 ## Processos
 
-- `fork`, `vfork` e `clone` usam `RtlCloneUserProcess`, o clone de processo nativo do NT, que fornece semântica de copy-on-write. O filho é um novo processo Windows.
+- `fork`, `vfork` e `clone` usam `RtlCloneUserProcess`, o clone de processo nativo do NT, que fornece semântica de copy-on-write. O filho é um novo processo Windows. Os processos de um mesmo contêiner fazem `fork` ao mesmo tempo.
 - `execve` substitui o programa dentro do mesmo processo Windows (`exec.rs`).
 - Uma imagem que o programa novo também carrega fica na memória: o mesmo programa, ou o mesmo
   carregador dinâmico. O código dela já está reescrito, então só os dados são renovados a partir do

@@ -87,7 +87,7 @@ An invalid access (past the end of a file mapping, to an unmapped range or again
 
 ## Processes
 
-- `fork`, `vfork` and `clone` use `RtlCloneUserProcess`, the native NT process clone, which gives copy-on-write semantics. The child is a new Windows process.
+- `fork`, `vfork` and `clone` use `RtlCloneUserProcess`, the native NT process clone, which gives copy-on-write semantics. The child is a new Windows process. Processes of the same container fork at the same time.
 - `execve` replaces the program inside the same Windows process (`exec.rs`).
 - An image the new program also loads stays in memory: the same program, or the same dynamic
   loader. Its code is already rewritten, so only its data is renewed from the file, which makes

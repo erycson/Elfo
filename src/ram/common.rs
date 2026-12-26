@@ -167,6 +167,9 @@ pub struct Bus {
     replaced: [AtomicU64; TURNS],
     /// Odd while names on disk are on their way to another place (see `files::follow`).
     pub swaps: AtomicU64,
+    /// Counts the handles that other processes put in, or closed in, those whose pid falls in each
+    /// place (see [`handed`]).
+    handed: [AtomicU32; HANDED],
 }
 shared!(Bus {
     fifos,
@@ -188,7 +191,10 @@ shared!(Bus {
     turns,
     replaced,
     swaps,
+    handed,
 });
+
+const HANDED: usize = 64;
 
 const TURNS: usize = 64;
 
@@ -867,15 +873,60 @@ pub fn held() -> bool {
 
 pub fn lock() -> Lock {
     let me = me();
-    for h in heaps() {
-        take(h, me);
-    }
-    let lock = Lock(());
+    let lock = loop {
+        for h in heaps() {
+            take(h, me);
+        }
+        let lock = Lock(());
+        let by = CLONING.load(Ordering::Relaxed);
+        if by == 0 || by == me {
+            break lock;
+        }
+        drop(lock);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
     if ending(me) {
         drop(lock);
         park();
     }
     lock
+}
+
+/// The thread that is cloning the process ([`me`]) without the lock; 0 is none.
+static CLONING: AtomicU64 = AtomicU64::new(0);
+
+/// Lets go of the lock while the process is cloned, which takes milliseconds: the other processes
+/// go on, and no other thread of this one takes it until [`cloned`], or the clone would have what
+/// it left half done.
+pub fn cloning(lock: Lock) {
+    CLONING.store(me(), Ordering::Relaxed);
+    drop(lock);
+}
+
+/// The clone was made: in the parent, before it takes the lock again, and in the child.
+pub fn cloned() {
+    CLONING.store(0, Ordering::Relaxed);
+}
+
+/// How many times another process changed the handles of process `pid`, or of one that counts with
+/// it. `None` if this process has not mapped the bus. With the lock of the bus, nobody is doing it.
+pub fn handed(pid: u32) -> Option<u32> {
+    // SAFETY: field of the bus, only accessed atomically.
+    mapped_bus().map(|_| unsafe { &(&(*bus()).handed)[place(pid)] }.load(Ordering::Acquire))
+}
+
+/// After a handle was put in process `pid`, or closed there, with the lock that guards the list it
+/// is in. Only what is in the bus has handles in the processes that use it.
+pub fn hand(pid: u32) {
+    if pid != std::process::id() && mapped_bus().is_some() {
+        // SAFETY: as above.
+        unsafe { &(&(*bus()).handed)[place(pid)] }.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn place(pid: u32) -> usize {
+    // Windows gives multiples of 4.
+    pid as usize / 4 % HANDED
 }
 
 /// The thread that is ending the process ([`me`]); 0 is none.

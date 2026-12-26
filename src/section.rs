@@ -193,6 +193,7 @@ impl Section {
                     DUPLICATE_SAME_ACCESS,
                 )
             };
+            crate::ram::common::hand(pid);
             (ok != 0).then_some(h as u32)
         })
         .flatten()
@@ -469,6 +470,7 @@ pub fn close_in(pid: u32, h: u32) {
                 DUPLICATE_CLOSE_SOURCE,
             )
         };
+        crate::ram::common::hand(pid);
     });
 }
 

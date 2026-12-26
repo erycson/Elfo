@@ -1,5 +1,5 @@
-//! Many processes of a container that fork at once: what other processes hand to them meanwhile
-//! reaches the children too.
+//! Many processes of a container that fork at once: they do not wait for each other, and what
+//! other processes hand to them meanwhile reaches the children too.
 
 mod common;
 
@@ -39,4 +39,29 @@ fn a_child_has_the_descriptors_sent_while_it_was_made() {
             describe(&out)
         );
     }
+}
+
+/// One at a time, eight processes make as many forks in a second as one does (1.2 times).
+#[test]
+fn processes_fork_at_the_same_time() {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 12 {
+        eprintln!("skipped: it needs processors for all of them");
+        return;
+    }
+    let speed = |processes: &str, loops: &str| -> f64 {
+        let out = run(&["speed", processes, loops]);
+        assert!(out.status.success(), "{}", describe(&out));
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse().expect("a number")
+    };
+    let mut seen = Vec::new();
+    // Other tests run beside this one.
+    for _ in 0..5 {
+        let (one, eight) = (speed("1", "100"), speed("8", "50"));
+        seen.push((one, eight));
+        if eight > one * 2.0 {
+            return;
+        }
+    }
+    panic!("forks in a second by one process and by eight: {seen:?}");
 }

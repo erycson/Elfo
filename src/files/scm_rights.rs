@@ -645,6 +645,7 @@ fn delivery(h: HANDLE, k: u32, to: u32, copies: &mut Vector) {
                     DUPLICATE_SAME_ACCESS,
                 )
             };
+            common::hand(pid);
             if ok != 0 {
                 common::sure(|| copies.push((pid, k, new as u64)));
             }
@@ -666,6 +667,7 @@ fn close(pid: u32, h: u64) {
                 DUPLICATE_CLOSE_SOURCE,
             )
         };
+        common::hand(pid);
     });
 }
 

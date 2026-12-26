@@ -5,6 +5,7 @@
 use crate::files::locks;
 use crate::fsemu;
 use crate::ptrace::tracer;
+use crate::ram::common;
 use crate::signals::Info;
 use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART};
 use crate::{futex, mem, signals, threads, trace, tree};
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -284,14 +285,18 @@ fn clone_process(
     crate::files::share_masters(false);
     // And the epoll sets, which parent and child go on sharing.
     crate::files::wait::before_fork();
-    // The temp FS lock covers the clone and the child's registration (memory is created before it).
-    let temp_fs = crate::ram::common::lock();
+    // The temp FS lock covers the child's registration (memory is created before it). The clone
+    // itself is made without it, or the forks of the container would be made one at a time.
+    let mut temp_fs = Some(common::lock());
+    let handed = common::handed(std::process::id());
     inherit_handles();
     let parent = std::process::id();
     let slot = tree::reserve(hidden.is_some());
     let entry = (slot.filter(|_| hidden.is_none())).and_then(tree::expect_child);
     drop(charge);
     let done = inheritable_event();
+    // The child does nothing before it is registered.
+    let registered = inheritable_event();
 
     let mut info = InfoClone {
         len: size_of::<InfoClone>() as u32,
@@ -301,7 +306,7 @@ fn clone_process(
         tid: 0,
         image: [0; 128],
     };
-    let mut run = || {
+    let run = |info: &mut InfoClone| {
         // SAFETY: `info` has the layout of RTL_USER_PROCESS_INFORMATION.
         unsafe {
             RtlCloneUserProcess(
@@ -309,7 +314,7 @@ fn clone_process(
                 ptr::null(),
                 ptr::null(),
                 ptr::null_mut(),
-                &mut info,
+                info,
             )
         }
     };
@@ -320,12 +325,48 @@ fn clone_process(
     let room = crate::ram::before_fork().is_some();
     let winsock = crate::afd::before_fork();
     assert!(!dies_in_fork(), "told to die in fork");
-    let mut st = if room { run() } else { STATUS_NO_MEMORY };
+    let mut bus = None;
+    let mut st = STATUS_NO_MEMORY;
+    if room && handed.is_some() {
+        if let Some(lock) = temp_fs.take() {
+            common::cloning(lock);
+        }
+        st = run(&mut info);
+        common::cloned();
+        if st != STATUS_PROCESS_CLONED {
+            temp_fs = Some(common::lock());
+            bus = Some(common::bus_lock());
+            // What others put in this process, or closed in it, the child may have or not: another
+            // is made, with nobody at it. So it is when the room was taken by other forks.
+            if st >= 0
+                && (common::handed(std::process::id()) != handed
+                    || crate::ram::before_fork().is_none())
+            {
+                trace!("fork: made again, the handles changed meanwhile");
+                discard(&info);
+                inherit_handles();
+                st = match crate::ram::before_fork() {
+                    Some(()) => run(&mut info),
+                    None => STATUS_NO_MEMORY,
+                };
+            }
+        }
+    } else if room {
+        st = run(&mut info);
+    }
     // The limit may be taken by a child that was reaped and is not gone yet.
-    if st < 0 && room && wait_dying() {
-        st = run();
+    if st < 0 && room {
+        bus = None;
+        if wait_dying() {
+            bus = handed.map(|_| common::bus_lock());
+            inherit_handles();
+            if crate::ram::before_fork().is_some() {
+                st = run(&mut info);
+            }
+        }
     }
     if st == STATUS_PROCESS_CLONED {
+        wait_registered(registered, parent);
         // First, while this process has only one thread.
         locks.into_iter().flatten().for_each(forget_waiters);
         CLONED.store(true, Ordering::Relaxed);
@@ -344,6 +385,7 @@ fn clone_process(
             tree::was_born(v, std::process::id(), parent);
         }
         // The lock belongs to the parent: there is nothing to release here.
+        std::mem::forget(bus);
         std::mem::forget(temp_fs);
         std::mem::forget(held);
         threads::in_child();
@@ -423,7 +465,13 @@ fn clone_process(
         open.iter().for_each(|&at| locks::handed(at, 0));
         crate::files::share_masters(true);
     }
+    drop(bus);
     drop(temp_fs);
+    // SAFETY: the event made above, which the child has a handle of its own to.
+    unsafe {
+        SetEvent(registered);
+        CloseHandle(registered);
+    }
     // A guest thread holds back the next fork by itself; a loader one (health check, `docker
     // exec`) enters its gate before letting it go.
     let _gate = if threads::runs_guest() {
@@ -475,6 +523,27 @@ fn clone_process(
         unsafe { mem::write(ptid, 4, u64::from(child_virtual)) };
     }
     i64::from(child_virtual)
+}
+
+/// Ends a clone that is still waiting to be registered.
+fn discard(clone: &InfoClone) {
+    // SAFETY: the handles are of the clone, and only this call has them.
+    unsafe {
+        TerminateProcess(clone.process, 0);
+        // It counts for the limit of processes until it is gone.
+        WaitForSingleObject(clone.process, INFINITE);
+        CloseHandle(clone.process);
+        CloseHandle(clone.thread);
+    }
+}
+
+/// In the child: waits until its parent told the others of it, or ended before that.
+fn wait_registered(registered: HANDLE, parent: u32) {
+    // SAFETY: the inherited handle of the event, closed once.
+    unsafe {
+        while WaitForSingleObject(registered, 10) == WAIT_TIMEOUT && !tree::gone(parent) {}
+        CloseHandle(registered);
+    }
 }
 
 /// The critical section of the process heap (an NT heap): the pointer in the heap's header whose
