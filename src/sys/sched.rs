@@ -356,6 +356,9 @@ fn change(i: usize, by: Caller, mut c: Change) -> i64 {
     if c.flags & FLAG_UTIL_CLAMP != 0 {
         return -EOPNOTSUPP;
     }
+    // As `dl_b->lock`: no other thread of the container is admitted between the sum of what is
+    // held and the publication of what this one takes.
+    let _admission = (c.policy == DEADLINE).then(crate::ram::common::lock);
     if c.policy == DEADLINE {
         // As under a cpuset narrower than the machine, or with an affinity that leaves some out.
         let narrowed = crate::limits::all().contains_key("cpuset")
