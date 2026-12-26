@@ -15,6 +15,9 @@ All notable changes to this project are written here. The format follows
 - Finding a file in a container's memory asks for the lock of all its processes once per path, and no longer
   once or twice per folder. 8 threads that open, read and close the files of the root went from about 39,500 to
   78,000 files per second, and 16 processes of a user that is not root from 22,800 to 44,000.
+- A user that is not root opens the files of a named volume without asking Windows again about each folder on the
+  way: a folder it went through is looked at again only after a mode or an owner was given or a folder renamed. An
+  open went from 199 us to 132, and 16 processes from 18,600 files per second to 38,500.
 
 ### Added
 

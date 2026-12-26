@@ -131,6 +131,18 @@ fn put(r: Reg) {
             common::sure(|| table().insert(i, r));
         }
     }
+    given().fetch_add(1, SeqCst);
+}
+
+fn given() -> &'static AtomicU64 {
+    // SAFETY: a field of the bus, only touched atomically.
+    unsafe { &(*common::bus()).given }
+}
+
+/// How many times a mode or an owner was given, by every container: with the same count and the
+/// same folders, who could go through a folder still can.
+pub fn count() -> u64 {
+    given().load(SeqCst)
 }
 
 /// Creations that may be in progress at once before the next one waits for a place.

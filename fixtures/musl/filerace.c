@@ -4,6 +4,7 @@
 //        filerace run DIR CONTAINERS ID PROCESSES THREADS ROUNDS   ID: 0 up to CONTAINERS
 //        filerace check DIR CONTAINERS PROCESSES THREADS ROUNDS
 //        filerace all DIR 1 0 PROCESSES THREADS ROUNDS   the three, in one container
+//        filerace gate DIR                               who may go through a folder, as it changes
 //        filerace hold                                   waits to be killed
 // `run` prints how many times its workers won each name; those of all the containers add up to
 // ROUNDS. `bad` counts what no Linux file system does; stderr says what it was.
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -212,13 +214,80 @@ static int check(void) {
     return 0;
 }
 
+// What a process that is not root gets from the file, each time it is asked: its errno.
+static void visit(int ask, int answer) {
+    char path[300], c;
+    sprintf(path, "%s/a/b/file", dir);
+    if (setgid(1000) || setuid(1000)) bad("the ids");
+    while (read(ask, &c, 1) == 1) {
+        int fd = open(path, O_RDONLY);
+        c = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        if (write(answer, &c, 1) != 1) bad("the answer");
+    }
+    _exit(0);
+}
+
+// A folder that stops letting somebody through does it for who went through before, whatever made it so.
+static void gate(void) {
+    char a[300], b[300], other[300], old[300], path[300];
+    int ask[2], answer[2];
+    sprintf(a, "%s/a", dir), sprintf(b, "%s/a/b", dir);
+    sprintf(other, "%s/other", dir), sprintf(old, "%s/old", dir);
+    if (mkdir(dir, 0755) || mkdir(a, 0755) || mkdir(b, 0755)) bad("the folders");
+    if (mkdir(other, 0700) || chmod(other, 0700)) bad("the other folder");
+    sprintf(path, "%s/other/b", dir);
+    if (mkdir(path, 0755)) bad("the folder in the other one");
+    sprintf(path, "%s/other/b/file", dir), put(path, 0, "x", 1);
+    sprintf(path, "%s/a/b/file", dir), put(path, 0, "x", 1);
+    if (pipe(ask) || pipe(answer)) bad("the pipes");
+    pid_t child = fork();
+    if (!child) close(ask[1]), visit(ask[0], answer[1]);
+#define EXPECT(what, error) do { \
+        char c = 0; \
+        for (int i = 0; i < 2; i++) \
+            if (write(ask[1], &c, 1) != 1 || read(answer[0], &c, 1) != 1 || c != (error)) \
+                errno = c, bad("%s", what); \
+    } while (0)
+    EXPECT("the first look", 0);
+    if (chmod(a, 0700)) bad("chmod");
+    EXPECT("a folder closed by chmod", EACCES);
+    if (chmod(a, 0711)) bad("chmod");
+    EXPECT("a folder opened by chmod", 0);
+    if (chown(b, 1000, 1000) || chmod(b, 0700)) bad("chown");
+    EXPECT("a folder given to the user", 0);
+    if (chown(b, 0, 0)) bad("chown");
+    EXPECT("a folder taken from the user", EACCES);
+    if (chmod(b, 0755)) bad("chmod");
+    EXPECT("a folder opened again", 0);
+    if (rename(a, old) || rename(other, a)) bad("rename");
+    EXPECT("another folder under the same name", EACCES);
+    if (rename(a, other) || rename(old, a)) bad("rename");
+    EXPECT("the first folder under its name again", 0);
+    if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, other, 2)) bad("exchange");
+    EXPECT("a folder that changed places", EACCES);
+    if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, other, 2)) bad("exchange");
+    EXPECT("a folder that changed places back", 0);
+    if (rename(a, old) || mkdir(a, 0700) || rename(a, other) == 0) bad("a new folder");
+    EXPECT("a new folder under the same name", EACCES);
+    if (rmdir(a)) bad("rmdir");
+    EXPECT("no folder", ENOENT);
+    if (symlink("old", a)) bad("symlink");
+    EXPECT("a link to the first folder", 0);
+    if (chmod(old, 0700)) bad("chmod");
+    EXPECT("a link to a closed folder", EACCES);
+    close(ask[1]);
+    waitpid(child, NULL, 0);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "hold")) return pause();
     all = mmap(NULL, sizeof *all, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     int n[5] = {0};
     for (int i = 3; i < argc && i < 8; i++) n[i - 3] = atoi(argv[i]);
     dir = argv[2];
-    if (argc == 4 && !strcmp(argv[1], "make")) rounds = n[0], make();
+    if (argc == 3 && !strcmp(argv[1], "gate")) gate();
+    else if (argc == 4 && !strcmp(argv[1], "make")) rounds = n[0], make();
     else if (argc == 8) {
         int whole = !strcmp(argv[1], "all");
         containers = n[0], id = n[1], processes = n[2], threads = n[3], rounds = n[4];

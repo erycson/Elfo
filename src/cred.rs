@@ -4,6 +4,8 @@
 
 use crate::files::{self, S_IFDIR, S_IFMT, S_IFREG, Stat};
 use crate::sys::errno::EEXIST;
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -273,12 +275,38 @@ fn parent(g: &str) -> &str {
     }
 }
 
+/// The credentials and what [`files::ops::folders_on_disk`] said of the folders.
+type Since = (u64, [u64; 2]);
+
+thread_local! {
+    /// The folders on disk this thread was let through, all the way from the root, and since when.
+    static PASSED: RefCell<(Since, HashSet<String>)> = RefCell::default();
+}
+
 /// Every folder of the path (without the last component) must allow traversal (x).
 fn search(g: &str) -> Result<(), i64> {
     let passes = |s: &Stat| s.mode & S_IFMT != S_IFDIR || allow(s, X);
     let (seen, passed) = files::ops::folders_in_memory(g, passes);
     if !passed {
         return Err(-EACCES);
+    }
+    let above = parent(g);
+    if above.len() <= seen {
+        return Ok(());
+    }
+    // Read before the folders: a change that comes in between makes the next one look again.
+    let since = files::ops::folders_on_disk(above, seen).map(|f| (stamp(), f));
+    if let Some(since) = since {
+        let known = PASSED.with_borrow_mut(|(when, folders)| {
+            if *when != since || folders.len() > 1000 {
+                *when = since;
+                folders.clear();
+            }
+            folders.contains(above)
+        });
+        if known {
+            return Ok(());
+        }
     }
     if seen == 0
         && let Ok(s) = files::ops::stat_guest("/")
@@ -300,6 +328,13 @@ fn search(g: &str) -> Result<(), i64> {
             // What does not exist is reported by the file system itself.
             Err(_) => return Ok(()),
         }
+    }
+    if let Some(since) = since {
+        PASSED.with_borrow_mut(|(when, folders)| {
+            if *when == since {
+                folders.insert(above.to_string());
+            }
+        });
     }
     Ok(())
 }

@@ -75,6 +75,22 @@ pub fn folders_in_memory(guest: &str, see: impl FnMut(&Stat) -> bool) -> (usize,
     })
 }
 
+/// While this answers the same, the folder `guest` and those that lead to it let through who they
+/// did. `seen`: how much of the path [`folders_in_memory`] looks at each time. None if one of the
+/// others may change without a count: where Windows changes them too, or on a server.
+pub fn folders_on_disk(guest: &str, seen: usize) -> Option<[u64; 2]> {
+    let counts = [follow::folders(), permissions::count()];
+    let mut part = guest;
+    while part.len() > seen {
+        let (volume, _) = volume_of(part)?;
+        if nfs::is_remote(part) || !crate::hostfs::own(&volume.host) {
+            return None;
+        }
+        part = &part[..volume.guest.rfind('/').unwrap_or(0)];
+    }
+    Some(counts)
+}
+
 /// What [`walk`] went through that its caller has to look at.
 #[derive(Default)]
 struct Seen {

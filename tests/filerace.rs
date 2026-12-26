@@ -128,3 +128,12 @@ fn in_a_folder_of_windows() {
     rig.race_alone(&["-v", &bound], "/bind/one");
     rig.race(&["-v", &bound], "/bind/two");
 }
+
+#[test]
+fn a_folder_that_closes_lets_nobody_through() {
+    let rig = Rig::new("gate");
+    let bound = format!("{}:/bind", rig.root.join("bind").display());
+    rig.run(&[], &["gate", "/gate"]);
+    rig.run(&["-v", "names:/data"], &["gate", "/data/gate"]);
+    rig.run(&["-v", &bound], &["gate", "/bind/gate"]);
+}
