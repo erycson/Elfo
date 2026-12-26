@@ -4,18 +4,23 @@
 //! They belong to the process of the thread. Another process of the container asks it for them
 //! (`procpeer`), and has it check and make the changes.
 
-use super::errno::{E2BIG, EACCES, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
+use super::errno::{E2BIG, EACCES, EFAULT, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
+use super::info;
 use crate::{caps, cred, limits, mem, procpeer, threads, tree};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
     ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetThreadTimes,
     HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
-    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 const PAGE: u64 = 4096;
 const PRIO_PROCESS: u64 = 0;
+const PRIO_PGRP: u64 = 1;
+const PRIO_USER: u64 = 2;
+/// The round of SCHED_RR (`RR_TIMESLICE`), in nanoseconds.
+const RR_SLICE: u64 = 100_000_000;
 const CAP_SYS_NICE: usize = 23;
 const RLIMIT_NICE: u64 = 13;
 const RLIMIT_RTPRIO: u64 = 14;
@@ -302,8 +307,21 @@ fn set_priority(i: usize, by: Caller, nice: i32) -> i64 {
     0
 }
 
-/// What another process of the container wants of a thread of this one: its number, `get`, `set`
-/// or `nice`, and the values.
+/// `__sched_setaffinity` for a thread of this process.
+fn set_mask(thread: HANDLE, by: Caller, wanted: u64) -> i64 {
+    if !(by.owns() || by.capable) {
+        return -EPERM;
+    }
+    let wanted = wanted & crate::cpusets::visible();
+    // SAFETY: a live thread of this process.
+    if wanted == 0 || unsafe { SetThreadAffinityMask(thread, wanted as usize) } == 0 {
+        return -EINVAL;
+    }
+    0
+}
+
+/// What another process of the container wants of a thread of this one: its number, `get`, `set`,
+/// `nice`, `mask` or `pin`, and the values.
 pub fn answer(words: &[&str]) -> i64 {
     let [tid, what, values @ ..] = words else {
         return -EINVAL;
@@ -314,6 +332,10 @@ pub fn answer(words: &[&str]) -> i64 {
     let v: Vec<i64> = values.iter().filter_map(|v| v.parse().ok()).collect();
     match (*what, v.as_slice()) {
         ("get", []) => i64::from(of(i).pack()) << 8 | i64::from(threads::nice(i) + 20),
+        // Half of the mask at a time: a whole one can look like an error.
+        ("mask", &[half]) => {
+            (info::thread_mask(threads::handle_at(i)) >> (32 * half) & 0xffff_ffff) as i64
+        }
         (what, &[euid, capable, ref values @ ..]) => {
             let by = Caller {
                 euid: euid as u32,
@@ -321,6 +343,9 @@ pub fn answer(words: &[&str]) -> i64 {
             };
             match (what, values) {
                 ("nice", &[nice]) => set_priority(i, by, nice as i32),
+                ("pin", &[low, high]) => {
+                    set_mask(threads::handle_at(i), by, low as u64 | (high as u64) << 32)
+                }
                 ("set", &[policy, flags, real_time, nice, keep_nice]) => change(
                     i,
                     by,
@@ -519,22 +544,147 @@ pub fn sched_priority_limit(policy: u64, max: bool) -> i64 {
     }
 }
 
-pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
-    if which != PRIO_PROCESS {
-        return -EINVAL;
+/// The threads `which` and `who` name, for `PRIO_PGRP` and `PRIO_USER`.
+fn named(which: u64, who: u32) -> Vec<u64> {
+    let wanted = match (which, who) {
+        (PRIO_PGRP, 0) => tree::group(std::process::id()).unwrap_or(0),
+        (PRIO_USER, 0) => cred::ids()[0],
+        _ => who,
+    };
+    let mut all = Vec::new();
+    for p in tree::visible() {
+        let of_it = if which == PRIO_PGRP {
+            tree::group(p)
+        } else {
+            tree::uid_of(p)
+        };
+        if of_it != Some(wanted) {
+            continue;
+        }
+        if p == std::process::id() {
+            all.extend(threads::tids().into_iter().map(u64::from));
+        } else {
+            all.push(u64::from(tree::virt(p)));
+            all.extend(tree::threads_of(p).into_iter().map(u64::from));
+        }
     }
-    let (by, nice) = (Caller::this(), (prio as i32).clamp(-20, 19));
-    if let Some(i) = threads::entry(who) {
+    all
+}
+
+/// `set_one_prio` for thread `tid`, of this process or of another.
+fn set_one(tid: u64, by: Caller, nice: i32) -> i64 {
+    if let Some(i) = threads::entry(tid) {
         return set_priority(i, by, nice);
     }
     let values = [i64::from(by.euid), i64::from(by.capable), i64::from(nice)];
-    elsewhere(who, "nice", &values)
+    elsewhere(tid, "nice", &values)
 }
 
-/// getpriority: the kernel answers `20 - nice`, always positive.
-pub fn getpriority(which: u64, who: u64) -> i64 {
-    if which != PRIO_PROCESS {
+pub fn setpriority(which: u64, who: u64, prio: u64) -> i64 {
+    if which > PRIO_USER {
         return -EINVAL;
     }
-    get(who).map_or_else(|e| e, |s| i64::from(20 - s.nice))
+    let (by, nice) = (Caller::this(), (prio as i32).clamp(-20, 19));
+    if which == PRIO_PROCESS {
+        return set_one(who, by, nice);
+    }
+    // As the kernel: the last refusal, and success if any took it and none refused.
+    let mut result = -ESRCH;
+    for tid in named(which, who as u32) {
+        match set_one(tid, by, nice) {
+            0 if result == -ESRCH => result = 0,
+            e if e != 0 && e != -ESRCH => result = e,
+            _ => {}
+        }
+    }
+    result
+}
+
+/// getpriority: the kernel answers `20 - nice`, always positive; of several, the highest.
+pub fn getpriority(which: u64, who: u64) -> i64 {
+    if which > PRIO_USER {
+        return -EINVAL;
+    }
+    let one = |tid| get(tid).map(|s| i64::from(20 - s.nice));
+    if which == PRIO_PROCESS {
+        return one(who).unwrap_or_else(|e| e);
+    }
+    let all = named(which, who as u32);
+    (all.into_iter().filter_map(|t| one(t).ok()).max()).unwrap_or(-ESRCH)
+}
+
+/// The handle of a thread of this process that a call names.
+fn own_thread(tid: u64) -> Option<HANDLE> {
+    threads::entry(tid).map(threads::handle_at)
+}
+
+pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
+    if mask == 0 && size != 0 {
+        return -EFAULT;
+    }
+    // SAFETY: the guest passed `size` bytes; only the first 64 CPUs exist here.
+    let wanted = unsafe { mem::read(mask, size.min(8) as usize) };
+    let by = Caller::this();
+    if let Some(thread) = own_thread(pid) {
+        return set_mask(thread, by, wanted);
+    }
+    let values = [
+        i64::from(by.euid),
+        i64::from(by.capable),
+        (wanted & 0xffff_ffff) as i64,
+        (wanted >> 32) as i64,
+    ];
+    elsewhere(pid, "pin", &values)
+}
+
+pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
+    if size < 8 || !size.is_multiple_of(8) {
+        return -EINVAL;
+    }
+    let wanted = if let Some(thread) = own_thread(pid) {
+        info::thread_mask(thread)
+    } else {
+        let half = |h| match elsewhere(pid, "mask", &[h]) {
+            e if e < 0 => Err(e),
+            v => Ok(v as u64),
+        };
+        match (half(0), half(1)) {
+            (Ok(low), Ok(high)) => low | high << 32,
+            (Err(e), _) | (_, Err(e)) => return e,
+        }
+    };
+    if mask == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: mask has at least 8 bytes.
+    unsafe { mem::write(mask, 8, wanted) };
+    8
+}
+
+/// The slice of the fair scheduler (`sysctl_sched_base_slice`), in whole ticks of 1 ms.
+fn fair_slice() -> u64 {
+    let processors = u64::from(crate::cpusets::visible().count_ones()).clamp(1, 8);
+    750_000 * u64::from(1 + processors.ilog2()) / 1_000_000 * 1_000_000
+}
+
+pub fn sched_rr_get_interval(pid: u64, interval: u64) -> i64 {
+    if (pid as i32) < 0 {
+        return -EINVAL;
+    }
+    let slice = match get(pid) {
+        Ok(s) if s.policy == RR => RR_SLICE,
+        Ok(s) if is_fair(s.policy) || s.policy == IDLE => fair_slice(),
+        // Until it gives the processor up.
+        Ok(_) => 0,
+        Err(e) => return e,
+    };
+    if interval == 0 {
+        return -EFAULT;
+    }
+    // SAFETY: the guest's `struct timespec`.
+    unsafe {
+        mem::write(interval, 8, slice / 1_000_000_000);
+        mem::write(interval + 8, 8, slice % 1_000_000_000);
+    }
+    0
 }

@@ -14,7 +14,7 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::Win32::System::Threading::{
     FlushProcessWriteBuffers, GetCurrentProcess, GetCurrentProcessorNumber, GetCurrentThread,
-    GetProcessTimes, GetThreadTimes, SetThreadAffinityMask,
+    GetProcessTimes, GetThreadTimes,
 };
 
 const PAGE: u64 = 4096;
@@ -104,14 +104,6 @@ pub fn sysinfo(buf: u64) -> i64 {
 }
 
 /// The thread a `sched_*affinity` call names (0 = the caller); only those of this process.
-fn affinity_thread(pid: u64) -> Option<HANDLE> {
-    match pid {
-        // SAFETY: pseudo-handle of the current thread.
-        0 => Some(unsafe { GetCurrentThread() }),
-        _ => u32::try_from(pid).ok().and_then(crate::threads::handle),
-    }
-}
-
 /// THREAD_BASIC_INFORMATION.
 #[repr(C)]
 struct ThreadBasic {
@@ -191,37 +183,6 @@ pub fn get_memory_policy(mode: u64, nodes: u64, max_node: u64) -> i64 {
         }
     }
     0
-}
-
-pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
-    let Some(thread) = affinity_thread(pid) else {
-        return -ESRCH;
-    };
-    if mask == 0 {
-        return -EFAULT;
-    }
-    // SAFETY: the guest passed `size` bytes; only the first 64 CPUs exist here.
-    let wanted = unsafe { mem::read(mask, size.min(8) as usize) } & crate::cpusets::visible();
-    // SAFETY: a live thread of this process.
-    if wanted == 0 || unsafe { SetThreadAffinityMask(thread, wanted as usize) } == 0 {
-        return -EINVAL;
-    }
-    0
-}
-
-pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
-    let Some(thread) = affinity_thread(pid) else {
-        return -ESRCH;
-    };
-    if size < 8 || !size.is_multiple_of(8) {
-        return -EINVAL;
-    }
-    if mask == 0 {
-        return -EFAULT;
-    }
-    // SAFETY: mask has at least 8 bytes.
-    unsafe { mem::write(mask, 8, thread_mask(thread)) };
-    8
 }
 
 /// membarrier: the commands over the threads of the process, which Windows interrupts one by one.

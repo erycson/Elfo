@@ -1075,6 +1075,11 @@ pub fn set_uid(uid: u32) {
     unreaped::set_uid(t, uid);
 }
 
+/// The real user of process `pid`.
+pub fn uid_of(pid: u32) -> Option<u32> {
+    find(pid).map(|(_, v)| v.uid.load(SeqCst))
+}
+
 /// Frees the slots of the processes that fell without saying so.
 fn free_gone(t: &Table) {
     for v in t.taken() {

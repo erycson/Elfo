@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{describe, fixture, run_loader};
+use common::{InTime, describe, fixture, run_loader};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 /// The output of a fixture that ran to the end.
 fn output(name: &str, args: &[&str], env: &[(&str, &str)]) -> (String, String) {
@@ -138,4 +140,40 @@ fn locked_memory_page_tables_and_thread_self() {
 fn pending_signals_are_limited_as_on_linux() {
     let (stdout, _) = output("musl/sigpending", &[], &[]);
     assert_eq!(stdout, "end 0\n");
+}
+
+#[test]
+fn scheduling_calls_reach_another_process_as_on_linux() {
+    let (stdout, _) = output("musl/sched_other", &[], &[]);
+    assert_eq!(stdout, "end 0\n");
+
+    // With CAP_SYS_NICE, for the real-time policies.
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-sched-{}", std::process::id()));
+    let (home, context) = (root.join("home"), root.join("context"));
+    std::fs::create_dir_all(&context).expect("create the folder");
+    std::fs::copy(fixture("musl/sched_other"), context.join("sched")).expect("copy");
+    std::fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY sched /sched\nENTRYPOINT [\"/sched\"]\n",
+    )
+    .expect("write");
+    let elfo = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::null())
+            .output_in_time()
+            .expect("run the loader")
+    };
+    let built = elfo(&["build", "-t", "sched:1", context.to_str().expect("utf8")]);
+    assert!(built.status.success(), "{}", describe(&built));
+    let run = elfo(&["run", "--rm", "--cap-add", "SYS_NICE", "sched:1", "capable"]);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "end 0\n",
+        "{}",
+        describe(&run)
+    );
 }

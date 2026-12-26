@@ -748,8 +748,8 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
             std::thread::yield_now();
             0
         }
-        SYS_SCHED_GETAFFINITY => info::sched_getaffinity(a[0], a[1], a[2]),
-        SYS_SCHED_SETAFFINITY => info::sched_setaffinity(a[0], a[1], a[2]),
+        SYS_SCHED_GETAFFINITY => sched::sched_getaffinity(a[0], a[1], a[2]),
+        SYS_SCHED_SETAFFINITY => sched::sched_setaffinity(a[0], a[1], a[2]),
         SYS_GETCPU => info::getcpu(a[0], a[1]),
         SYS_MBIND | SYS_SET_MEMPOLICY => info::set_memory_policy(),
         SYS_GET_MEMPOLICY => info::get_memory_policy(a[0], a[1], a[2]),
@@ -760,6 +760,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => {
             sched::sched_priority_limit(a[0], nr == SYS_SCHED_GET_PRIORITY_MAX)
         }
+        148 => sched::sched_rr_get_interval(a[0], a[1]),
         SYS_GETPRIORITY => sched::getpriority(a[0], a[1]),
         SYS_SETPRIORITY => sched::setpriority(a[0], a[1], a[2]),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),
