@@ -3136,11 +3136,17 @@ fn a_foreground_run_is_apart_from_its_client() {
     if !image(&home, &ctx) {
         return;
     }
-    let script = "read a; echo a=$a; read b; /bin/busybox sleep 1; echo b=$b; exit 7";
+    let share = folder("share-front");
+    let volume = format!("{}:/share", share.display());
+    // Its input ends with that client: it goes on until the test has seen it, however long that
+    // takes, and leaves by itself if the test does not come.
+    let script = "read a; echo a=$a; read b; n=0; while [ ! -e /share/$0 ] && [ $n -lt 600 ]; do \
+                  /bin/busybox sleep 0.1; n=$((n+1)); done; echo b=$b; exit 7";
     for sandbox in ["2", "1", "0"] {
         let name = format!("f{sandbox}");
         let mut client = Command::new(env!("CARGO_BIN_EXE_elfo"))
-            .args(["run", "-i", "--name", &name, "bb", "sh", "-c", script])
+            .args(["run", "-i", "--name", &name, "-v", &volume])
+            .args(["bb", "sh", "-c", script, &name])
             .env("ELFO_HOME", &home)
             .env("ELFO_SANDBOX", sandbox)
             .stdin(Stdio::piped())
@@ -3169,6 +3175,7 @@ fn a_foreground_run_is_apart_from_its_client() {
         drop(typed);
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!text(&elfo(&home, &["ps", "-q"])).trim().is_empty());
+        std::fs::write(share.join(&name), "").expect("write");
         // Its input was closed with the client that was killed, as with Docker (`StdinOnce`).
         drop(to);
         let all = (Some(7), "a=one\nb=\n".to_string(), String::new());
