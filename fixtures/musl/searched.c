@@ -1,6 +1,8 @@
 // What a user finds below a folder that they may not search (`may_lookup` of Linux).
 //   searched BASE: prints, for the calls that name something there, what each answers.
 //   searched: where it is, and whether it can look there.
+//   searched replaced BASE: whether a user goes through BASE/open, until somebody outside puts
+//   the closed BASE/shut in its place.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -134,8 +136,33 @@ static void as_user(const char *title, int secret, int sub) {
     waitpid(p, 0, 0);
 }
 
+static int replaced(void) {
+    struct stat s;
+    mkdir("open", 0755);
+    mkdir("shut", 0700);
+    make("open/file", "x");
+    make("shut/file", "x");
+    if (setgid(1000) || setuid(1000))
+        return perror("user"), 2;
+    int through = 0;
+    char whole[300];
+    strcat(getcwd(whole, 256), "/open/file");
+    for (int i = 0; i < 2000; i++) {
+        int r = stat(whole, &s);
+        if (r != 0 && errno == EACCES)
+            return printf("open\nclosed\n"), 0;
+        // Between the two moves nothing is there.
+        if (r == 0 && ++through == 20)
+            write(2, "open\n", 5);
+        usleep(5000);
+    }
+    return printf("still open\n"), 1;
+}
+
 int main(int argc, char **argv) {
     umask(022);
+    if (argc == 3 && strcmp(argv[1], "replaced") == 0)
+        return chdir(argv[2]) ? 2 : replaced();
     if (argc < 2) {
         char here[256];
         struct stat s;

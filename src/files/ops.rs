@@ -76,20 +76,30 @@ pub fn folders_in_memory(
     })
 }
 
-/// While this answers the same, the folder `guest` and those that lead to it let through who they
-/// did. `seen`: how much of the path [`folders_in_memory`] looks at each time. None if one of the
-/// others may change without a count: where Windows changes them too, or on a server.
-pub fn folders_on_disk(guest: &str, seen: usize) -> Option<[u64; 2]> {
+/// What tells that the folder `guest` and those that lead to it still let through who they did.
+/// `seen`: how much of the path [`folders_in_memory`] looks at each time. None if they may change
+/// without telling, on a server.
+pub fn folders_on_disk(guest: &str, seen: usize) -> Option<Folders> {
     let counts = [follow::folders(), permissions::count()];
+    let mut own = true;
     let mut part = guest;
     while part.len() > seen {
         let (volume, _) = volume_of(part)?;
-        if nfs::is_remote(part) || !crate::hostfs::own(&volume.host) {
+        if nfs::is_remote(part) {
             return None;
         }
+        own &= crate::hostfs::own(&volume.host);
         part = &part[..volume.guest.rfind('/').unwrap_or(0)];
     }
-    Some(counts)
+    Some(Folders { counts, own })
+}
+
+/// See [`folders_on_disk`].
+pub struct Folders {
+    /// While they are the same, no guest changed one of the folders.
+    pub counts: [u64; 2],
+    /// Nobody else can, either: none is in a bind mount, where the programs of Windows do.
+    pub own: bool,
 }
 
 /// What [`walk`] went through that its caller has to look at.

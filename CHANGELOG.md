@@ -26,6 +26,11 @@ All notable changes to this project are written here. The format follows
 - A user that is not root opens the files of a named volume without asking Windows again about each folder on the
   way: a folder it went through is looked at again only after a mode or an owner was given or a folder renamed. An
   open went from 204 us to 135, and 16 processes from 10,919 files per second to 32,191.
+- The same in a bind mount, and for a name in a folder that is not there: asking each folder on the way whether the user
+  may search it cost a user that is not root more than the call itself. A `stat` in a bind mount went from 51 us to 19, of
+  a name that is not there from 67 to 25, and in a missing folder of a named volume from 153 to 52. What a guest does to a
+  folder is seen by the next call; when a program of Windows puts another folder in the place of one the user was going
+  through, the modes of the new one hold after a tenth of a second at the latest.
 - A call that is given a buffer no longer waits for another thread of the program that is mapping
   a file, when the buffer can already be used. With four threads that map files of a volume beside
   four that read them, the readers went from 8,400 to 12,500 files per second, and `fstat` beside

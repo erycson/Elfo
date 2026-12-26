@@ -3,11 +3,12 @@
 //! check starts with a test of one integer.
 
 use crate::files::{self, S_IFDIR, S_IFMT, S_IFREG, Stat};
-use crate::sys::errno::EEXIST;
+use crate::sys::errno::{EEXIST, ENOENT, ENOTDIR};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 const EPERM: i64 = 1;
 const EACCES: i64 = 13;
@@ -275,12 +276,17 @@ fn parent(g: &str) -> &str {
     }
 }
 
-/// The credentials and what [`files::ops::folders_on_disk`] said of the folders.
+/// The credentials and the counts of [`files::ops::folders_on_disk`].
 type Since = (u64, [u64; 2]);
 
+/// How long a folder that lets the user through is taken to do so where the programs of Windows
+/// may put another one in its place, which no count tells.
+const UNSEEN: Duration = Duration::from_millis(100);
+
 thread_local! {
-    /// The folders on disk this thread was let through, all the way from the root, and since when.
-    static PASSED: RefCell<(Since, HashSet<String>)> = RefCell::default();
+    /// The folders on disk this thread was let through, all the way from the root, with when that
+    /// was where only [`UNSEEN`] ends it, and since when nothing changed.
+    static PASSED: RefCell<(Since, HashMap<String, Option<Instant>>)> = RefCell::default();
 }
 
 /// A name is looked up in the folder `above`: it and those that lead to it, no higher than `from`,
@@ -302,19 +308,23 @@ fn may_search(from: &str, above: &str) -> Result<(), i64> {
         return Ok(());
     }
     // Read before the folders: a change that comes in between makes the next one look again.
-    let since = files::ops::folders_on_disk(above, seen).map(|f| (stamp(), f));
+    let since = files::ops::folders_on_disk(above, seen)
+        .map(|f| ((stamp(), f.counts), (!f.own).then(Instant::now)));
     let way = if from == "/" {
         above.to_string()
     } else {
         format!("{from}\0{above}")
     };
-    if let Some(since) = since {
+    if let Some((since, now)) = since {
         let known = PASSED.with_borrow_mut(|(when, folders)| {
             if *when != since || folders.len() > 1000 {
                 *when = since;
                 folders.clear();
             }
-            folders.contains(&way)
+            folders.get(&way).is_some_and(|at| match at.zip(now) {
+                Some((at, now)) => now.duration_since(at) < UNSEEN,
+                None => true,
+            })
         });
         if known {
             return Ok(());
@@ -335,14 +345,16 @@ fn may_search(from: &str, above: &str) -> Result<(), i64> {
         match files::ops::stat_guest(&above[..end]) {
             Ok(s) if !passes(&s) => return Err(-EACCES),
             Ok(_) => {}
-            // What does not exist is reported by the file system itself.
+            // What does not exist is reported by the file system itself. A folder that comes to be
+            // there lets all through, or its mode or its new name is counted.
+            Err(e) if e == -ENOENT || e == -ENOTDIR => break,
             Err(_) => return Ok(()),
         }
     }
-    if let Some(since) = since {
+    if let Some((since, now)) = since {
         PASSED.with_borrow_mut(|(when, folders)| {
             if *when == since {
-                folders.insert(way);
+                folders.insert(way, now);
             }
         });
     }

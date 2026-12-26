@@ -212,11 +212,38 @@ fn a_container_hides_closed_folders_from_its_user() {
         let said = elfo(&[&run[..], &["searched:1", base]].concat());
         assert_eq!(said, SEARCHED, "{base}");
     }
+    a_closed_folder_put_there_by_windows_is_seen(&root);
     // Docker takes the process there before it gives it its user.
     let there = ["-w", "/data/base/secret", "-u", "2000", "searched:1"];
     let said = elfo(&[&run[..], &there].concat());
     assert_eq!(said, "/data/base/secret: sub=EACCES\n");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A user goes through a folder of a bind mount until a program of Windows puts a closed one in
+/// its place, however often the open one let them through before.
+fn a_closed_folder_put_there_by_windows_is_seen(root: &std::path::Path) {
+    let bind = root.join("bind").join("replaced");
+    std::fs::create_dir_all(&bind).expect("create the folder");
+    let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "-v", &format!("{}:/bind", bind.display())])
+        .args(["searched:1", "replaced", "/bind"])
+        .env("ELFO_HOME", root.join("home"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_in_time()
+        .expect("run the loader");
+    let mut told = String::new();
+    let mut err = std::io::BufReader::new(run.stderr.take().expect("piped"));
+    while !told.ends_with("open\n") {
+        let n = std::io::BufRead::read_line(&mut err, &mut told).expect("read");
+        assert_ne!(n, 0, "{told}");
+    }
+    std::fs::rename(bind.join("open"), bind.join("away")).expect("move the open one");
+    std::fs::rename(bind.join("shut"), bind.join("open")).expect("move the closed one");
+    let out = run.wait_with_output().expect("wait");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "open\nclosed\n");
 }
 
 /// Makes every creator wait with the name on disk and nothing recorded yet, far longer than a
