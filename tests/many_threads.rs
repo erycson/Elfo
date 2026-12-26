@@ -1,7 +1,7 @@
 //! A program with many threads under a memory limit, and what a container says of its processors.
 
 mod common;
-use common::{InTime, describe, fixture, run_loader};
+use common::{InTime, bound_commit, describe, fixture, run_loader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -67,27 +67,6 @@ fn who_waits_runs_first_on_a_busy_processor() {
         .collect();
     // In the two seconds of each. One turn of the busy ones for each would make it some fifty.
     assert!(counts.iter().all(|&n| n > 400), "{out}");
-}
-
-/// Puts `process` under a Job that lets each process commit `bytes`. It is closed with the test.
-fn bound_commit(process: &std::process::Child, bytes: usize) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    // SAFETY: plain data of the size passed and valid handles.
-    unsafe {
-        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        l.ProcessMemoryLimit = bytes;
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        let size = size_of_val(&l) as u32;
-        let info = (&raw const l).cast();
-        assert!(SetInformationJobObject(job, JobObjectExtendedLimitInformation, info, size) != 0);
-        assert!(AssignProcessToJobObject(job, process.as_raw_handle().cast()) != 0);
-    }
 }
 
 /// 24 GB of stacks, of which next to nothing is touched, where Windows lets the process commit 4.
@@ -217,32 +196,25 @@ fn processors_are_counted_the_same_everywhere() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The memory of the machine, in MiB.
-fn machine_memory() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: the struct carries its size.
-    unsafe {
-        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
-        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        assert!(GlobalMemoryStatusEx(&mut m) != 0);
-        m.ullTotalPhys >> 20
-    }
-}
-
 /// Buffers of system calls, signal stacks and thread stacks in memory never touched before, both
-/// committed whole and, when it is more than a process may commit, only as it is touched.
+/// committed whole and, when it is more than may be committed, only as it is touched.
 #[test]
 fn memory_never_touched_reaches_the_kernel() {
+    const COMMIT: usize = 4 << 30;
     let Some((root, home)) = image("untouched", "untouched") else {
         return;
     };
-    for size in ["64".to_string(), (machine_memory() * 3 / 4).to_string()] {
+    for size in ["64", "16384"] {
         for limit in [&[][..], &["-m", "1g"]] {
             for file in ["", "/file"] {
                 let mut all = vec!["run", "--rm"];
                 all.extend(limit);
-                all.extend(["p:1", file, &size]);
-                let o = elfo(&home, &all);
+                all.extend(["p:1", file, size]);
+                let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+                    .args(&all)
+                    .env("ELFO_HOME", &home)
+                    .output_within(COMMIT)
+                    .expect("run the loader");
                 assert_eq!(
                     String::from_utf8_lossy(&o.stdout),
                     "parent 0\nchild 0\nstatus 0, parent's 1\n",

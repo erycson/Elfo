@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 mod in_time;
 #[allow(unused_imports)]
-pub use in_time::InTime;
+pub use in_time::{InTime, bound_commit};
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

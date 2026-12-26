@@ -444,16 +444,24 @@ fn the_oom_killer_takes_the_guilty_one_and_the_others_go_on() {
         &["build", "-t", "starve:1", ctx.to_str().expect("utf8")],
     );
     let limit = ["-m", "64m", "--memory-swap", "64m"];
+    // What Windows gives to each process, instead of all that the machine has.
+    const COMMIT: usize = 4 << 30;
     for (name, options, program) in [
         ("limit", &limit[..], &["0", "400"][..]),
-        // More than one process may commit in any machine of today, with and without a limit.
+        // More than Windows gives, with and without a limit.
         ("commit", &[], &["2000"]),
         ("both", &["-m", "512m"], &["2000"]),
     ] {
         let start = std::time::Instant::now();
         let args = [&["run", "--name", name], options, &["starve:1"], program].concat();
+        let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(&args)
+            .env("ELFO_HOME", &home)
+            .output_within(COMMIT)
+            .expect("run the loader");
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
         assert_eq!(
-            ok(&home, &args).trim(),
+            String::from_utf8_lossy(&o.stdout).trim(),
             "hog 0x9\nother answers x, status 0",
             "{name}"
         );

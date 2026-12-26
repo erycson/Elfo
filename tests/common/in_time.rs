@@ -15,6 +15,11 @@ use windows_sys::Win32::System::Diagnostics::Debug::{MiniDumpNormal, MiniDumpWri
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessId, GetProcessTimes, OpenProcess, PROCESS_ALL_ACCESS,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
@@ -33,6 +38,8 @@ fn deadline() -> Duration {
 pub trait InTime {
     /// Like `output`. Past the deadline it panics, with the output so far.
     fn output_in_time(&mut self) -> io::Result<Output>;
+    /// Like `output_in_time`, for what takes all the memory it can: see [`bound_commit`].
+    fn output_within(&mut self, bytes: usize) -> io::Result<Output>;
     /// Like `status`, the same way.
     fn status_in_time(&mut self) -> io::Result<ExitStatus>;
     /// Like `spawn`; past the deadline the program ends, and whoever waits for it or for its
@@ -42,27 +49,11 @@ pub trait InTime {
 
 impl InTime for Command {
     fn output_in_time(&mut self) -> io::Result<Output> {
-        // As `output` does when it is not told of an input; here there is never one.
-        self.stdin(Stdio::null());
-        let mut child = self.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let end = Instant::now() + deadline();
-        let out = collect(child.stdout.take().expect("piped"));
-        let err = collect(child.stderr.take().expect("piped"));
-        let finished = wait(&child, end) && out.finished(end) && err.finished(end);
-        if !finished {
-            end_tree(child.id());
-            panic!(
-                "{self:?} did not end in {:?}\nstdout:\n{}\nstderr:\n{}",
-                deadline(),
-                String::from_utf8_lossy(&out.so_far()),
-                String::from_utf8_lossy(&err.so_far())
-            );
-        }
-        Ok(Output {
-            status: child.wait()?,
-            stdout: out.so_far(),
-            stderr: err.so_far(),
-        })
+        output(self, None)
+    }
+
+    fn output_within(&mut self, bytes: usize) -> io::Result<Output> {
+        output(self, Some(bytes))
     }
 
     fn status_in_time(&mut self) -> io::Result<ExitStatus> {
@@ -95,6 +86,53 @@ impl InTime for Command {
         });
         Ok(child)
     }
+}
+
+/// Puts `child` under a Job that lets it, and each process that it starts, commit `bytes`, instead
+/// of all that the machine has. The Job is gone with the last of them.
+pub fn bound_commit(child: &Child, bytes: usize) {
+    // SAFETY: plain data of the size passed and valid handles.
+    unsafe {
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        l.ProcessMemoryLimit = bytes;
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let size = size_of_val(&l) as u32;
+        let info = (&raw const l).cast();
+        assert!(SetInformationJobObject(job, JobObjectExtendedLimitInformation, info, size) != 0);
+        assert!(AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE) != 0);
+        CloseHandle(job);
+    }
+}
+
+fn output(command: &mut Command, bytes: Option<usize>) -> io::Result<Output> {
+    // As `output` does when it is not told of an input; here there is never one.
+    command.stdin(Stdio::null());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(bytes) = bytes {
+        bound_commit(&child, bytes);
+    }
+    let end = Instant::now() + deadline();
+    let out = collect(child.stdout.take().expect("piped"));
+    let err = collect(child.stderr.take().expect("piped"));
+    let finished = wait(&child, end) && out.finished(end) && err.finished(end);
+    if !finished {
+        end_tree(child.id());
+        panic!(
+            "{command:?} did not end in {:?}\nstdout:\n{}\nstderr:\n{}",
+            deadline(),
+            String::from_utf8_lossy(&out.so_far()),
+            String::from_utf8_lossy(&err.so_far())
+        );
+    }
+    Ok(Output {
+        status: child.wait()?,
+        stdout: out.so_far(),
+        stderr: err.so_far(),
+    })
 }
 
 fn wait(child: &Child, end: Instant) -> bool {
