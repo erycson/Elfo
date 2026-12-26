@@ -21,7 +21,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
-Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `forkmany`, `jobs` e `cut`.
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `jobs` e `cut`.
 
 ## Fixtures
 
@@ -77,6 +77,7 @@ Uma linha por módulo em `src\`.
 | `process` | `fork`, `clone`, wait e exit |
 | `procfs` | `/proc` virtual |
 | `procs` | Auxiliares da árvore de processos do contêiner |
+| `top` | Os processos de um contêiner como o `ps` os mostra, para o `top` |
 | `project` | Comandos do Compose |
 | `ram`, `ram/*` | Arquivos em RAM (common, cursor, holder, space) |
 | `registry` | Pull, push, autenticação e busca via WinHTTP |

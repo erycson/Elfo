@@ -21,7 +21,7 @@ Some source files use CRLF line endings. Keep each file's line endings when you 
 
 Unit tests live next to the code. Integration tests live in `tests\`; they run the real `elfo` binary (`env!("CARGO_BIN_EXE_elfo")`) against fixtures and set `ELFO_HOME` to a temporary folder. Shared helpers are in `tests\common\mod.rs`: `fixture`, `run_loader` and `describe`.
 
-Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `forkmany`, `jobs` and `cut`.
+Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `jobs` and `cut`.
 
 ## Fixtures
 
@@ -77,6 +77,7 @@ One line per module in `src\`.
 | `process` | `fork`, `clone`, wait and exit |
 | `procfs` | Virtual `/proc` |
 | `procs` | Container process tree helpers |
+| `top` | The processes of a container as `ps` shows them, for `top` |
 | `project` | Compose commands |
 | `ram`, `ram/*` | RAM files (common, cursor, holder, space) |
 | `registry` | WinHTTP pull, push, auth and search |

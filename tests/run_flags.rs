@@ -1708,6 +1708,11 @@ fn host_writes_in_a_bind_raise_inotify() {
         })
         .collect();
     lines.dedup();
+    // Who writes on Windows may be kept from the processor between creating the file and writing
+    // it for longer than a file is quiet: it is then told as two writes.
+    while let Some(i) = (4..lines.len()).find(|&i| lines[i - 3..i - 1] == lines[i - 1..=i]) {
+        lines.drain(i - 1..=i);
+    }
     assert_eq!(
         lines,
         [
@@ -1723,6 +1728,68 @@ fn host_writes_in_a_bind_raise_inotify() {
         ],
         "{after} BEFORE {before}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Many changes of the guest in a bind mount, one after the other: each is told once, however
+/// long the guest is kept from the processor between making it and saying so.
+#[test]
+fn what_a_guest_does_in_a_bind_is_told_once() {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return;
+    }
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-toldonce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, ctx, data) = (root.join("home"), root.join("ctx"), root.join("data"));
+    std::fs::create_dir_all(&ctx).expect("create the folder");
+    std::fs::create_dir_all(&data).expect("create the folder");
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::write(
+        ctx.join("many.sh"),
+        "B=/bin/busybox\n\
+         $B inotifyd - /data:nmyd >/ev & P=$!\n\
+         until $B grep -q probe /ev; do $B touch /data/probe; $B rm /data/probe; $B sleep 0.1; done\n\
+         i=0\n\
+         while [ $i -lt 40 ]; do\n\
+         i=$((i+1)); echo x >/data/f$i; $B mv /data/f$i /data/g$i; $B rm /data/g$i\n\
+         done\n\
+         $B touch /data/last\n\
+         until $B grep -q last /ev; do $B sleep 0.1; done\n\
+         $B sleep 0.5\n\
+         $B kill $P\n\
+         $B cat /ev\n",
+    )
+    .expect("write");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY busybox /bin/sh\nCOPY many.sh /many.sh\n",
+    )
+    .expect("write");
+    ok(&home, &["build", "-t", "bb:1", ctx.to_str().expect("utf8")]);
+    let volume = format!("{}:/data", data.display());
+    let args = [
+        "run",
+        "--rm",
+        "-v",
+        &volume,
+        "bb:1",
+        "/bin/busybox",
+        "sh",
+        "/many.sh",
+    ];
+    let out = ok(&home, &args);
+    let seen: Vec<&str> = (out.lines())
+        .filter(|l| !l.ends_with("\tprobe") && !l.ends_with("\tlast"))
+        .collect();
+    let mut expected = Vec::new();
+    for i in 1..=40 {
+        for (event, name) in [("n", "f"), ("m", "f"), ("y", "g"), ("d", "g")] {
+            expected.push(format!("{event}\t/data\t{name}{i}"));
+        }
+    }
+    assert_eq!(seen, expected, "{out}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

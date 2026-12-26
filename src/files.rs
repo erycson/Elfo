@@ -1578,6 +1578,7 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
         return open_path(guest, flags, mode);
     }
     let existed = flags & O_CREAT == 0 || ops::stat_guest(guest).is_ok();
+    let plan = (!existed).then(|| inotify::plan(&[(guest, inotify::CREATED)]));
     let r = open_path(guest, flags, mode);
     if r >= 0 {
         if !existed {
@@ -1585,6 +1586,7 @@ fn open_mode(guest: &str, flags: u64, mode: u32) -> i64 {
         }
         watch_fd(r as u64, inotify::IN_OPEN);
     }
+    drop(plan);
     r
 }
 
@@ -2462,6 +2464,18 @@ fn watch_fd(fd: u64, bits: u32) {
     }
 }
 
+/// The file on disk open at `fd` is about to be written.
+fn plan_write(fd: u64) -> Option<inotify::Plan> {
+    if !inotify::active() {
+        return None;
+    }
+    let name = with_fd(fd, |e| match e {
+        Fd::File { name, .. } => Some(name.clone()),
+        _ => None,
+    });
+    Some(inotify::plan(&[(&name.ok()??, inotify::MODIFIED)]))
+}
+
 /// The mark of the open file description of a file or folder.
 fn description(e: &Fd) -> Option<&locks::Mark> {
     match e {
@@ -2496,6 +2510,9 @@ fn closing(e: &Fd, here: usize) -> Option<(u32, String, bool)> {
 fn released(entries: impl IntoIterator<Item = Fd>) {
     for e in entries {
         let event = closing(&e, 1);
+        let _plan = (event.as_ref())
+            .filter(|e| e.0 == inotify::IN_CLOSE_WRITE)
+            .map(|e| inotify::plan(&[(&e.1, inotify::MODIFIED)]));
         drop(e);
         if let Some((bits, name, dir)) = event {
             inotify::event(bits, &name, dir);
@@ -3294,6 +3311,7 @@ fn write_device(dev: Dev, len: usize) -> Result<usize, i64> {
 
 /// write(fd, data) for files (stdout/stderr are handled in sys::io).
 pub fn write(fd: u64, data: &[u8]) -> i64 {
+    let _plan = plan_write(fd);
     let r = write_fd(fd, data);
     if r > 0 {
         watch_fd(fd, inotify::IN_MODIFY);
@@ -3435,6 +3453,7 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
 
 /// pwrite: writes at `off` without touching the descriptor's position.
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    let _plan = plan_write(fd);
     let mut r = pwrite_fd(fd, off, data);
     if r == Err(-EBADF)
         && let Some(o) = object(fd)
@@ -3493,6 +3512,7 @@ fn pwrite_fd(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 
 /// ftruncate: resizes a file open for writing.
 pub fn truncate(fd: u64, len: u64) -> i64 {
+    let _plan = plan_write(fd);
     let r = truncate_fd(fd, len);
     if r == 0 {
         watch_fd(fd, inotify::IN_MODIFY);

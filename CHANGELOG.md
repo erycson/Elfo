@@ -28,6 +28,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- What a program does to files in a bind mount is told once to `inotify`. On a busy machine the notice
+  of Windows could come before the program was done, and pass for a change made on Windows. A file
+  made and renamed or removed at once no longer appears to move back to its first name.
 - `top` shows the command lines of the programs, as `docker top` does, and not the names of Windows
   processes. It takes the options of `ps`: `-ef` (the default), `aux`, and `-o` or `-eo` with columns.
 - `attach` and `start` of a paused container are refused with the messages of Docker, and `kill` of one

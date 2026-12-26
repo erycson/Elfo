@@ -637,11 +637,15 @@ fn with_warning(
     dirfd: u64,
     path: &str,
     follow: bool,
+    kind: u32,
     warning: impl Fn(&str),
     mut f: impl FnMut(&str) -> Result<(), i64>,
 ) -> Result<(), i64> {
     let mut done = String::new();
+    let mut plan = None;
     let r = with_new_path(dirfd, path, follow, |g| {
+        // Before it is done, or its notice from Windows would pass for a change of the host.
+        plan = Some(inotify::plan(&[(g, kind)]));
         let r = f(g);
         if r.is_ok() {
             done = g.to_string();
@@ -669,6 +673,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
         dirfd,
         path,
         false,
+        inotify::CREATED,
         |g| inotify::event(inotify::IN_CREATE, g, true),
         |g| {
             not_virtual(g)?;
@@ -721,6 +726,7 @@ pub fn remove(dirfd: u64, path: &str, dir: bool) -> Result<(), i64> {
         dirfd,
         path,
         false,
+        inotify::GONE,
         |g| {
             if dir {
                 follow::moved();
@@ -855,6 +861,13 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
     }
     let is_dir = |g: &str| inotify::active() && stat_guest(g).is_ok_and(|s| s.is_dir());
     let (dir, other_dir) = (is_dir(&origin), swap && is_dir(&destination));
+    let all = [
+        (origin.as_str(), inotify::GONE),
+        (&destination, inotify::CREATED),
+        (&destination, inotify::GONE),
+        (&origin, inotify::CREATED),
+    ];
+    let _plan = inotify::plan(if swap { &all } else { &all[..2] });
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => rename_ram(t, &a, &b, taken),
         (None, None) if swap => exchange_disk(t, &origin, &destination),
@@ -1187,6 +1200,7 @@ fn link_names(origin: &str, parted: Option<&Parted>, to_fd: u64, to: &str) -> Re
     crate::cred::create(&destination)?;
     // Two names for the same file: the volume cache does not tell the two paths apart.
     crate::files::cache::turn_off_global("hard link");
+    let _plan = inotify::plan(&[(&destination, inotify::CREATED)]);
     let r = with(|t| match (ram_key(t, &origin), ram_key(t, &destination)) {
         (Some(a), Some(b)) => {
             if !Space::same_mount(&a, &b) {
@@ -1284,6 +1298,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
         dirfd,
         path,
         false,
+        inotify::CREATED,
         |g| inotify::event(inotify::IN_CREATE, g, false),
         |g| {
             new_name(path, g)?;
@@ -1379,6 +1394,7 @@ fn change_node(node: &Arc<RamNode>, change: Change) -> Result<(), i64> {
 }
 
 fn change_guest(g: &str, change: Change) -> Result<(), i64> {
+    let _plan = inotify::plan(&[(g, inotify::MODIFIED)]);
     let r = change_guest_without_warning(g, change);
     if r.is_ok() {
         inotify::event(inotify::IN_ATTRIB, g, false);
@@ -1510,6 +1526,7 @@ fn change_fd(fd: u64, change: Change) -> Result<(), i64> {
                 Ok(None)
             }
             Some(Some(Fd::File { f, name, .. })) if lost_name(&t.root, name, f) => {
+                let _plan = inotify::plan(&[(name, inotify::MODIFIED)]);
                 change_handle(&t.root, name, f, change)?;
                 inotify::event(inotify::IN_ATTRIB, name, false);
                 Ok(None)
@@ -1642,6 +1659,7 @@ pub fn truncate_path(path: &str, len: u64) -> Result<(), i64> {
             }
             resolve(&t.root, g).map(Err)
         })?;
+        let _plan = inotify::plan(&[(g, inotify::MODIFIED)]);
         let r = match target {
             Ok::<Arc<RamNode>, _>(n) => n.set_len(len),
             Err(p) => crate::hostfs::Open::new()
@@ -1692,6 +1710,7 @@ pub fn make_node(dirfd: u64, path: &str, mode: u32) -> Result<(String, u64), i64
         dirfd,
         path,
         false,
+        inotify::CREATED,
         |g| {
             made.replace(g.to_string());
             inotify::event(inotify::IN_CREATE, g, false);

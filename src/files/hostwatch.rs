@@ -238,12 +238,12 @@ fn look(name: &str) -> Option<(u64, u64)> {
 /// The gathered notices as changes: the two halves of a move together.
 fn changes(notices: Vec<Notice>) -> Vec<HostEvent> {
     // What left one folder and arrived in another is the same file.
-    let arrived: HashMap<i64, usize> = notices
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.action == FILE_ACTION_ADDED && n.id != 0)
-        .map(|(i, n)| (n.id, i))
-        .collect();
+    let mut arrived: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (i, n) in notices.iter().enumerate() {
+        if n.action == FILE_ACTION_ADDED && n.id != 0 {
+            arrived.entry(n.id).or_default().push(i);
+        }
+    }
     // A name that is removed and taken again in one go was replaced, not deleted.
     let taken: HashMap<&str, usize> = notices
         .iter()
@@ -260,8 +260,12 @@ fn changes(notices: Vec<Notice>) -> Vec<HostEvent> {
         match n.action {
             FILE_ACTION_ADDED if moved.contains(&i) => {}
             FILE_ACTION_ADDED => out.push(HostEvent::Added(n.name.clone(), n.dir)),
-            FILE_ACTION_REMOVED => match arrived.get(&n.id) {
-                Some(&to) => {
+            // It arrives after it left: what came before is how the file was made.
+            FILE_ACTION_REMOVED => match arrived
+                .get(&n.id)
+                .and_then(|all| all.iter().copied().find(|&to| to > i))
+            {
+                Some(to) => {
                     moved.insert(to);
                     let to = notices[to].name.clone();
                     out.push(HostEvent::Moved(n.name.clone(), to, n.dir));
@@ -380,5 +384,43 @@ fn watch() {
             }
             !quiet
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_move_goes_from_what_left_to_what_came_after() {
+        let notice = |action, name: &str| Notice {
+            action,
+            name: name.to_string(),
+            id: 7,
+            dir: false,
+            attributes: false,
+        };
+        // Made, renamed and removed in one go: one move, not another one back.
+        let all = changes(vec![
+            notice(FILE_ACTION_ADDED, "d/f"),
+            notice(FILE_ACTION_RENAMED_OLD_NAME, "d/f"),
+            notice(FILE_ACTION_RENAMED_NEW_NAME, "d/g"),
+            notice(FILE_ACTION_REMOVED, "d/g"),
+        ]);
+        assert!(matches!(
+            &all[..],
+            [HostEvent::Added(..), HostEvent::Moved(a, b, _), HostEvent::Removed(..)]
+                if a == "d/f" && b == "d/g"
+        ));
+        // Between two folders Windows tells of a removal and a creation.
+        let all = changes(vec![
+            notice(FILE_ACTION_REMOVED, "d/f"),
+            notice(FILE_ACTION_ADDED, "d/sub/f"),
+            notice(FILE_ACTION_REMOVED, "d/sub/f"),
+        ]);
+        assert!(matches!(
+            &all[..],
+            [HostEvent::Moved(a, b, _), HostEvent::Removed(..)] if a == "d/f" && b == "d/sub/f"
+        ));
     }
 }

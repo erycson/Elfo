@@ -8,6 +8,7 @@
 use crate::ram::common;
 use crate::sys::errno::*;
 use crate::tree;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -686,9 +687,12 @@ pub enum HostEvent {
 }
 
 /// The kinds of what a guest did to a name.
-const CREATED: u32 = 1;
-const MODIFIED: u32 = 2;
-const GONE: u32 = 3;
+pub const CREATED: u32 = 1;
+pub const MODIFIED: u32 = 2;
+pub const GONE: u32 = 3;
+/// With one of them: the guest is at it, and `size` is its process. Windows may tell of the change
+/// before the guest gets to say that it is done.
+const UNDER_WAY: u32 = 1 << 31;
 /// Changes remembered.
 const RECENT: usize = 4096;
 /// Milliseconds within which a notice of Windows may be the echo of what a guest did.
@@ -741,6 +745,78 @@ fn now() -> u64 {
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 
+thread_local! {
+    /// What this thread is about to do to files on disk: the place in the ring, the name's hash
+    /// and the kind.
+    static PLANNED: RefCell<Vec<(u64, u64, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Changes a guest is about to make. What is not told as done until this is dropped did not
+/// happen.
+pub struct Plan(Vec<u64>);
+
+/// Remembers, before the fact, the changes (`(path, kind)`) that [`event`], [`deleted`],
+/// [`renamed`] or [`exchanged`] will tell from this thread.
+pub fn plan(changes: &[(&str, u32)]) -> Plan {
+    let mut places = Vec::new();
+    if shared_watches().load(Ordering::Relaxed) == 0 {
+        return Plan(places);
+    }
+    let names: Vec<(String, u32)> = (changes.iter())
+        .map(|&(path, kind)| (named(path).1, kind))
+        .filter(|(name, _)| name.starts_with('d'))
+        .collect();
+    if names.is_empty() {
+        return Plan(places);
+    }
+    let _t = lock();
+    for (name, kind) in names {
+        let name = hash(&name);
+        let change = Change {
+            name,
+            kind: kind | UNDER_WAY,
+            size: u64::from(self_pid()),
+            written: 0,
+            at: now(),
+        };
+        if let Some(i) = record(change) {
+            PLANNED.with_borrow_mut(|p| p.push((i, name, kind)));
+            places.push(i);
+        }
+    }
+    Plan(places)
+}
+
+impl Drop for Plan {
+    fn drop(&mut self) {
+        let left = PLANNED.with_borrow_mut(|p| {
+            let all = p.len();
+            p.retain(|(i, ..)| !self.0.contains(i));
+            all != p.len()
+        });
+        if !left {
+            return;
+        }
+        let _t = lock();
+        let Some(r) = recent() else { return };
+        for &i in &self.0 {
+            let c = &mut r.ring[i as usize % RECENT];
+            if i + RECENT as u64 >= r.next && c.kind & UNDER_WAY != 0 {
+                c.kind = 0;
+            }
+        }
+    }
+}
+
+/// Puts `change` in the ring and says where. With the lock held.
+fn record(change: Change) -> Option<u64> {
+    let r = recent()?;
+    let i = r.next;
+    r.ring[i as usize % RECENT] = change;
+    r.next += 1;
+    Some(i)
+}
+
 /// Remembers what was done to `name`, if it is a file on disk. With the lock held.
 fn note(name: &str, kind: u32) {
     if !name.starts_with('d') {
@@ -751,15 +827,25 @@ fn note(name: &str, kind: u32) {
     } else {
         (0, 0)
     };
-    if let Some(r) = recent() {
-        r.ring[r.next as usize % RECENT] = Change {
-            name: hash(name),
-            kind,
-            size,
-            written,
-            at: now(),
-        };
-        r.next += 1;
+    let change = Change {
+        name: hash(name),
+        kind,
+        size,
+        written,
+        at: now(),
+    };
+    // In the place of its plan, whose notice may have come already.
+    let planned = PLANNED.with_borrow_mut(|p| {
+        let at = p.iter().position(|p| (p.1, p.2) == (change.name, kind))?;
+        Some(p.remove(at).0)
+    });
+    match (planned, recent()) {
+        (Some(i), Some(r)) if i + RECENT as u64 >= r.next => {
+            r.ring[i as usize % RECENT] = change;
+        }
+        _ => {
+            record(change);
+        }
     }
 }
 
@@ -771,7 +857,11 @@ fn by_guest(name: &str) -> impl Iterator<Item = (u64, Change)> {
         let r: &Recent = r;
         (r.next.saturating_sub(RECENT as u64)..r.next)
             .map(|i| (i, r.ring[i as usize % RECENT]))
-            .filter(move |(_, c)| c.name == name && now.saturating_sub(c.at) < ECHO)
+            .filter(move |(_, c)| c.name == name && c.kind != 0)
+            .filter(move |(_, c)| match c.kind & UNDER_WAY {
+                0 => now.saturating_sub(c.at) < ECHO,
+                _ => !tree::gone(c.size as u32),
+            })
     })
 }
 
@@ -781,7 +871,7 @@ static ECHOED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// Whether a notice of this kind is the echo of what a guest did: each change has one.
 fn echo(name: &str, kind: u32) -> bool {
     let mut echoed = ECHOED.lock().expect("echoed");
-    let found = by_guest(name).find(|(i, c)| c.kind == kind && !echoed.contains(i));
+    let found = by_guest(name).find(|(i, c)| c.kind & !UNDER_WAY == kind && !echoed.contains(i));
     let Some((i, _)) = found else {
         return false;
     };
@@ -856,18 +946,20 @@ pub fn from_host<T>(event: &HostEvent, writing: &HashMap<String, T>) -> Option<S
         }
         // Another file took the name: whoever watched the old one is done with it.
         HostEvent::Replaced(name) => {
-            if by_guest(name).all(|(_, c)| c.kind != CREATED) {
+            if by_guest(name).all(|(_, c)| c.kind & !UNDER_WAY != CREATED) {
                 replaced(name, me);
             }
             None
         }
         HostEvent::Modified(name, attributes) => {
             let (size, last) = on_disk(name)?;
-            // Just written by a guest, or looking as it left it.
+            // Being written by a guest, just written, or looking as it left it.
             if by_guest(name)
-                .filter(|(_, c)| c.kind != GONE)
+                .filter(|(_, c)| c.kind & !UNDER_WAY != GONE)
                 .any(|(_, c)| {
-                    now().saturating_sub(c.at) < 30 || (c.size == size && c.written >= last)
+                    c.kind & UNDER_WAY != 0
+                        || now().saturating_sub(c.at) < 30
+                        || (c.size == size && c.written >= last)
                 })
             {
                 return None;
