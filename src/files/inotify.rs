@@ -1116,7 +1116,7 @@ pub fn follow_host() {
         return;
     }
     // With nothing to read yet the thread still starts: it takes over from a process that ends.
-    super::hostwatch::sync(&targets());
+    super::hostwatch::sync();
 }
 
 /// Tells a change Windows made. Returns the file that is now being written, so that its

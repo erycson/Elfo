@@ -29,6 +29,8 @@ All notable changes to this project are written here. The format follows
 - Only the files somebody watches with inotify pay for it. While a program watched 2,000 folders, every open, read
   and close in all the containers looked through them one by one: an open in memory went from 48 us to 5, a
   read from 45 to 3, a close from 42 to under 1, and a new file from 250 to 85.
+- A volume that a program no longer watches is no longer followed: Windows went on telling of each change to it for
+  as long as the program lived, and a new file there took 876 us instead of 326 after a single watch had come and gone.
 
 ### Added
 

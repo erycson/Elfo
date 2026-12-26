@@ -23,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadDirectoryChangesExW, ReadDirectoryNotifyExtendedInformation,
 };
 use windows_sys::Win32::System::IO::{
-    CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+    CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
 
 /// Room for the notices of one read; more than fit are told as an overflow.
@@ -44,6 +44,8 @@ struct Root {
     folder: OwnedHandle,
     overlapped: Box<OVERLAPPED>,
     buffer: Box<[u64]>,
+    /// Windows has the two above, until the read ends in the port.
+    reading: bool,
 }
 
 // SAFETY: the structures belong to the read in progress and are only touched under the lock.
@@ -64,6 +66,8 @@ struct State {
     pid: u32,
     port: usize,
     roots: Vec<Root>,
+    /// Those nobody watches any more, whose read was called off but has not ended yet.
+    leaving: Vec<Root>,
     /// Volumes of one file, with what it looked like: `(size, last write)`.
     files: HashMap<String, Option<(u64, u64)>>,
     pending: Vec<Notice>,
@@ -76,11 +80,13 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Reads what the watched volumes need and starts the thread, once per process.
-pub fn sync(targets: &[String]) {
+/// Reads the volumes with a watch, and no others, and starts the thread, once per process.
+pub fn sync() {
     let mut guard = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Asked with the lock held: a volume another thread begins to watch is not let go of.
+    let targets = inotify::targets();
     let me = std::process::id();
     if guard.as_ref().is_none_or(|s| s.pid != me) {
         // What a parent had open stays the parent's.
@@ -97,16 +103,28 @@ pub fn sync(targets: &[String]) {
         drop(spawned);
     }
     let Some(state) = guard.as_mut() else { return };
+    let watched = |name: &str| {
+        targets.iter().any(|t| {
+            t.strip_prefix(name)
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        })
+    };
+    // Windows goes on telling, for each change to the volume, whoever has asked once.
+    let gone = state.roots.extract_if(.., |r| !watched(&r.name));
+    for root in gone.filter(|r| r.reading) {
+        // SAFETY: the read of this handle, which `leaving` keeps until it ends.
+        unsafe { CancelIoEx(root.folder.as_raw_handle() as HANDLE, &*root.overlapped) };
+        state.leaving.push(root);
+    }
+    state.files.retain(|name, _| watched(name));
     let Some(volumes) = super::VOLUMES.get() else {
         return;
     };
     for v in volumes {
         let name = super::disk_name(&v.host);
-        let watched = targets.iter().any(|t| {
-            t.strip_prefix(&name)
-                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-        });
-        if !watched || state.roots.iter().any(|r| r.name == name) || state.files.contains_key(&name)
+        if !watched(&name)
+            || state.roots.iter().any(|r| r.name == name)
+            || state.files.contains_key(&name)
         {
             continue;
         }
@@ -139,6 +157,7 @@ fn open(host: &Path, name: String, port: usize) -> Option<Root> {
         // SAFETY: plain data.
         overlapped: Box::new(unsafe { std::mem::zeroed() }),
         buffer: vec![0u64; BUFFER / 8].into_boxed_slice(),
+        reading: false,
     })
 }
 
@@ -149,9 +168,9 @@ fn arm(root: &mut Root) {
         | FILE_NOTIFY_CHANGE_LAST_WRITE
         | FILE_NOTIFY_CHANGE_ATTRIBUTES
         | FILE_NOTIFY_CHANGE_CREATION;
-    // SAFETY: the buffer and the structure live as long as the root, which is never dropped
-    // while the process runs.
-    unsafe {
+    // SAFETY: the buffer and the structure live as long as the root, which is not dropped while
+    // it is `reading`.
+    let asked = unsafe {
         ReadDirectoryChangesExW(
             root.folder.as_raw_handle() as HANDLE,
             root.buffer.as_mut_ptr().cast(),
@@ -164,6 +183,7 @@ fn arm(root: &mut Root) {
             ReadDirectoryNotifyExtendedInformation,
         )
     };
+    root.reading = asked != 0;
 }
 
 /// The notices in the `len` bytes a read left in the buffer of `root`.
@@ -299,6 +319,7 @@ fn watch() {
         guard.as_ref().map_or(0, |s| s.port)
     } as HANDLE;
     let mut looked = Instant::now();
+    let mut wait = SETTLE;
     loop {
         let (mut bytes, mut key) = (0u32, 0usize);
         let mut done: *mut OVERLAPPED = std::ptr::null_mut();
@@ -309,30 +330,32 @@ fn watch() {
                 &mut bytes,
                 &mut key,
                 &mut done,
-                SETTLE.as_millis() as u32,
+                wait.as_millis() as u32,
             )
         };
         let error = std::io::Error::last_os_error().raw_os_error();
         let _p = crate::threads::port_host();
         // Another holder of an instance may have ended, and left it to this one.
-        let targets = (looked.elapsed() >= POLL).then(|| {
+        let look_again = looked.elapsed() >= POLL;
+        if look_again {
             looked = Instant::now();
-            inotify::targets()
-        });
-        if let Some(t) = &targets {
-            sync(t);
+            sync();
         }
         let mut guard = STATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(state) = guard.as_mut() else { return };
         if !done.is_null() {
+            state
+                .leaving
+                .retain(|r| !std::ptr::eq(&*r.overlapped, done));
             let mut pending = std::mem::take(&mut state.pending);
             if let Some(root) = state
                 .roots
                 .iter_mut()
                 .find(|r| std::ptr::eq(&*r.overlapped, done))
             {
+                root.reading = false;
                 if ok != 0 && bytes == 0 {
                     inotify::host_overflow();
                 } else if ok != 0 {
@@ -361,7 +384,7 @@ fn watch() {
                 }
             }
         }
-        if targets.is_some() {
+        if look_again {
             for (name, seen) in &mut state.files {
                 let now = look(name);
                 if now == *seen {
@@ -384,6 +407,11 @@ fn watch() {
             }
             !quiet
         });
+        // A notice ends the wait: the rest is only for what is under way.
+        wait = match state.since.is_some() || !state.writing.is_empty() {
+            true => SETTLE,
+            false => POLL,
+        };
     }
 }
 
