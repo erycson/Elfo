@@ -3,8 +3,12 @@
 mod common;
 
 use common::{InTime, describe, fixture, run_loader};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessAffinityMask, SetProcessAffinityMask,
+};
 
 /// The output of a fixture that ran to the end.
 fn output(name: &str, args: &[&str], env: &[(&str, &str)]) -> (String, String) {
@@ -149,6 +153,35 @@ fn scheduling_calls_reach_another_process_as_on_linux() {
 
     // With CAP_SYS_NICE, for the real-time policies.
     capable("sched_other");
+}
+
+/// The threads of the loader that answer for a process are not held back by its `nice`: with the
+/// run on one processor, which the guest keeps busy, a niced process is still asked about itself.
+#[test]
+fn a_niced_process_on_a_busy_processor_still_answers() {
+    let child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .arg(fixture("musl/sched_other"))
+        .arg("busy")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_in_time()
+        .expect("run the loader");
+    // What the loader starts from now on inherits it; the guest waits before starting anything.
+    // SAFETY: the handle of a child that was not waited for, and valid outputs.
+    unsafe {
+        let (mut own, mut system) = (0, 0);
+        assert!(GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut system) != 0);
+        let last = 1 << (usize::BITS - 1 - own.leading_zeros());
+        assert!(SetProcessAffinityMask(child.as_raw_handle(), last) != 0);
+    }
+    let out = child.wait_with_output().expect("wait for the loader");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "end 0\n",
+        "{}",
+        describe(&out)
+    );
 }
 
 /// Runs a fixture with `--cap-add SYS_NICE` and the argument `capable`, to the same end.

@@ -20,6 +20,7 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A process made less important with `nice`, on a busy machine, answers about itself at once: its `/proc` entries and the calls about it no longer fail as if it did not exist.
 - A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
 - An exchange of names on disk, or a move of a folder in use, that a process ends in the middle of is finished or undone by the next look at the folder.
 - Renaming over a file that a Windows program holds without delete sharing answers `EBUSY`, as the other ways of taking its name do, instead of `EACCES`.

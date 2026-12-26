@@ -629,8 +629,9 @@ fn listen() {
                 crate::process::adopt_given();
             }
         });
-    if r.is_err() {
-        crate::trace!("no thread to receive signals from other processes");
+    match r {
+        Ok(thread) => threads::answers_others(&thread),
+        Err(_) => crate::trace!("no thread to receive signals from other processes"),
     }
     // SAFETY: function with the console handler's signature.
     unsafe { SetConsoleCtrlHandler(Some(console), 1) };

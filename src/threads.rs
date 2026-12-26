@@ -10,6 +10,7 @@ use crate::sys::errno::{EAGAIN, EFAULT, EINVAL, EPERM};
 use crate::{fsemu, mem, process, signals, trace, tree};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
 };
@@ -20,7 +21,8 @@ use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, INFINITE,
-    ResumeThread, SetEvent, SuspendThread, TerminateThread, WaitOnAddress, WakeByAddressAll,
+    ResumeThread, SetEvent, SetThreadPriority, SuspendThread, THREAD_PRIORITY_TIME_CRITICAL,
+    TerminateThread, WaitOnAddress, WakeByAddressAll,
 };
 
 /// Room for threads in a process. Linux has no limit of its own per process; the entries nobody
@@ -444,6 +446,18 @@ fn pause(turns: &mut u32) {
         std::thread::yield_now();
     } else {
         std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+/// For a loader thread that others wait on: it runs above the threads of the guest whatever the
+/// `nice` of the process, which lowers its Windows priority class. Linux answers about a process
+/// from the kernel, at the pace of who asks. Whoever starts the thread calls this: a new thread
+/// of a process of low priority may not get to run to ask for itself.
+pub fn answers_others(thread: &std::thread::JoinHandle<()>) {
+    // SAFETY: a live handle. Short of the real-time classes this is the highest level, and the
+    // same in every class.
+    unsafe {
+        SetThreadPriority(thread.as_raw_handle(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 }
 

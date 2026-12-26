@@ -90,7 +90,7 @@ pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'stat
         return false;
     };
     let answer = Arc::new(answer);
-    std::thread::spawn(move || {
+    let accepting = std::thread::spawn(move || {
         loop {
             // SAFETY: a pipe handle of this thread.
             let connected = unsafe {
@@ -105,15 +105,17 @@ pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'stat
                 continue;
             }
             let answer = Arc::clone(&answer);
-            std::thread::spawn(move || {
+            let answering = std::thread::spawn(move || {
                 while let Ok(request) = receive(&mut served) {
                     if send(&mut served, &answer(&request)).is_err() {
                         break;
                     }
                 }
             });
+            crate::threads::answers_others(&answering);
         }
     });
+    crate::threads::answers_others(&accepting);
     true
 }
 

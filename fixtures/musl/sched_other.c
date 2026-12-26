@@ -27,8 +27,45 @@ static int scheduler(int pid, int policy, int priority) {
     return syscall(SYS_sched_setscheduler, pid, policy, &p);
 }
 
+// A process of the least priority on a processor that another keeps busy still answers about
+// itself at once, as the kernel answers for it on Linux. The caller gives the run one processor.
+static int busy(void) {
+    // For the caller to restrict the run before it starts anything.
+    CHECK(sleep(1) == 0);
+    cpu_set_t all;
+    CHECK(sched_getaffinity(0, sizeof all, &all) == 0 && CPU_COUNT(&all) == 1);
+    CHECK(pipe(go) == 0);
+    pid_t other = fork();
+    CHECK(other >= 0);
+    if (other == 0) {
+        hear(go[0]);
+        _exit(0);
+    }
+    pid_t spinner = fork();
+    CHECK(spinner >= 0);
+    if (spinner == 0) {
+        alarm(60);
+        for (volatile int i = 0;; i++) {
+        }
+    }
+    CHECK(setpriority(PRIO_PROCESS, other, 19) == 0);
+    for (int i = 0; i < 5; i++) {
+        cpu_set_t set;
+        CHECK(getpriority(PRIO_PROCESS, other) == 19);
+        CHECK(sched_getaffinity(other, sizeof set, &set) == 0 && CPU_COUNT(&set) == 1);
+    }
+    CHECK(kill(spinner, SIGKILL) == 0 && waitpid(spinner, NULL, 0) == spinner);
+    tell(go[1]);
+    int status;
+    CHECK(waitpid(other, &status, 0) == other && status == 0);
+    puts("end 0");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     alarm(60);
+    if (argc > 1 && !strcmp(argv[1], "busy"))
+        return busy();
     capable = argc > 1 && !strcmp(argv[1], "capable");
     mark = capable ? SCHED_RR : SCHED_BATCH;
     cpu_set_t all;
