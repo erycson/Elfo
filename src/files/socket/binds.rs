@@ -48,6 +48,8 @@ const REUSEPORT: u64 = 1 << 21;
 const LISTENING: u64 = 1 << 22;
 /// Other containers reach it: not bound to the loopback.
 const PUBLIC: u64 = 1 << 23;
+/// Its host socket lets another take the same host port.
+const SHARED: u64 = 1 << 24;
 
 /// A `bind` as Linux compares it.
 #[derive(Clone, Copy, Debug)]
@@ -61,14 +63,20 @@ pub struct Bind {
     pub reuse_address: bool,
     pub reuse_port: bool,
     pub uid: u32,
+    /// Its host socket lets another take the same host port (`SO_REUSEADDR` of Windows).
+    pub shared: bool,
 }
 
 impl Bind {
-    /// Its host socket lets another take the same host port (`SO_REUSEADDR` of Windows). Only
-    /// for those that Linux lets listen or receive together: a TCP server with SO_REUSEADDR
-    /// alone keeps its published port from everybody else.
-    pub fn host_shareable(&self) -> bool {
+    /// Linux lets several of these listen or receive together.
+    pub fn serves_together(&self) -> bool {
         self.reuse_port || (self.udp && self.reuse_address)
+    }
+
+    /// Whether the host socket is to be shared. `exposed`: its host port is a published one,
+    /// which a TCP server with SO_REUSEADDR alone keeps from everybody else.
+    pub fn shares_host_port(&self, exposed: bool) -> bool {
+        self.serves_together() || (self.reuse_address && !exposed)
     }
 }
 
@@ -130,6 +138,7 @@ fn read(s: &Slot) -> Bind {
         reuse_address: meta & REUSEADDR != 0,
         reuse_port: meta & REUSEPORT != 0,
         uid: (meta >> 32) as u32,
+        shared: meta & SHARED != 0,
     }
 }
 
@@ -152,6 +161,7 @@ fn write(s: &Slot, b: &Bind) {
             | bit(b.v6only, V6ONLY)
             | bit(b.reuse_address, REUSEADDR)
             | bit(b.reuse_port, REUSEPORT)
+            | bit(b.shared, SHARED)
             | u64::from(b.uid) << 32,
         SeqCst,
     );
@@ -222,7 +232,7 @@ pub fn take(namespace: &str, ino: u64, b: &Bind, check: bool) -> Result<Beside, 
             beside.public |= meta & PUBLIC != 0;
             let real = s.real.load(SeqCst) as u16;
             if real != 0 && overlap((b.ip, b.v6only), (old.ip, old.v6only)) {
-                if b.host_shareable() && old.host_shareable() {
+                if b.shared && old.shared {
                     beside.real = Some(real);
                 } else {
                     beside.apart = true;
@@ -319,6 +329,7 @@ mod tests {
             reuse_address: options.contains('a'),
             reuse_port: options.contains('p'),
             uid: u32::from(options.contains('u')),
+            shared: false,
         }
     }
 

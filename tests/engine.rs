@@ -3708,6 +3708,41 @@ fn ports_taken_as_linux_takes_them() {
         ]);
         assert!(["first\n", "second\n"].contains(&fetched(shared).as_str()));
 
+        // A published port, served by the second of two sockets bound to it. Without the
+        // sandbox its host port is the first one's from `bind` on.
+        let late = free_port();
+        let publish_late = format!("{late}:7400");
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            "elfonc-l",
+            "-p",
+            &publish_late,
+            "ru",
+            "/bin/reuse",
+            "late",
+            "tcp",
+            "0.0.0.0",
+            "7400",
+            "a",
+            "60",
+            "late",
+        ]);
+        if sandbox.is_empty() {
+            assert_eq!(fetched(late), "late\n");
+        }
+        let inside = ok(&[
+            "exec",
+            "elfonc-l",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            &get("127.0.0.1", 7400),
+        ]);
+        assert_eq!(inside, "late\n", "{sandbox}");
+        ok(&["rm", "-f", "elfonc-l"]);
+
         // The published port the joined container served is the restarted target's to serve.
         ok(&["restart", "-t", "1", "elfonc-t"]);
         assert_eq!(fetched(shared), "first\n", "{sandbox}");
@@ -3740,7 +3775,8 @@ fn ports_taken_as_linux_takes_them() {
 }
 
 /// What the networks of a container say of its published ports, with and without the sandbox:
-/// the address they are bound to, and none on an internal network.
+/// the address they are bound to, and none on an internal,
+/// macvlan or ipvlan network.
 #[test]
 fn network_rules_of_a_plain_run() {
     let (home, ctx) = (folder("home-rules"), folder("ctx-rules"));
@@ -3766,6 +3802,8 @@ fn network_rules_of_a_plain_run() {
             "com.docker.network.bridge.host_binding_ipv4=127.0.0.1",
             "local",
         ],
+        &["network", "create", "-d", "macvlan", "wire"],
+        &["network", "create", "-d", "ipvlan", "link"],
     ] {
         let o = elfo(&home, args);
         assert!(o.status.success(), "{args:?}: {}", describe(&o));
@@ -3775,6 +3813,8 @@ fn network_rules_of_a_plain_run() {
             ("bridge", "127.0.0.1:", true),
             ("local", "", true),
             ("inside", "", false),
+            ("wire", "", false),
+            ("link", "", false),
         ] {
             let port = free_port();
             let publish = format!("{ip}{port}:7000");

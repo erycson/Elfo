@@ -1475,6 +1475,24 @@ impl Socket {
         }
     }
 
+    /// Of several sockets bound to a port, the connections to it are for the one that listens,
+    /// which may have another host port than the last one bound.
+    fn lead_to_listener(&self) {
+        if !self.map_ports() || self.protocol == sctp::IPPROTO_SCTP {
+            return;
+        }
+        let Ok(h) = self.name_host() else { return };
+        let Some((ip, real)) = crate::ports::address_of(&h) else {
+            return;
+        };
+        let guest = crate::ports::from_real(real, false);
+        if crate::ports::for_connection(guest, false) != real {
+            let private =
+                ip.is_loopback() && (!crate::ports::nics().is_empty() || crate::ports::isolated());
+            crate::ports::register(guest, real, false, private);
+        }
+    }
+
     /// This socket's `bind` of `port` on `ip`, as the other sockets compare it.
     fn claim(&self, port: u16, ip: IpAddr) -> binds::Bind {
         binds::Bind {
@@ -1489,6 +1507,7 @@ impl Socket {
             reuse_address: self.stored_on(1, 2),
             reuse_port: self.stored_on(1, 15),
             uid: crate::cred::euid(),
+            shared: false,
         }
     }
 
@@ -1875,7 +1894,14 @@ impl Socket {
             }
             // What the other sockets on the port mean, before the host is asked.
             let asked = map.then(|| crate::ports::address_of(&to_host(end, self.domain).ok()?));
-            let asked = asked.flatten().map(|(ip, _)| self.claim(guest, ip));
+            let exposed = !private
+                && !crate::hostfs::remote()
+                && crate::ports::outside_port(guest, udp).is_some();
+            let asked = asked.flatten().map(|(ip, _)| {
+                let mut claim = self.claim(guest, ip);
+                claim.shared = claim.shares_host_port(exposed);
+                claim
+            });
             let namespace = crate::ports::bind_namespace();
             let others = match &asked {
                 Some(claim) if self.hold() => binds::take(&namespace, self.ino, claim, true)?,
@@ -1904,11 +1930,14 @@ impl Socket {
             if let Some(real) = others.real {
                 h[2..4].copy_from_slice(&real.to_be_bytes());
             } else if others.apart {
+                // The published port stays with it where it is only taken at `listen`, which
+                // Linux gives to one of them.
                 h[2..4].fill(0);
-                outer = None;
             }
-            if asked.is_some_and(|c| c.host_shareable()) {
+            if asked.is_some_and(|c| c.serves_together()) {
                 self.shareable.store(true, Ordering::Relaxed);
+            }
+            if asked.is_some_and(|c| c.shared) {
                 self.host_option(ws::SOL_SOCKET, ws::SO_REUSEADDR, &1u32.to_le_bytes())?;
             }
             if let Err(e) = self.link_host(&h) {
@@ -2244,6 +2273,7 @@ impl Socket {
         if unsafe { ws::listen(self.s(), queue.max(1)) } != 0 {
             return Err(error());
         }
+        self.lead_to_listener();
         let at = lock(&self.outer_at).take();
         if let Some(at) = at {
             self.open_outer(&at)?;

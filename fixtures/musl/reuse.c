@@ -2,6 +2,7 @@
 //   reuse rules                                  every rule, inside one process tree
 //   reuse try  <tcp|udp> <address> <port> <opts> binds (and listens), then says what happened
 //   reuse hold <tcp|udp> <address> <port> <opts> <seconds> <word>   and answers with <word>
+//   reuse late <tcp> <address> <port> <opts> <seconds> <word>       the second of two bound does
 // <opts>: "-", or any of "a" (SO_REUSEADDR), "p" (SO_REUSEPORT), "u" (as user 1000).
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -113,6 +114,15 @@ static void reaches(const char *what, const int *listeners, int n, int port) {
         close(c);
 }
 
+// The port of the socket's own name, or of its peer's.
+static int port_of(int s, int peer) {
+    struct sockaddr_in a = {0};
+    socklen_t n = sizeof a;
+    if (peer ? getpeername(s, (void *)&a, &n) : getsockname(s, (void *)&a, &n))
+        return -errno;
+    return ntohs(a.sin_port);
+}
+
 static void rules(void) {
     const char *any = "0.0.0.0", *lo = "127.0.0.1";
     int s, t, u;
@@ -182,6 +192,42 @@ static void rules(void) {
     close(s);
     close(t);
 
+    // Of two bound, the connections are for the one that listens, whichever it is.
+    expect("first of two", s = bound(SOCK_STREAM, any, 7011, "a"), 0);
+    expect("second of two", t = bound(SOCK_STREAM, any, 7011, "a"), 0);
+    expect("the second listens", listen(t, 4) ? -errno : 0, 0);
+    reaches("the second's connections", &t, 1, 7011);
+    expect("name of the first", port_of(s, 0) == 7011 ? 0 : -EINVAL, 0);
+    expect("name of the second", port_of(t, 0) == 7011 ? 0 : -EINVAL, 0);
+    close(s);
+    close(t);
+    expect("first again", s = bound(SOCK_STREAM, any, 7012, "a"), 0);
+    expect("second again", t = bound(SOCK_STREAM, any, 7012, "a"), 0);
+    expect("the first listens", listen(s, 4) ? -errno : 0, 0);
+    reaches("the first's connections", &s, 1, 7012);
+    close(s);
+    close(t);
+
+    // Two clients from one port: each server sees it.
+    int servers[2], from[2];
+    for (int i = 0; i < 2; i++) {
+        expect("a server", servers[i] = served(SOCK_STREAM, any, 7013 + i, "-"), 0);
+        expect("a client's bind", from[i] = bound(SOCK_STREAM, any, 7015, "a"), 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_storage a;
+        socklen_t n = address(lo, 7013 + i, &a);
+        expect("connect from the port", connect(from[i], (void *)&a, n) ? -errno : 0, 0);
+        expect("accepted from it", u = taken(&servers[i], 1), 0);
+        expect("the peer's port", port_of(u, 1) == 7015 ? 0 : -EINVAL, 0);
+        expect("the client's own", port_of(from[i], 0) == 7015 ? 0 : -EINVAL, 0);
+        close(u);
+    }
+    for (int i = 0; i < 2; i++) {
+        close(from[i]);
+        close(servers[i]);
+    }
+
     // SO_REUSEADDR over a connection in TIME_WAIT.
     expect("server", s = served(SOCK_STREAM, any, 7006, "a"), 0);
     t = client(lo, 7006);
@@ -229,9 +275,12 @@ int main(int argc, char **argv) {
     if (argc < 6)
         return 2;
     int type = strcmp(argv[2], "udp") ? SOCK_STREAM : SOCK_DGRAM;
+    // A first socket that stays bound and never listens.
+    if (!strcmp(argv[1], "late"))
+        bound(type, argv[3], atoi(argv[4]), argv[5]);
     int s = served(type, argv[3], atoi(argv[4]), argv[5]);
     printf("%s\n", s >= 0 ? "ok" : s == -EADDRINUSE ? "EADDRINUSE" : strerror(-s));
-    if (strcmp(argv[1], "hold") || s < 0 || argc < 8)
+    if (!strcmp(argv[1], "try") || s < 0 || argc < 8)
         return s < 0;
     time_t end = time(0) + atoi(argv[6]);
     while (time(0) < end) {

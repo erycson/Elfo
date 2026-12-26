@@ -818,10 +818,8 @@ pub fn to_bind(guest: u16, udp: bool) -> u16 {
     if HOST.load(Relaxed) {
         return guest;
     }
-    if let Some(r) = real_known(guest, udp) {
-        return r;
-    }
-    published(guest, udp).map_or(0, |p| p.host)
+    // The published one first: an earlier socket on the port may have had another.
+    published(guest, udp).map_or_else(|| real_known(guest, udp).unwrap_or(0), |p| p.host)
 }
 
 /// Host address a published port is bound to (`-p 127.0.0.1:8080:80`), when the guest listens on
