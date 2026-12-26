@@ -162,7 +162,7 @@ impl Containers {
         } else {
             command.args(["exec", "-i"]);
             if let Terminal::Exec(file) = &terminal {
-                command.arg("-t").env("ELFO_TTY_SIZE", file);
+                command.arg("-t").env(crate::tty::VAR_SIZE, file);
             }
         }
         for env in proto::all(meta, 2) {

@@ -8,6 +8,11 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A foreground `run` is a client of its container also without `-t`: others attach to it and pass input, and the container
+  goes on when the client is gone. Only with `-i` does the container get the input of the command. With a restart policy
+  `run` ends with the first run of the program, as in Docker.
+- With `ELFO_SANDBOX=0` and `ELFO_SANDBOX=1`, `attach`, `run -it`, `start -ai` and the API work as in the sandbox: the input
+  is passed on, and the log tells the streams and the times apart.
 - A container started with `run -it` or `start -ai` goes on when its client is gone, as with Docker: its terminal belongs
   to the launcher, and not to the window. Closing the window sends the `SIGHUP` that `run` passes on to the first process, and
   not to every process of the terminal.
@@ -77,6 +82,7 @@ All notable changes to this project are written here. The format follows
   and macvlan and ipvlan.
 - A container that joined the network of another and was left without it lets go of the published ports it listened
   on, so the other serves them when started again.
+- A start that logs to a server connects to it once. It connected first only to see whether the server was there.
 - A `poststart` hook runs to its end when the program of the container is over before it. It was killed, and the start
   was said to have failed.
 - `logs` writes to standard error what the container wrote there, and the API marks it as such in `logs` and in the log

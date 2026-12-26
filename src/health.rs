@@ -280,6 +280,9 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         {
             command.env("ELFO_NAME", name);
         }
+        if let Some(id) = id {
+            crate::status::unset(id, crate::status::HELD);
+        }
         let spawned = command.spawn();
         let code = match spawned {
             Ok(mut c) => {

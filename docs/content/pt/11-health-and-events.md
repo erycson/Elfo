@@ -58,4 +58,4 @@ Campos: `status`, `id`, `Type` (`container`, `image`, `volume` ou `network`), `A
 
 ## Logs
 
-A saída de um contêiner é anexada a `containers\<name>\log` a cada inicialização, e `logs` a lê. O Compose oferece `compose logs`. Um `run` em primeiro plano também grava neste log enquanto espelha a saída no terminal.
+A saída de um contêiner é anexada a `containers\<name>\log` a cada inicialização, e `logs` a lê. O Compose oferece `compose logs`. O mesmo vale para a de um `run` em primeiro plano, que também a mostra.

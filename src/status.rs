@@ -257,6 +257,12 @@ pub fn register(image: &str, restart: &str) {
             std::env::temp_dir().to_string_lossy().into_owned(),
         );
     }
+    if let Ok(pipe) = std::env::var(crate::attach::VAR_HELD) {
+        f.insert(crate::attach::FIELD.into(), pipe);
+        if let Ok(size) = std::env::var(crate::tty::VAR_SIZE) {
+            f.insert(crate::tty::SIZE_FIELD.into(), size);
+        }
+    }
     write_fields(&file(id), &f);
 }
 
@@ -464,6 +470,7 @@ pub fn finish(code: i32) {
         && id == std::process::id()
     {
         let f = read_fields(&file(id));
+        crate::sandbox::output_taken();
         crate::layer::collect(id);
         crate::oci_hooks::ended();
         if let Some(name) = record_of(&f) {
@@ -621,9 +628,15 @@ pub fn resolve(name: &str) -> Option<u32> {
         .map(|(id, _)| id)
 }
 
+/// With a restart policy and no sandbox: the process that is the container, where `child` is the
+/// one that holds its output.
+pub const HELD: &str = "held";
+
 /// The run a supervisor (restart policy) has going for container `id`.
 fn supervised(id: u32) -> Option<u32> {
-    get(id, "child").and_then(|c| c.parse().ok())
+    get(id, HELD)
+        .or_else(|| get(id, "child"))
+        .and_then(|c| c.parse().ok())
 }
 
 /// The Windows process of the container's pid 1: that of the loader itself with no sandbox.

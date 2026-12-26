@@ -58,4 +58,4 @@ Fields: `status`, `id`, `Type` (`container`, `image`, `volume` or `network`), `A
 
 ## Logs
 
-A container's output is appended to `containers\<name>\log` on every start, and `logs` reads it. Compose offers `compose logs`. A foreground `run` also writes to this log while mirroring to the terminal.
+A container's output is appended to `containers\<name>\log` on every start, and `logs` reads it. Compose offers `compose logs`. So does that of a foreground `run`, which shows it too.

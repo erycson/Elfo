@@ -2997,6 +2997,99 @@ fn a_client_without_stdin_types_nothing() {
     });
 }
 
+/// A foreground `run` is a client of its container, also without a terminal: others attach to it and
+/// type, and it goes on when that client is killed.
+#[test]
+fn a_foreground_run_is_apart_from_its_client() {
+    let (home, ctx) = (folder("home-front"), folder("ctx-front"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "read a; echo a=$a; read b; /bin/busybox sleep 1; echo b=$b; exit 7";
+    for sandbox in ["2", "1", "0"] {
+        let name = format!("f{sandbox}");
+        let mut client = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["run", "-i", "--name", &name, "bb", "sh", "-c", script])
+            .env("ELFO_HOME", &home)
+            .env("ELFO_SANDBOX", sandbox)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn_in_time()
+            .expect("run the loader");
+        // `run -i` alone ends the input with its client's: this one does not end it.
+        let typed = client.stdin.take().expect("stdin");
+        until(&home, &["ps", "-q", "-f", &format!("name={name}")], |o| {
+            !text(o).trim().is_empty()
+        });
+        let mut other = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["attach", &name])
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_in_time()
+            .expect("run the loader");
+        let mut to = other.stdin.take().expect("stdin");
+        std::io::Write::write_all(&mut to, b"one\n").expect("write");
+        let o = until(&home, &["logs", &name], |o| text(o).contains("a=one"));
+        assert_eq!(text(&o), "a=one\n", "{sandbox}: {}", describe(&o));
+        client.kill().expect("kill the client");
+        client.wait().expect("wait");
+        drop(typed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!text(&elfo(&home, &["ps", "-q"])).trim().is_empty());
+        // Its input was closed with the client that was killed, as with Docker (`StdinOnce`).
+        drop(to);
+        let all = (Some(7), "a=one\nb=\n".to_string(), String::new());
+        assert_eq!(ran(&other.wait_with_output().expect("wait")), all, "{name}");
+    }
+}
+
+/// Output, input and status go the same way with less of the sandbox, or none.
+#[test]
+fn without_the_sandbox_attach_is_the_same() {
+    let (home, ctx) = (folder("home-bare"), folder("ctx-bare"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let bare = |sandbox: &str, args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .env("ELFO_SANDBOX", sandbox)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_in_time()
+            .expect("run the loader");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), input).expect("write");
+        ran(&child.wait_with_output().expect("wait"))
+    };
+    let all = (Some(7), "got hello\n".to_string(), "err\n".to_string());
+    for sandbox in ["0", "1"] {
+        let front = ["run", "-i", "--rm", "bb", "sh", "-c", ANSWER];
+        assert_eq!(bare(sandbox, &front, b"hello\n"), all, "{sandbox}");
+        for more in [&["--rm"][..], &["--restart", "no"]] {
+            let back = [&["run", "-di", "--name", "x"], more, &["bb", "sh", "-c"]].concat();
+            let o = bare(sandbox, &[&back[..], &[ANSWER]].concat(), b"");
+            assert_eq!(o.0, Some(0), "{o:?}");
+            assert_eq!(bare(sandbox, &["attach", "x"], b"hello\n"), all);
+        }
+        let log = elfo(&home, &["logs", "x"]);
+        assert_eq!(
+            (text(&log).as_str(), &log.stderr[..]),
+            ("got hello\n", &b"err\n"[..])
+        );
+        assert!(elfo(&home, &["rm", "x"]).status.success());
+        // A policy has a process above the ones that hold each run.
+        let back = ["run", "-di", "--restart", "always", "--name", "x", "bb"];
+        let o = bare(sandbox, &[&back[..], &["sh", "-c", ANSWER]].concat(), b"");
+        assert_eq!(o.0, Some(0), "{o:?}");
+        assert_eq!(bare(sandbox, &["attach", "x"], b"hello\n"), all);
+        assert!(elfo(&home, &["rm", "-f", "x"]).status.success());
+    }
+}
+
 /// A restart policy brings the container back with an input for the next to attach.
 #[test]
 fn each_run_of_a_restart_policy_has_its_input() {

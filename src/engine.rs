@@ -327,8 +327,8 @@ pub fn run_detached(args: &[String]) -> i32 {
     }
 }
 
-/// Foreground `run`: the record is created and the arguments become `run -f <file>`; the
-/// caller carries on in this process (so the terminal and signals reach the container).
+/// `run` of a step of a build: the record is created and the arguments become `run -f <file>`; the
+/// caller carries on in this process, whose end ends the step.
 pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     let (name, _) = create_from(args)?;
     // As Docker, a start that fails leaves the container created.
@@ -340,6 +340,10 @@ pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     }
     // SAFETY: still a single thread, before any loader work.
     unsafe {
+        // Of the container this one was asked for from, if any.
+        for var in c::OF_A_START {
+            std::env::remove_var(var);
+        }
         std::env::set_var("ELFO_NAME", &name);
         std::env::set_var(crate::sandbox::VAR_TEE_LOG, c::log_path(&name));
     }
@@ -350,19 +354,13 @@ pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     ])
 }
 
-/// `run -t`: as with Docker, the container and its terminal are not of the client, which is
-/// attached to them. It may detach or lose its window, and the container goes on. The same goes for
-/// `--sig-proxy=false`, with which `^C` ends the client alone.
-pub fn runs_apart(args: &[String]) -> bool {
-    crate::cli::parse_run(args)
-        .is_ok_and(|r| r.service["tty"] == true || r.service["x-elfo-sig-proxy"] == false)
-        && matches!(
-            crate::sandbox::image_mode(),
-            crate::sandbox::Mode::AppContainer
-        )
+/// As with Docker, a container and its input and output are not of the client, which is attached to
+/// them: it may detach or be gone, and the container goes on. A step of a build is of the build.
+pub fn runs_apart() -> bool {
+    std::env::var_os("ELFO_DUMP").is_none()
 }
 
-/// Foreground `run` of a container that `runs_apart`.
+/// Foreground `run`.
 pub fn run_attached(args: &[String]) -> i32 {
     let begin = || {
         let r = crate::cli::parse_run(args)?;
@@ -538,12 +536,6 @@ impl Session {
 
     /// Starts the container with this client attached, and stays until it ends or detaches.
     fn start(&self) -> Result<i32, String> {
-        // Without the sandbox there is no process outside it to attach to.
-        if matches!(crate::sandbox::image_mode(), crate::sandbox::Mode::Disabled) {
-            let attached = Attached::new(&self.name);
-            c::start(&self.name, true)?;
-            return Ok(attach_output(&self.name, self.proxy, attached));
-        }
         let pipe = crate::attach::pipe_name();
         let size = match self.tty {
             true => crate::tty::window_size(),
@@ -564,11 +556,13 @@ impl Session {
             })
         };
         let awaited = crate::attach::await_these(&pipe, 1, size);
+        let mut log = c::LogTail::new(&self.name, true);
         let child = c::start_awaited(&self.name, true, Some(&awaited));
         started.store(true, SeqCst);
         let attachment = connecting.join().ok().flatten();
         let child = child?;
         let attachment = attachment.ok_or("could not attach to the container")?;
+        let _ = std::io::stderr().write_all(log.preamble().as_bytes());
         if self.tty {
             self.follow_size(size);
         }
@@ -585,7 +579,7 @@ impl Session {
         let limit = Instant::now() + Duration::from_secs(10);
         let attachment = loop {
             let pipe = status::get(pid, crate::attach::FIELD);
-            // One that runs outside the sandbox has none.
+            // One that an older version started may have none.
             if pipe.is_none() && status::is_up(pid) {
                 break None;
             }
@@ -2352,9 +2346,14 @@ impl Pending {
 pub fn resize(name: &str, rows: u64, cols: u64) {
     // A client resizes right after `start`: the control folder may still be on its way.
     for _ in 0..200 {
-        let dir = c::running(name).and_then(|pid| status::get(pid, "ctl_dir"));
-        if let Some(dir) = dir {
-            let file = PathBuf::from(dir).join(crate::tty::SIZE_FILE);
+        let pid = c::running(name);
+        let file = pid.and_then(|pid| {
+            let own = status::get(pid, crate::tty::SIZE_FIELD).map(PathBuf::from);
+            own.or_else(|| {
+                Some(PathBuf::from(status::get(pid, "ctl_dir")?).join(crate::tty::SIZE_FILE))
+            })
+        });
+        if let Some(file) = file {
             let _ = std::fs::write(file, format!("{rows} {cols}"));
             return;
         }

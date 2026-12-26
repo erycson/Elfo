@@ -244,6 +244,29 @@ impl LogTail {
         if self.seen.replace(now) == Some(now) {
             return Vec::new();
         }
+        let (data, times) = self.kept();
+        let new = streams(self.base, &data, &times, &mut self.offset, limit);
+        if self.offset >= limit {
+            // There may be more after it.
+            self.seen = None;
+        }
+        new
+    }
+
+    /// What the process that starts the container said (warnings), before the first thing the
+    /// container wrote. It is not marked in the log.
+    pub fn preamble(&mut self) -> String {
+        let (data, times) = self.kept();
+        let first = (times.lines().filter_map(parse_time_line))
+            .map(|t| t.0)
+            .find(|&at| at >= self.offset)
+            .unwrap_or(u64::MAX);
+        let place = |at: u64| (at.saturating_sub(self.base) as usize).min(data.len());
+        String::from_utf8_lossy(&data[place(self.offset)..place(first)]).into_owned()
+    }
+
+    /// All that is in the log, and the marks of when each part was written.
+    fn kept(&mut self) -> (Vec<u8>, String) {
         let (data, times) = if exists(&self.name) {
             let (base, data) = log_contents(&self.name);
             self.base = base;
@@ -262,13 +285,7 @@ impl LogTail {
             };
             (all(&mut self.log), all(&mut self.times))
         };
-        let times = String::from_utf8_lossy(&times);
-        let new = streams(self.base, &data, &times, &mut self.offset, limit);
-        if self.offset >= limit {
-            // There may be more after it.
-            self.seen = None;
-        }
-        new
+        (data, String::from_utf8_lossy(&times).into_owned())
     }
 }
 
@@ -388,23 +405,6 @@ pub fn prepare_log(c: Option<&crate::compose::Manifest>) {
     }
 }
 
-/// A logging driver that cannot reach its server keeps the container from starting; said here,
-/// to whoever asked for the start.
-fn check_logging(name: &str, file: &str) -> Result<(), String> {
-    let manifest = fs::read_to_string(file)
-        .ok()
-        .and_then(|t| crate::compose::parse(&t).ok());
-    let Some(m) = manifest.filter(|m| crate::logdriver::REMOTE.contains(&m.logging.as_str()))
-    else {
-        return Ok(());
-    };
-    crate::logdriver::start(&driver_config(name, &m))
-        .map(|_| ())
-        .map_err(|e| {
-            format!("failed to create task for container: failed to initialize logging driver: {e}")
-        })
-}
-
 /// What a logging driver is told of the container.
 fn driver_config(name: &str, c: &crate::compose::Manifest) -> serde_json::Value {
     let state = read(name);
@@ -500,6 +500,16 @@ pub fn set(name: &str, key: &str, value: &str) {
 /// Set by `start` for the process it waits on: the record of a `--rm` container that fails to
 /// start is then `start`'s to remove, once it has read why.
 pub const VAR_AWAITED: &str = "ELFO_AWAITED";
+
+/// What the environment says of one start of a container, and of no other that comes from it.
+pub const OF_A_START: [&str; 6] = [
+    VAR_AWAITED,
+    crate::attach::VAR_AWAITED,
+    crate::attach::VAR_HELD,
+    crate::sandbox::VAR_TEE_LOG,
+    crate::sandbox::VAR_TEE_QUIET,
+    crate::tty::VAR_SIZE,
+];
 
 /// Whether the container ran and ended. One whose first start failed is still `created`.
 pub fn exited(st: &Fields) -> bool {
@@ -771,7 +781,6 @@ pub fn start_awaited(
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;
     crate::resources::check_networks(name)?;
-    check_logging(name, file)?;
     if running(name).is_some() {
         return Err(format!("container {name} is already running"));
     }
@@ -786,13 +795,15 @@ pub fn start_awaited(
     const DETACHED_PROCESS: u32 = 0x8;
     let flags = CREATE_NEW_PROCESS_GROUP | if hide_console { DETACHED_PROCESS } else { 0 };
     let mut c = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    for var in OF_A_START {
+        c.env_remove(var);
+    }
     c.args(["run", "-f", file])
         .env_remove(status::VAR_ID)
         .env_remove(status::VAR_CTL)
         .env_remove("ELFO_SERVICE")
         .env_remove("ELFO_PROJECT")
         .env("ELFO_NAME", name)
-        .env_remove(crate::attach::VAR_AWAITED)
         .stdin(Stdio::null())
         .stdout(log)
         .stderr(err)

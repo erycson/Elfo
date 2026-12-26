@@ -78,15 +78,17 @@ pub fn window_size() -> (u16, u16) {
 /// Where the size of a terminal with no console behind it is kept (`rows cols`); a `resize`
 /// writes it.
 fn size_file() -> Option<PathBuf> {
-    std::env::var_os("ELFO_TTY_SIZE")
-        .map(Into::into)
-        .or_else(|| {
-            // The control folder: what a sandboxed container can read of the host.
-            std::env::var_os(crate::status::VAR_CTL).map(|d| PathBuf::from(d).join(SIZE_FILE))
-        })
+    std::env::var_os(VAR_SIZE).map(Into::into).or_else(|| {
+        // The control folder: what a sandboxed container can read of the host.
+        std::env::var_os(crate::status::VAR_CTL).map(|d| PathBuf::from(d).join(SIZE_FILE))
+    })
 }
 
 pub const SIZE_FILE: &str = "tty.size";
+/// The path of that file, for a container with no control folder of its own.
+pub const VAR_SIZE: &str = "ELFO_TTY_SIZE";
+/// The same for those who write it: a field of the running container.
+pub const SIZE_FIELD: &str = "tty_size";
 
 fn read_size(path: &Path) -> Option<(u16, u16)> {
     let t = std::fs::read_to_string(path).ok()?;

@@ -182,7 +182,7 @@ fn main() {
         if engine::detach_requested(&args[1..]) {
             exit(engine::run_detached(&args[1..]));
         }
-        if engine::runs_apart(&args[1..]) {
+        if engine::runs_apart() {
             exit(engine::run_attached(&args[1..]));
         }
         match engine::run_foreground(&args[1..]) {
@@ -202,6 +202,7 @@ fn main() {
         && !sandbox::is_child()
         && env::var_os(health::VAR_SUPERVISED).is_none()
         && env::var_os("ELFO_SERVICE").is_none()
+        && env::var_os(attach::VAR_HELD).is_none()
         && let Err(e) = engine::fetch_for_file(&args[1..])
     {
         eprintln!("[loader] {e}");
@@ -230,6 +231,17 @@ fn main() {
         let code = health::supervise(&args[1..], c.restart, c.pacing);
         status::finish(code);
         exit(code);
+    }
+    if program == "run"
+        && !Path::new(program).is_file()
+        && sandbox::is_held()
+        && let Ok(e) = image::Input::parse(&args[1..])
+        && let Ok(Some(c)) = e.compose()
+    {
+        exit(sandbox::hold(&c).unwrap_or_else(|e| {
+            eprintln!("[loader] {e}");
+            start_failed(&e)
+        }));
     }
     let image = if program == "run" && !Path::new(program).is_file() {
         match prepare_image(&args[1..]) {

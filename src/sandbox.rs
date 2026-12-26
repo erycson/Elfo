@@ -17,7 +17,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, mem, ptr};
@@ -150,17 +150,126 @@ pub fn is_child() -> bool {
 pub fn run_child() -> Result<u32, String> {
     let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
     let args = child_args();
+    let size = OwnSize::new();
+    let mut extra = Vec::new();
+    if let Some(id) = crate::status::current_id() {
+        let path = size.0.to_string_lossy().into_owned();
+        crate::status::set(id, crate::tty::SIZE_FIELD, &path);
+        extra.push((crate::tty::VAR_SIZE.to_string(), path));
+    }
     let l = Launch {
         line: command_line(&exe, &args),
-        environment: environment_block(&[]),
+        environment: environment_block(&extra),
         cwd: None,
         sid: None,
         inherit: Vec::new(),
         broker: None,
         gpu: false,
+        size: size.0.clone(),
         ctl: crate::status::ctl_dir(),
     };
     create_and_wait(l)
+}
+
+/// A container that is to run outside the sandbox (`ELFO_SANDBOX=0`), before the process that runs
+/// it exists.
+pub fn is_held() -> bool {
+    image_mode() == Mode::Disabled
+        && !is_child()
+        && env::var_os(crate::containers::VAR_AWAITED).is_some()
+        && env::var_os(crate::attach::VAR_HELD).is_none()
+}
+
+/// Runs the same command in another process, which is the container, and holds its input and output
+/// for those attached to it, as the process outside a sandbox does. Returns the status it ended with.
+pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    crate::containers::prepare_log(Some(c));
+    if c.tty {
+        // SAFETY: still a single thread, before any loader work.
+        unsafe { env::set_var("ELFO_TTY", "1") };
+    }
+    let mut tee = Tee::new()?.ok_or("cannot hold the output of the container")?;
+    let pipe = tee.hub.as_ref().map(|h| h.name().to_string());
+    let size = OwnSize::new();
+    let id = crate::status::current_id();
+    if let Some(id) = id {
+        crate::status::set(id, crate::tty::SIZE_FIELD, &size.0.to_string_lossy());
+    }
+    if let Some(hub) = &tee.hub {
+        size.begin();
+        hub.wait();
+    }
+    let ends = std::mem::replace(&mut tee.child, [ptr::null_mut(); 2]);
+    // SAFETY: the ends of the pipes made for the child, owned here from now on.
+    let [out, err] = ends.map(|h| unsafe { File::from_raw_handle(h as _) });
+    let mut command = Command::new(env::current_exe().map_err(|e| e.to_string())?);
+    command
+        .args(child_args())
+        .env(crate::attach::VAR_HELD, pipe.unwrap_or_default())
+        .env(crate::tty::VAR_SIZE, &size.0)
+        .stdin(tee.stdin.take().map_or_else(Stdio::null, Stdio::from))
+        .stdout(out)
+        .stderr(err);
+    // SAFETY: no preconditions.
+    if unsafe { GetConsoleCP() } == 0 {
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    // It has the ends that count: with these, the output would never be over.
+    drop(command);
+    if let Some(id) = id {
+        crate::status::set(id, crate::status::HELD, &child.id().to_string());
+    }
+    let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
+    let code = crate::process::guest_exit_code(code as u32);
+    tee.finish(code);
+    Ok(code)
+}
+
+/// In the process that `hold` started: waits, not for long, until what it wrote was taken, so that
+/// whoever sees the container ended finds it in the log.
+pub fn output_taken() {
+    use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+    if env::var_os(crate::attach::VAR_HELD).is_none() {
+        return;
+    }
+    let (done, taken) = std::sync::mpsc::channel();
+    let flush = move || {
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: our own standard handles; one that is no pipe is refused or done at once.
+            unsafe { FlushFileBuffers(GetStdHandle(which)) };
+        }
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().spawn(flush).is_ok() {
+        let _ = taken.recv_timeout(std::time::Duration::from_secs(3));
+    }
+}
+
+/// The file with the size of the terminal of a container that has no control folder of its own.
+struct OwnSize(PathBuf);
+
+impl OwnSize {
+    fn new() -> OwnSize {
+        OwnSize(env::temp_dir().join(format!("elfo-size-{}", std::process::id())))
+    }
+
+    /// The size the terminal starts with: that of whoever asked for the start.
+    fn begin(&self) {
+        let _ = match crate::attach::awaited_size() {
+            Some((rows, cols)) => std::fs::write(&self.0, format!("{rows} {cols}")),
+            // Of another process that had this number.
+            None => std::fs::remove_file(&self.0),
+        };
+    }
+}
+
+impl Drop for OwnSize {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Runs `elfo run` in the AppContainer: the parent is the file broker and keeps waiting.
@@ -300,6 +409,7 @@ pub fn run_appcontainer(
         inherit,
         broker: Some((broker, req_r, rep_w)),
         gpu: compose.is_some_and(|c| c.gpu),
+        size: temp.join(crate::tty::SIZE_FILE),
         ctl: temp,
     };
     let r = create_and_wait(l);
@@ -352,6 +462,8 @@ struct Launch {
     /// The control folder. Not asked of the registry: a container whose folder is not known has no
     /// limit of memory.
     ctl: PathBuf,
+    /// Where the size of the terminal is kept.
+    size: PathBuf,
 }
 
 /// `^C` and the closing of the window are for the program in the child, which hears of them too: this
@@ -980,7 +1092,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     }
     if let Some(hub) = tee.as_ref().and_then(|t| t.hub.as_ref()) {
         if let Some((rows, cols)) = crate::attach::awaited_size() {
-            let _ = std::fs::write(l.ctl.join(crate::tty::SIZE_FILE), format!("{rows} {cols}"));
+            let _ = std::fs::write(&l.size, format!("{rows} {cols}"));
         }
         hub.wait();
     }

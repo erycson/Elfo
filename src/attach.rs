@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 /// they miss nothing.
 pub const VAR_AWAITED: &str = "ELFO_ATTACH";
 
+/// For a container that runs outside the sandbox: another process holds its input and output, and
+/// serves them on this pipe.
+pub const VAR_HELD: &str = "ELFO_HELD";
+
 /// The field of a running container with the name of its pipe.
 pub const FIELD: &str = "attach";
 
@@ -87,6 +91,7 @@ struct Room {
 }
 
 pub struct Hub {
+    name: String,
     room: Mutex<Room>,
     arrival: Condvar,
     /// Where what they type goes; `None` once it is closed, or without `-i`.
@@ -110,6 +115,7 @@ impl Hub {
             .map_or_else(pipe_name, |(name, ..)| name.clone());
         let mut listener = Listener::open(&format!("npipe://{name}")).ok()?;
         let hub = Arc::new(Hub {
+            name,
             room: Mutex::default(),
             arrival: Condvar::new(),
             input: Mutex::new(input),
@@ -125,9 +131,14 @@ impl Hub {
             }
         })?;
         if let Some(id) = crate::status::current_id() {
-            crate::status::set(id, FIELD, &name);
+            crate::status::set(id, FIELD, &hub.name);
         }
         Some(hub)
+    }
+
+    /// The pipe.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     fn room(&self) -> MutexGuard<'_, Room> {
@@ -450,6 +461,7 @@ mod tests {
     fn output_input_and_the_end_cross_the_pipe() {
         let (mut read, write) = crate::hostfs::pipe().expect("pipe");
         let hub = Hub {
+            name: String::new(),
             room: Mutex::default(),
             arrival: Condvar::new(),
             input: Mutex::new(Some(write)),

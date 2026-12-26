@@ -58,4 +58,4 @@ section: 指南
 
 ## 日志
 
-容器的输出在每次启动时追加到 `containers\<name>\log`，`logs` 会读取它。Compose 提供 `compose logs`。前台的 `run` 在镜像输出到终端的同时也会写入此日志。
+容器的输出在每次启动时追加到 `containers\<name>\log`，`logs` 会读取它。Compose 提供 `compose logs`。前台的 `run` 也是如此，同时还会显示输出。

@@ -58,4 +58,4 @@ Campos: `status`, `id`, `Type` (`container`, `image`, `volume` o `network`), `Ac
 
 ## Logs
 
-La salida de un contenedor se agrega a `containers\<name>\log` en cada inicio, y `logs` la lee. Compose ofrece `compose logs`. Un `run` en primer plano también escribe en este log mientras replica la salida en la terminal.
+La salida de un contenedor se agrega a `containers\<name>\log` en cada inicio, y `logs` la lee. Compose ofrece `compose logs`. Lo mismo vale para la de un `run` en primer plano, que además la muestra.
