@@ -3,7 +3,7 @@
 //! On x64 Windows reports `Rip` pointing at the int3 itself.
 
 use crate::mm::Fault;
-use crate::ptrace::tracee;
+use crate::ptrace::{tracee, watch};
 use crate::rewrite::{arrive, plain};
 use crate::signals::delivery::{self, SYS_RT_SIGRETURN, SYS_SIGALTSTACK};
 use crate::signals::{self, Info};
@@ -219,6 +219,25 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
                 CONTINUE_EXECUTION
             };
         }
+        let hits = if tracee::active() {
+            watch::hit(ctx.Dr6)
+        } else {
+            0
+        };
+        if hits != 0 {
+            // The loader does in the program's memory what the kernel would.
+            if threads::in_module(ctx.Rip) {
+                return CONTINUE_EXECUTION;
+            }
+            if !breakpoints::after_a_step(ctx) {
+                watch::status(hits);
+                if watch::before(hits) {
+                    delivery::passes();
+                }
+                let rip = ctx.Rip;
+                return fail(ctx, signals::SIGTRAP, 4, rip);
+            }
+        }
         let _d = threads::enter();
         // A step to where the processor stops: first the step, and the stop when it goes on.
         let new = breakpoints::after_a_step(ctx)
@@ -311,13 +330,21 @@ fn stepped(ctx: &mut CONTEXT) -> i32 {
         return CONTINUE_EXECUTION;
     }
     // Windows clears the flag before anybody can see if the instruction did.
-    if loaded_flags(before, before_rsp, rip, ctx.Rsp)
-        .is_some_and(|flags| flags & u64::from(delivery::TF) == 0)
-    {
-        ctx.EFlags &= !delivery::TF;
-        LAST_STEP.set([0; 3]);
+    if let Some(flags) = loaded_flags(before, before_rsp, rip, ctx.Rsp) {
+        let own = flags & u64::from(delivery::TF) != 0;
+        delivery::steps_itself(own);
+        if !own {
+            ctx.EFlags &= !delivery::TF;
+            LAST_STEP.set([0; 3]);
+        }
     }
+    watch::status(watch::STEPPED | watch::hit(ctx.Dr6));
     fail(ctx, signals::SIGTRAP, 2, of)
+}
+
+/// The tracer of this thread has it do the one instruction at `rip`, in the program's code.
+pub fn steps_from(rip: u64, rsp: u64) {
+    LAST_STEP.set([rip, rip, rsp]);
 }
 
 /// The flags that the instruction just done, which left `rip` and `rsp`, took from the stack. It was

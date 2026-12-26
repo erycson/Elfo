@@ -2,7 +2,8 @@
 //! waits there for what its tracer wants. The loader's threads of its process go on meanwhile.
 
 use super::frame::{self, ORIG};
-use super::table::{self, ASKED, BOUND, CALLS, EMULATE, ENDED, MISSING, REFUSED, Tracee};
+use super::table::{self, ASKED, BOUND, CALLS, EMULATE, ENDED, MISSING, REFUSED, STEP, Tracee};
+use super::watch;
 use super::{CALL_ENDS, CALL_STARTS, EVENT_STOP, O_EXITKILL, O_TRACESYSGOOD, code};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
 use crate::sys::errno::ERESTART;
@@ -341,10 +342,29 @@ pub fn call_starts() -> bool {
     emulated
 }
 
-/// After it, with its result in the registers.
-pub fn call_ends() {
-    if let Some(e) = mine().filter(|e| e.how(CALLS)) {
+/// After it, with its result in the registers. `true`: it was the one instruction to be done.
+pub fn call_ends() -> bool {
+    let Some(e) = mine() else {
+        return false;
+    };
+    if e.how(CALLS) {
         stop_for_call(e, CALL_ENDS);
+        return false;
+    }
+    e.how(STEP) && !e.how(EMULATE)
+}
+
+/// Is this thread to stop after the next instruction?
+pub fn steps() -> bool {
+    mine().is_some_and(|e| e.how(STEP))
+}
+
+/// A thread that was to do one instruction goes to a handler instead: it stops there.
+pub fn handler_starts() {
+    if let Some(e) = mine().filter(|e| e.how(STEP)) {
+        let mut info = Info::new(SIGTRAP, SIGTRAP as i32, 0);
+        info.virt = e.tid.load(SeqCst);
+        stop(e, SIGTRAP, Some(&plain(&info)));
     }
 }
 
@@ -443,6 +463,7 @@ pub fn new_program() -> bool {
     let Some(e) = mine() else {
         return false;
     };
+    watch::clear();
     // `execve` leaves only this thread, with the id of the process.
     let (old, new) = (e.tid.load(SeqCst), threads::gettid());
     if old != new {
@@ -498,4 +519,5 @@ pub fn in_child() {
     ACTIVE.store(0, SeqCst);
     BELL.set((0, 0));
     INFO.set(None);
+    watch::forget();
 }

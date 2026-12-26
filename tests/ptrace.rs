@@ -150,3 +150,32 @@ exit 0
 ",
     );
 }
+
+#[test]
+fn steps_and_breakpoints_stop_the_thread() {
+    says(
+        "musl/ptrace_steps",
+        "\
+there 1 1 6 8:5/1 11 12 17 19:5/1 21 25 26 27 flag 28 flag 29 flag out status ffff4ff0
+then 5
+killed 9
+turns 1990
+handler 5 code 5 at 1 steps 5
+exit 0
+start 50 times exit 4
+call 50 times exit 4
+after 50 times exit 4
+bad -22 -5 0 -22 control 0 status ffff0ff0
+set 0
+signal 5 code 4 status 1 at the write
+signal 5 code 4 status 2 at the call
+signal 5 code 4 status 1 at the write
+signal 5 code 4 status 2 at the call
+signal 5 code 4 status 1 at the write
+signal 5 code 4 status 2 at the call
+exit 0
+exit 5
+own 5
+",
+    );
+}

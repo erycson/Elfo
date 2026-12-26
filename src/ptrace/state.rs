@@ -3,8 +3,9 @@
 use super::frame::{
     CS, EFLAGS, FS_BASE, GS_BASE, ORIG_RAX, R8, R9, R10, RAX, RDI, RDX, RIP, RSI, RSP, SS,
 };
-use super::table::{FP, REGISTERS, REGS, Tracee};
+use super::table::{self, FP, REGISTERS, REGS, Tracee};
 use super::tracer::{get, put};
+use super::watch::{self, CONTROL, STATUS};
 use super::{CALL_ENDS, CALL_STARTS, EFAULT, EINVAL, EIO};
 use crate::signals::SIGTRAP;
 use crate::signals::delivery::{self, USER_FLAGS, XFEATURES, XSTATE};
@@ -156,17 +157,53 @@ fn peek_user(e: &Tracee, at: u64, to: u64) -> i64 {
     let i = at as usize / WORD;
     let v = match e.regs.get(i) {
         Some(r) => r.load(SeqCst),
-        None if at >= DEBUG => e.debug[(at - DEBUG) as usize / WORD].load(SeqCst),
+        None if at >= DEBUG => {
+            let n = (at - DEBUG) as usize / WORD;
+            let v = e.debug[n].load(SeqCst);
+            if n == STATUS { v ^ watch::RESERVED } else { v }
+        }
         None => 0,
     };
     put(to, &v.to_le_bytes())
 }
 
 fn poke_user(e: &Tracee, at: u64, v: u64) -> i64 {
-    if !at.is_multiple_of(WORD as u64) || at >= REGS_LEN as u64 {
+    if !at.is_multiple_of(WORD as u64) {
         return -EIO;
     }
-    set_register(e, at as usize / WORD, v)
+    match at {
+        DEBUG..USER => set_debug(e, (at - DEBUG) as usize / WORD, v),
+        _ if at < REGS_LEN as u64 => set_register(e, at as usize / WORD, v),
+        _ => -EIO,
+    }
+}
+
+/// `ptrace_set_debugreg`.
+fn set_debug(e: &Tracee, n: usize, mut v: u64) -> i64 {
+    match n {
+        0..4 if v >= TASK_SIZE => return -EINVAL,
+        4 | 5 => return -EIO,
+        STATUS => v ^= watch::RESERVED,
+        CONTROL => {
+            /// How long less one, by what the two high bits of a field say.
+            const REST: [u64; 4] = [0, 1, 7, 3];
+            // For what, in the low bits: 2 is for the ports.
+            let allowed = |k: usize| match watch::field(v, k) {
+                None | Some(0) => true,
+                Some(f) => {
+                    let place = e.debug[k].load(SeqCst);
+                    f & 3 != 0 && f & 3 != 2 && place & REST[f as usize >> 2] == 0
+                }
+            };
+            if !(0..4).all(allowed) {
+                return -EINVAL;
+            }
+        }
+        _ => {}
+    }
+    e.debug[n].store(v, SeqCst);
+    e.dirty.fetch_or(table::DEBUG, SeqCst);
+    0
 }
 
 /// `PTRACE_ARCH_PRCTL`.

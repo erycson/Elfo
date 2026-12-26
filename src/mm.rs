@@ -1300,6 +1300,15 @@ pub fn doubt_stops() {
     }
 }
 
+/// The registers of the processor are for the tracer of this process from here on.
+pub fn leave_stops() {
+    state(|st| {
+        if !st.no_stops {
+            distrust(st);
+        }
+    });
+}
+
 fn distrust(st: &mut State) {
     trace!("the debug registers were taken away: no page runs by them from here on");
     st.no_stops = true;

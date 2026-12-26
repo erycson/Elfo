@@ -3,8 +3,8 @@
 //! own registers, so every one of the process is set; a new thread sets its own ([`own`]).
 //!
 //! Something else may take them: a debugger, or a program that calls Windows by itself, which this
-//! does not contain (`docs`, "Security boundary"). No system call of Linux gets to them (there is
-//! no `ptrace`). It is noticed at the next exception of a thread, so one that has none before it gets to
+//! does not contain (`docs`, "Security boundary"). The one that traces the program may ask for them
+//! ([`give`]), and then they are used for nothing else. It is noticed at the next exception of a thread, so one that has none before it gets to
 //! a place no longer watched is not stopped there.
 
 use crate::others;
@@ -106,6 +106,18 @@ pub fn differ(ctx: &CONTEXT) -> bool {
 pub fn own() -> bool {
     // SAFETY: a valid context, with nothing but the debug registers.
     unsafe { NtSetContextThread(CURRENT_THREAD, &registers().0) >= 0 }
+}
+
+/// Gives this thread the registers `all`, by number, with nothing of [`set`] in them.
+pub fn give(all: [u64; 8]) -> bool {
+    // SAFETY: the structure is only integers and floats.
+    let mut r: Registers = unsafe { std::mem::zeroed() };
+    r.0.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    (r.0.Dr0, r.0.Dr1, r.0.Dr2, r.0.Dr3) = (all[0], all[1], all[2], all[3]);
+    // Windows keeps only the bits that turn them on for a task, not the ones for all.
+    r.0.Dr7 = all[7] & 0xFFFF_0000 | (all[7] | all[7] >> 1) & ON;
+    // SAFETY: a valid context, with nothing but the debug registers.
+    unsafe { NtSetContextThread(CURRENT_THREAD, &r.0) >= 0 }
 }
 
 /// The processor stops at no register for one instruction with this flag set, as it is after a

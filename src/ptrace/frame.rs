@@ -2,7 +2,8 @@
 //! and writes. They are those of the program: nothing of the loader, which may have been in the
 //! middle of something, is in them.
 
-use super::table::{FP, REGISTERS, REGS, Tracee};
+use super::table::{DEBUG, FP, REGISTERS, REGS, Tracee};
+use super::watch;
 use crate::fsemu;
 use crate::signals::delivery;
 use std::cell::Cell;
@@ -106,6 +107,7 @@ pub fn save(e: &Tracee) {
     for (to, from) in e.high.iter().zip(high.as_chunks::<8>().0) {
         to.store(u64::from_le_bytes(*from), SeqCst);
     }
+    watch::save(e);
     e.dirty.store(0, SeqCst);
 }
 
@@ -122,6 +124,9 @@ pub fn load(e: &Tracee) {
         ORIG.set(regs[ORIG_RAX] as i64);
         c.EFlags = c.EFlags & !delivery::USER_FLAGS | regs[EFLAGS] as u32 & delivery::USER_FLAGS;
         fsemu::set_base(regs[FS_BASE]);
+    }
+    if dirty & DEBUG != 0 {
+        watch::load(e);
     }
     if dirty & FP != 0 {
         *legacy(c) = copied(&e.fp);

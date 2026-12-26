@@ -7,6 +7,7 @@
 //! Every container has a number; a joiner counts its pids from `number * BASE`, so they do not
 //! collide with the target's, and `pid: host` shows the others' with their number in front.
 
+use crate::ram::common::LAYOUT;
 use crate::signals::{
     self, Info, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
     SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP,
@@ -241,7 +242,7 @@ pub fn cache_shared() -> Option<&'static crate::files::cache::Shared> {
 /// Part of the name of the table, changed with its layout or with what its fields mean: the
 /// containers of two versions of Elfo that run at the same time do not read each other's.
 /// The first one, of 0.2.4 and before, has no number in the name.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 fn name_table(root: u32) -> Vec<u16> {
     format!("Local\\elfo-tree{VERSION}-{root}\0")
@@ -715,7 +716,7 @@ pub fn wake(pid: u32) {
     }
 }
 
-/// Wakes the thread that brings in the signals of process `pid`, of table `t`.
+/// Who traces whom in the container.
 pub fn tracees() -> Option<&'static crate::ptrace::table::Table> {
     table().map(|t| &t.tracees)
 }
@@ -736,6 +737,7 @@ pub fn stopped_by() -> Option<u32> {
     (s & !CONTINUED != 0).then_some(s & 0xff)
 }
 
+/// Wakes the thread that brings in the signals of process `pid`, of table `t`.
 fn ring(t: &Table, pid: u32) {
     // SAFETY: NUL-terminated name; handle opened and closed here.
     unsafe {

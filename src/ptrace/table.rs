@@ -67,10 +67,13 @@ pub const REGISTERS: usize = 27;
 /// [`Tracee::how`]: it stops at its system calls, or at their start and does none of them.
 pub const CALLS: u32 = 1;
 pub const EMULATE: u32 = 4;
+/// It stops after one instruction.
+pub const STEP: u32 = 2;
 
 /// [`Tracee::dirty`].
 pub const REGS: u32 = 1;
 pub const FP: u32 = 2;
+pub const DEBUG: u32 = 4;
 
 #[repr(C)]
 pub struct Table {

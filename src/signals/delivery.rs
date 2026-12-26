@@ -5,7 +5,7 @@
 //! Windows builds the exception record right below rsp, so the frame cannot be written
 //! from inside the VEH: the context is saved, and assembly happens on the Windows thread's stack.
 
-use super::{Info, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART};
+use super::{Info, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART, SIGTRAP};
 use crate::ptrace::frame::{self, ORIG};
 use crate::ptrace::tracee;
 use crate::rewrite::plain;
@@ -37,6 +37,7 @@ const CONTEXT_XSTATE: u32 = 0x0010_0040;
 pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_SIGALTSTACK: u64 = 131;
 const SYS_EXECVE: i64 = 59;
+const TRAP_BRKPT: i32 = 1;
 const RED_ZONE: u64 = 128;
 /// Flags the guest may change through the ucontext (the others belong to the processor/system).
 pub const USER_FLAGS: u32 = 0x0004_0DD5;
@@ -73,6 +74,10 @@ thread_local! {
     static STARTS: Cell<bool> = const { Cell::new(false) };
     /// The program steps through its code and made a system call, which counts as one step.
     static STEPS: Cell<bool> = const { Cell::new(false) };
+    /// The tracer has the thread do one instruction. Would it trap after it by itself?
+    static ONE_STEP: Cell<Option<bool>> = const { Cell::new(None) };
+    /// The processor stopped it before an instruction, which is to be done now.
+    static PASSES: Cell<bool> = const { Cell::new(false) };
     /// Signal from a synchronous fault, delivered before the pending ones.
     static FAIL: Cell<Option<Info>> = const { Cell::new(None) };
     /// Upper halves of the guest's YMM: on delivery, the interrupted ones; on rt_sigreturn, the
@@ -195,10 +200,38 @@ unsafe fn load_high(p: *const u8) {
     }
 }
 
+/// The program loaded its flags in the instruction its tracer had it do, with this trap flag.
+pub fn steps_itself(own: bool) {
+    if ONE_STEP.get().is_some() {
+        ONE_STEP.set(Some(own));
+    }
+}
+
+/// The thread stopped before an instruction that it does when it goes on.
+pub fn passes() {
+    PASSES.set(true);
+}
+
+/// The trap flag was of the tracer, and not of the program.
+fn step_over(ctx: &mut CONTEXT) {
+    if ONE_STEP.take() == Some(false) {
+        ctx.EFlags &= !TF;
+    }
+}
+
+/// The thread goes on in the program to do one instruction of it.
+fn one_step(ctx: &mut CONTEXT) {
+    crate::mm::outside::undo(ctx.Rip);
+    ONE_STEP.set(Some(ctx.EFlags & TF != 0));
+    ctx.EFlags |= TF;
+    crate::veh::steps_from(ctx.Rip, ctx.Rsp);
+}
+
 /// Makes an exception's context continue in signal delivery, off the guest stack.
 /// `restart` applies when the syscall returned ERESTART (in `ctx.Rax`).
 pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     mark(false);
+    step_over(ctx);
     ORIG.set(restart.map_or(-1, |(nr, _)| nr as i64));
     RESTART.set(restart.filter(|_| ctx.Rax as i64 == -ERESTART));
     HIGH.set(high_of(ctx));
@@ -211,6 +244,7 @@ pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
 /// The same for the system call `nr` of a traced thread, which is done there, between the stops.
 /// `ctx` is as the processor leaves it, after the instruction.
 pub fn divert_call(ctx: &mut CONTEXT, nr: u64) {
+    step_over(ctx);
     ctx.Rcx = ctx.Rip;
     ctx.R11 = u64::from(ctx.EFlags);
     process::keep_guest_rsp(ctx.Rsp);
@@ -257,9 +291,7 @@ pub fn fail(ctx: &mut CONTEXT, info: Info) {
     );
     let forced = action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0;
     if forced && tracee::active() && tracee::me() {
-        // It dies of it all the same (`force_sig_info`), once its tracer has seen it.
-        super::forget_action(info.signal);
-        super::define_mask(super::mask() & !super::bit(info.signal));
+        insist(&info);
     } else if forced {
         crate::trace!(
             "{} {} dies of signal {} at rip 0x{:x} rsp 0x{:x}, address 0x{:x}: {}",
@@ -292,21 +324,48 @@ extern "win64" fn dispatch() -> ! {
         let _d = threads::enter();
         if STARTS.take() {
             frame::show(&mut r.0);
-            tracee::call_ends();
+            end_call(&r.0);
         }
         mount_pending(&mut r.0);
-        if tracee::ever() {
+        if tracee::steps() {
+            one_step(&mut r.0);
+        } else if tracee::ever() {
             r.0.Rip = plain::enter(r.0.Rip);
         }
     }
     // It may have been let go in a stop of the process.
     drop(threads::enter());
-    crate::breakpoints::heed(&mut r.0);
+    if PASSES.take() {
+        r.0.EFlags |= RF;
+    } else {
+        crate::breakpoints::heed(&mut r.0);
+    }
     if threads::end_now() {
         threads::goes_for_host(threads::end);
     }
     // The handler starts and the program continues with these registers.
     restore(&r)
+}
+
+/// The end of a system call, which may be the one instruction the tracer wanted done.
+fn end_call(ctx: &CONTEXT) {
+    if tracee::call_ends() {
+        let mut info = Info::new(SIGTRAP, TRAP_BRKPT, 0);
+        info.value = ctx.Rip;
+        insist(&info);
+        FAIL.set(Some(info));
+    }
+}
+
+/// A signal that is delivered even if it is blocked or ignored, and ends the process then, once its
+/// tracer has seen it (`force_sig_info`).
+fn insist(info: &Info) {
+    if super::action(info.signal)[0] <= super::SIG_IGN
+        || super::mask() & super::bit(info.signal) != 0
+    {
+        super::forget_action(info.signal);
+        super::define_mask(super::mask() & !super::bit(info.signal));
+    }
 }
 
 /// The system call in `orig_rax`, for a thread that is traced, or was when it made it.
@@ -347,7 +406,7 @@ fn run_call(ctx: &mut CONTEXT) {
     let _d = threads::enter();
     if tracee::active() {
         frame::show(ctx);
-        tracee::call_ends();
+        end_call(ctx);
     }
     RESTART.set(tracee::again(ctx));
     // What the call left to be delivered is seen to right after.
@@ -449,6 +508,10 @@ fn mount_pending(ctx: &mut CONTEXT) {
             super::bit(info.signal)
         };
         super::define_mask(super::mask() | mask | own);
+        if tracee::steps() {
+            frame::show(ctx);
+            tracee::handler_starts();
+        }
     }
     // Nothing ran: the syscall restarts and the temporary mask goes away.
     if let Some((nr, ip)) = restart {

@@ -8,6 +8,7 @@ mod state;
 pub mod table;
 pub mod tracee;
 pub mod tracer;
+pub mod watch;
 
 use crate::{caps, cred, procfs, tree};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
