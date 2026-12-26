@@ -837,6 +837,13 @@ pub fn alive(pid: u32) -> bool {
     }
 }
 
+/// Frees the slot of `pid`, which was seen dead: only if it is still its own. It may have left the
+/// slot by itself since it was found there, and a fork have taken it for a new process, which
+/// would run with no slot, unknown to all who ask which processes there are.
+fn free(v: &Slot, pid: u32) {
+    let _ = v.pid.compare_exchange(pid, 0, SeqCst, SeqCst);
+}
+
 /// The table that has process `pid` (this container's or a peer's) and its slot.
 fn find(pid: u32) -> Option<(&'static Table, &'static Slot)> {
     let t = table()?;
@@ -847,7 +854,7 @@ fn find(pid: u32) -> Option<(&'static Table, &'static Slot)> {
     if let Some((t, v)) = in_table(t) {
         // Whoever fell without notice frees the slot here.
         if pid != self_pid() && !alive(pid) {
-            v.pid.store(0, SeqCst);
+            free(v, pid);
             return None;
         }
         return Some((t, v));
@@ -1306,7 +1313,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
     for v in t.taken() {
         let pid = v.pid.load(SeqCst);
         if pid != u32::MAX && !alive(pid) {
-            v.pid.store(0, SeqCst);
+            free(v, pid);
         }
     }
     t.slots.iter().position(free_slot).map(clear).map(number)
@@ -2047,6 +2054,15 @@ mod tests {
         assert_eq!(zombies_of(99_998), []);
         t.slots[i].pid.store(0, SeqCst);
         assert_eq!(zombies_of(99_998), [(99_997, v)]);
+        // Who saw the process dead frees its slot late, when a fork already took it.
+        let i = reserve(false).expect("slot");
+        free(&t.slots[i], 99_997);
+        assert_eq!(t.slots[i].pid.load(SeqCst), u32::MAX, "of the next process");
+        was_born(i, 99_996, self_pid());
+        free(&t.slots[i], 99_997);
+        assert_eq!(t.slots[i].pid.load(SeqCst), 99_996, "of the next process");
+        free(&t.slots[i], 99_996);
+        assert_eq!(t.slots[i].pid.load(SeqCst), 0);
         // The other of the two says so late.
         has_child(e, 99_998, 99_997);
         no_child(e);
