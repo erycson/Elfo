@@ -95,6 +95,9 @@ static void contents(void) {
     OK(write(fd, "0123456789", 10) == 10);
     off_t pos = 2;
     OK(sendfile(y, fd, &pos, 4) == 4 && pos == 6);
+    int p[2];
+    OK(pipe(p) == 0 && write(p[1], "x", 1) == 1);
+    OK(sendfile(y, p[0], 0, 4) == -1 && errno == EINVAL && close(p[0]) == 0 && close(p[1]) == 0);
     off_t from = 6, to = 4;
     OK(copy_file_range(fd, &from, y, &to, 4, 0) == 4 && from == 10 && to == 8);
     OK(pread(y, buf, sizeof buf, 0) == 8 && memcmp(buf, "23456789", 8) == 0);

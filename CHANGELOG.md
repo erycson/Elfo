@@ -51,6 +51,8 @@ All notable changes to this project are written here. The format follows
   Windows as a process of the container.
 - Small writes to a pipe cost what they did before 0.2.4, 40 % less than in it: Windows was asked
   for the room of the pipe before each one.
+- `sendfile` from a pipe, a socket or a terminal fails with `EINVAL`, as on Linux, and programs go on
+  with `read`. It took the end of the input for a pause: `cat` at a terminal did not end at `^D`.
 
 ## [0.2.4] - 2026-12-25
 

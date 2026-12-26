@@ -1,6 +1,6 @@
 //! File syscalls: open, read, `stat`, directories, names, attributes and times.
 
-use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE};
+use super::errno::{EACCES, EBADF, EFAULT, EINVAL, ENODATA, ENOTTY, EOPNOTSUPP, ERANGE, ESPIPE};
 use super::io;
 use super::network::{join, spread};
 use crate::files::ops::{self, AT_FDCWD, Change};
@@ -611,6 +611,11 @@ pub fn copy_file_range(a: [u64; 6]) -> i64 {
 
 /// sendfile(out, in, offset, count).
 pub fn sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64 {
+    // Only from what has a position, or the end of the input of a terminal would be lost: it
+    // comes once, and here after what was read before it.
+    if files::lseek(in_fd, 0, 1) == -ESPIPE {
+        return -EINVAL;
+    }
     let Some(size) = files::discardable(out_fd, in_fd) else {
         return copy(in_fd, offset, out_fd, 0, count);
     };
