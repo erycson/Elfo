@@ -18,11 +18,12 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, LUID, NTSTATUS, STATUS_NO_MORE_ENTRIES, SetHandleInformation,
 };
 use windows_sys::Win32::Security::{
-    ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetTokenInformation,
-    InitializeAcl, InitializeSecurityDescriptor, LUID_AND_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SetKernelObjectSecurity, SetSecurityDescriptorDacl, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TokenDefaultDacl,
+    ACL, ACL_REVISION, AddAccessAllowedAce, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION,
+    GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, LUID_AND_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenAppContainerSid, TokenDefaultDacl,
 };
+use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
@@ -38,7 +39,8 @@ use windows_sys::Win32::System::ProcessStatus::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetProcessId, OpenProcess, OpenProcessToken,
-    PROCESS_ALL_ACCESS, PROCESS_DUP_HANDLE, THREAD_QUERY_LIMITED_INFORMATION,
+    PROCESS_ALL_ACCESS, PROCESS_DUP_HANDLE, PROCESS_SET_INFORMATION,
+    THREAD_QUERY_LIMITED_INFORMATION,
 };
 
 #[link(name = "ntdll")]
@@ -306,20 +308,23 @@ fn image_of(file: &std::fs::File) -> Result<Section, i64> {
 
 /// A process of `image` with no thread. Windows ends one when the last handle to it closes, and
 /// that can be the handle of whoever looks at the processes of the machine (the OOM killer does),
-/// closed before the one asked for here is given. So nobody may open it until then. Who may open
+/// closed before the one asked for here is given. So nobody may look at it until then. Who may open
 /// any process ([`only_what_is_ours`]), as an antivirus, still can: `Ok(None)`, and another is to
 /// be made.
 fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
     let mut process: HANDLE = null_mut();
-    // SAFETY: valid pointers and section; the process starts with no thread. An empty list lets
-    // nobody in, and the handle given here has all the access whatever the list says.
+    // Aligned for the list that it holds.
+    let mut nobody = [0u32; 64];
+    // SAFETY: valid pointers and section; the process starts with no thread. The list lets nobody
+    // look at it, and the handle given here has all the access whatever the list says.
     unsafe {
-        let mut nobody: ACL = std::mem::zeroed();
-        InitializeAcl(&mut nobody, size_of::<ACL>() as u32, ACL_REVISION);
+        let nobody: *mut ACL = nobody.as_mut_ptr().cast();
+        InitializeAcl(nobody, 256, ACL_REVISION);
+        only_set_by_its_maker(nobody);
         let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
         let d: *mut c_void = (&raw mut descriptor).cast();
         InitializeSecurityDescriptor(d, 1); // SECURITY_DESCRIPTOR_REVISION
-        SetSecurityDescriptorDacl(d, 1, &nobody, 0);
+        SetSecurityDescriptorDacl(d, 1, nobody, 0);
         let mut object: OBJECT_ATTRIBUTES = std::mem::zeroed();
         object.Length = size_of::<OBJECT_ATTRIBUTES>() as u32;
         object.SecurityDescriptor = &raw const descriptor;
@@ -351,6 +356,42 @@ fn with_no_thread(image: &Section) -> Result<Option<HANDLE>, i64> {
         }
     }
     Ok(Some(process))
+}
+
+/// Lets the creator of a process set what it runs with and who may open it, and no more. Under a Job that says on which
+/// processors to run, Windows sets them as the process joins it, in the name of its creator and as
+/// the list of the process allows: else it is not made (`STATUS_ACCESS_DENIED`).
+///
+/// # Safety
+/// `list` is a valid list with room for two entries.
+unsafe fn only_set_by_its_maker(list: *mut ACL) {
+    const GIVEN: u32 = PROCESS_SET_INFORMATION | WRITE_DAC;
+    // `OWNER RIGHTS` (S-1-3-4): with it the owner has nothing but what is given here.
+    let owner: [u32; 3] = [0x0000_0101, 0x0300_0000, 4];
+    let mut token: HANDLE = null_mut();
+    // Aligned for the pointer it starts with, which points further into it.
+    let mut package = [0u64; 16];
+    let mut size = 0u32;
+    // SAFETY: valid pointers and sizes; the identifiers outlive the calls.
+    unsafe {
+        AddAccessAllowedAce(list, ACL_REVISION, GIVEN, owner.as_ptr().cast_mut().cast());
+        if OpenProcessToken(CURRENT_PROCESS, TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let known = GetTokenInformation(
+            token,
+            TokenAppContainerSid,
+            package.as_mut_ptr().cast(),
+            size_of_val(&package) as u32,
+            &mut size,
+        );
+        NtClose(token);
+        // In an AppContainer the list has to let that in too.
+        let sid = package[0] as *mut c_void;
+        if known != 0 && !sid.is_null() {
+            AddAccessAllowedAce(list, ACL_REVISION, GIVEN, sid);
+        }
+    }
 }
 
 /// Gives up the privilege to open any process, and says whether it was there. A PowerShell run as

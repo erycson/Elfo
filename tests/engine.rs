@@ -4382,6 +4382,80 @@ fn what_a_killed_loader_just_wrote_is_kept() {
     }
 }
 
+/// The same with Elfo started right inside a Job with limits of its own, as the runners of a CI and
+/// the service managers do, and for a container with processors of its own.
+#[test]
+fn what_a_killed_loader_wrote_is_kept_inside_a_job_with_limits() {
+    use windows_sys::Win32::System::JobObjects as jobs;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (home, ctx) = (folder("home-injob"), folder("ctx-injob"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let (mut mine, mut all) = (0, 0);
+    // SAFETY: valid pointers, and the pseudo-handle of this process.
+    assert!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mine, &mut all) } != 0);
+    let guest = "/bin/busybox echo x >>/marks; echo $(/bin/busybox wc -l </marks); \
+        exec /bin/busybox sleep 60";
+    let cpu = mine.trailing_zeros().to_string();
+    for sandbox in ["", "0", "1"] {
+        for limits in [
+            "processors",
+            "memory and processes",
+            "all",
+            "of the container",
+        ] {
+            let what = format!("sandbox {sandbox}, limits: {limits}");
+            let run = |args: &[&str]| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_elfo"));
+                command.args(args).env("ELFO_HOME", &home);
+                command.env_remove("ELFO_SANDBOX");
+                if !sandbox.is_empty() {
+                    command.env("ELFO_SANDBOX", sandbox);
+                }
+                let o = command.output_under(|l| {
+                    let basic = &mut l.BasicLimitInformation;
+                    if ["processors", "all"].contains(&limits) {
+                        basic.LimitFlags |= jobs::JOB_OBJECT_LIMIT_AFFINITY;
+                        basic.Affinity = mine;
+                    }
+                    if ["memory and processes", "all"].contains(&limits) {
+                        basic.LimitFlags |= jobs::JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                            | jobs::JOB_OBJECT_LIMIT_JOB_MEMORY
+                            | jobs::JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                        basic.ActiveProcessLimit = 60;
+                        l.JobMemoryLimit = 12 << 30;
+                        l.ProcessMemoryLimit = 6 << 30;
+                    }
+                });
+                let o = o.expect("run the loader");
+                assert!(o.status.success(), "{what}: {args:?}: {}", describe(&o));
+                text(&o)
+            };
+            let mut args = vec!["run", "-d", "--name", "elfonc-j"];
+            if limits == "of the container" {
+                args.extend_from_slice(&["--cpuset-cpus", &cpu]);
+            }
+            args.extend_from_slice(&["bb", "sh", "-c", guest]);
+            run(&args);
+            let logs = until(&home, &["logs", "elfonc-j"], |o| text(o).contains('\n'));
+            assert_eq!(text(&logs), "1\n", "{what}: {}", describe(&logs));
+            taskkill(run(&["inspect", "-f", "{{.State.Pid}}", "elfonc-j"]).trim());
+            until(
+                &home,
+                &["inspect", "-f", "{{.State.Status}}", "elfonc-j"],
+                |o| text(o).starts_with("exited"),
+            );
+            run(&["start", "elfonc-j"]);
+            let logs = until(&home, &["logs", "elfonc-j"], |o| {
+                text(o).lines().count() >= 2
+            });
+            assert_eq!(text(&logs), "1\n2\n", "{what}: {}", describe(&logs));
+            run(&["rm", "-f", "elfonc-j"]);
+        }
+    }
+}
+
 /// `State.Pid` is the process that runs the guest, also under a restart policy, and the commands
 /// that look for the processes of a container find them.
 #[test]

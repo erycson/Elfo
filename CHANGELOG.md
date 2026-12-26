@@ -79,6 +79,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- What a container just wrote is kept when its loader is killed by force also where the processors are limited: with
+  `--cpuset-cpus`, and with `ELFO_SANDBOX=0` when Elfo is started right inside a Job with an affinity limit, as by the
+  runner of a CI or a service manager. Windows refused the process that keeps the files there.
 - A command run by `exec`, a health check or a hook hung for ever, now and then, when it started while the first process
   was replacing its program (`execve`, as a shell does with its last command): a `poststart` hook then failed the start
   with "hook ran past specified timeout". It waits for the new program to be in place.
