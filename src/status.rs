@@ -395,7 +395,7 @@ pub fn all_fields(id: u32) -> Fields {
 pub fn signal_id(id: u32, signal: u32) {
     if signal == 9 {
         set(id, "stopped", "1");
-        kill_by_force(id);
+        kill_by_force(id, &Doomed::take(id));
         return;
     }
     if let Some(d) = get(id, "ctl_dir") {
@@ -507,15 +507,31 @@ fn alive(pid: u32) -> bool {
     }
 }
 
-fn terminate(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    // SAFETY: handle opened and closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, 137);
-            CloseHandle(h);
+/// A process to be ended if it does not leave. Taken while it is known to run: Windows gives the
+/// number of one that left to any other, of whatever program, but not while a handle is open.
+struct Doomed(windows_sys::Win32::Foundation::HANDLE);
+
+impl Doomed {
+    fn take(pid: u32) -> Doomed {
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+        // SAFETY: closed in `drop`; null if it is gone.
+        Doomed(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) })
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+        if !self.0.is_null() {
+            // SAFETY: open handle; refused for one that ended.
+            unsafe { TerminateProcess(self.0, 137) };
+        }
+    }
+}
+
+impl Drop for Doomed {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: opened in `take`, closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
         }
     }
 }
@@ -635,6 +651,7 @@ pub fn unpause(id: u32) -> bool {
 }
 
 pub fn stop_id(id: u32) -> i32 {
+    let loader = Doomed::take(id);
     // The supervisor must not bring it back.
     set(id, "stopped", "1");
     if let Some(d) = get(id, "ctl_dir") {
@@ -654,9 +671,9 @@ pub fn stop_id(id: u32) -> i32 {
         std::thread::sleep(Duration::from_millis(100));
     }
     if alive(target(id)) {
-        kill_by_force(id);
+        kill_by_force(id, &loader);
     } else {
-        await_end(id);
+        await_end(id, &loader);
     }
     0
 }
@@ -665,8 +682,9 @@ pub fn stop_id(id: u32) -> i32 {
 /// give back what they hold and what they wrote is kept, as on Linux. One that does not answer
 /// (paused, hung) loses its first process, the loader that started it staying to clean up and
 /// record the end; that loader only if it does not leave either.
-fn kill_by_force(id: u32) {
+fn kill_by_force(id: u32, loader: &Doomed) {
     let run = || supervised(id).unwrap_or(id);
+    let (first, whole) = (Doomed::take(first_process(id)), Doomed::take(run()));
     // One suspended whole cannot act on it.
     if get(id, "paused").is_none_or(|suspended| suspended == "-")
         && let Some(d) = get(id, "ctl_dir")
@@ -676,11 +694,11 @@ fn kill_by_force(id: u32) {
     }
     if alive(run()) {
         crate::layer::checkpoint(id);
-        terminate(first_process(id));
+        first.terminate();
         wait_end(id, run(), Duration::from_secs(5));
-        terminate(run());
+        whole.terminate();
     }
-    await_end(id);
+    await_end(id, loader);
 }
 
 /// Waits for process `pid` of container `id` to end, longer than `patience` only while the
@@ -690,10 +708,10 @@ fn wait_end(id: u32, pid: u32, patience: Duration) {
 }
 
 /// Waits for the loader of container `id` to leave, ending it if it stays.
-fn await_end(id: u32) {
+fn await_end(id: u32, loader: &Doomed) {
     // With a supervisor, the supervisor leaves by itself when it sees `stopped`.
     wait_end(id, id, Duration::from_secs(5));
-    terminate(id);
+    loader.terminate();
     // With no loader left to record the end, the listing does.
     let _ = list();
 }
