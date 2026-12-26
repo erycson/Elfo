@@ -119,10 +119,15 @@ pub fn serve(name: &str, answer: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'stat
     true
 }
 
-/// One transfer on `pipe`, opened for overlapped ones, that ends at `until`.
+/// How often whoever waits for a process makes sure that it can still answer.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// One transfer on `pipe`, opened for overlapped ones, that ends at `until`, or once there is no
+/// `hope` of it.
 fn by(
     pipe: &File,
     until: Instant,
+    hope: &impl Fn() -> bool,
     start: impl Fn(HANDLE, *mut OVERLAPPED) -> i32,
 ) -> io::Result<usize> {
     let h = pipe.as_raw_handle();
@@ -139,10 +144,16 @@ fn by(
         let started = start(h, &mut o) != 0 || GetLastError() == ERROR_IO_PENDING;
         let mut late = false;
         let done = started && {
-            let left = until.saturating_duration_since(Instant::now());
-            if WaitForSingleObject(event, left.as_millis() as u32) != WAIT_OBJECT_0 {
-                late = true;
-                CancelIoEx(h, &o);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if WaitForSingleObject(event, left.min(LOOK).as_millis() as u32) == WAIT_OBJECT_0 {
+                    break;
+                }
+                if left <= LOOK || !hope() {
+                    late = true;
+                    CancelIoEx(h, &o);
+                    break;
+                }
             }
             GetOverlappedResult(h, &o, &mut n, 1) != 0
         };
@@ -157,8 +168,13 @@ fn by(
 }
 
 /// As [`ask`], but a process that has the pipe and does not answer by `until`, as one that is
-/// suspended, gives `TimedOut`.
-pub fn ask_until(name: &str, request: &[u8], until: Instant) -> io::Result<Vec<u8>> {
+/// suspended, or once there is no `hope` that it does, gives `TimedOut`.
+fn ask_until(
+    name: &str,
+    request: &[u8],
+    until: Instant,
+    hope: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
     let pipe = loop {
         let opened = OpenOptions::new()
             .read(true)
@@ -168,7 +184,7 @@ pub fn ask_until(name: &str, request: &[u8], until: Instant) -> io::Result<Vec<u
         match opened {
             // All instances busy for a moment.
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                if Instant::now() >= until {
+                if Instant::now() >= until || !hope() {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -181,7 +197,7 @@ pub fn ask_until(name: &str, request: &[u8], until: Instant) -> io::Result<Vec<u
     while sent < message.len() {
         let rest = &message[sent..];
         // SAFETY: `rest` outlives the transfer, which `by` waits for.
-        sent += by(&pipe, until, |h, o| unsafe {
+        sent += by(&pipe, until, &hope, |h, o| unsafe {
             WriteFile(h, rest.as_ptr(), rest.len() as u32, std::ptr::null_mut(), o)
         })?;
     }
@@ -190,7 +206,7 @@ pub fn ask_until(name: &str, request: &[u8], until: Instant) -> io::Result<Vec<u
         while at < data.len() {
             let (to, room) = (data[at..].as_mut_ptr(), (data.len() - at) as u32);
             // SAFETY: `data` outlives the transfer, which `by` waits for.
-            at += by(&pipe, until, |h, o| unsafe {
+            at += by(&pipe, until, &hope, |h, o| unsafe {
                 ReadFile(h, to, room, std::ptr::null_mut(), o)
             })?;
         }
@@ -225,9 +241,12 @@ pub fn ask_process(pid: u32, name: &str, request: &[u8], limit: Duration) -> Opt
         if !tree::exist(pid) {
             break None;
         }
-        match ask_until(name, request, until) {
+        match ask_until(name, request, until, || !tree::falling(pid)) {
             Ok(reply) => break Some(reply),
             Err(e) => crate::trace!("process {pid} does not answer on {name}: {e}"),
+        }
+        if tree::falling(pid) {
+            break None;
         }
         if Instant::now() >= until {
             SILENT.lock().expect("silent").insert(pid);

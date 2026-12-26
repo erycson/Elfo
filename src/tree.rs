@@ -29,11 +29,22 @@ use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE,
-    PROCESS_TERMINATE, SetEvent, TerminateProcess, WaitForSingleObject,
+    CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process: HANDLE,
+        class: u32,
+        data: *mut std::ffi::c_void,
+        size: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
 
 mod across;
 mod unreaped;
@@ -898,6 +909,34 @@ pub fn gone(pid: u32) -> bool {
         let r = WaitForSingleObject(h, 0) == WAIT_OBJECT_0;
         CloseHandle(h);
         r
+    }
+}
+
+/// Whether Windows is taking process `pid` down. Killed while the machine is busy, it stays for as
+/// long as its threads take to be given a processor to end on, and does nothing more.
+pub fn falling(pid: u32) -> bool {
+    /// `ProcessBasicInformation`, in the extended form that has the flags.
+    const BASIC: u32 = 0;
+    /// `IsProcessDeleting`.
+    const DELETING: u32 = 1 << 2;
+    #[repr(C)]
+    struct Extended {
+        size: usize,
+        basic: PROCESS_BASIC_INFORMATION,
+        flags: u32,
+    }
+    // SAFETY: opens only to query, into a structure of the size it says; closed right after.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut info: Extended = std::mem::zeroed();
+        info.size = size_of::<Extended>();
+        let (at, size) = ((&raw mut info).cast(), info.size as u32);
+        let st = NtQueryInformationProcess(h, BASIC, at, size, std::ptr::null_mut());
+        CloseHandle(h);
+        st >= 0 && info.flags & DELETING != 0
     }
 }
 

@@ -79,6 +79,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Reading the `/proc` or the memory of a process that was just killed no longer waits for Windows to take it down, which
+  took more than a second with the processors busy.
 - An `exec` whose command ends the container answers with the code of the command and all of its output, not with 137 now
   and then: a process that has begun to end keeps its code when the end of the first process kills the others, as on
   Linux, and the answer stays until whoever asked has read it. So do `cp` and the execs of the Engine API.

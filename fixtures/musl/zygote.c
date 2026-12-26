@@ -20,8 +20,9 @@
 
 #define ROUNDS 200
 #define THREADS 3
-// Far above what a look takes, below any time limit inside the loader.
-#define SLOW_MS 1000
+// Below any time limit inside the loader (2 s), and above what a look takes with the processors
+// shared among several times as many busy programs, where each step waits for its turn.
+#define SLOW_MS 1900
 
 struct hello {
     pid_t pid;
