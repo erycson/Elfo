@@ -236,7 +236,30 @@ static void rules(void) {
     close(u);
     close(t);
     close(s);
+    expect("over TIME_WAIT without reuseaddr", bound(SOCK_STREAM, any, 7006, "-"), EADDRINUSE);
+    expect("loopback over TIME_WAIT", bound(SOCK_STREAM, lo, 7006, "-"), EADDRINUSE);
     expect("over TIME_WAIT", s = served(SOCK_STREAM, any, 7006, "a"), 0);
+    close(s);
+
+    // The connection had no SO_REUSEADDR: the new socket's is not enough.
+    expect("plain server", s = served(SOCK_STREAM, any, 7016, "-"), 0);
+    t = client(lo, 7016);
+    u = taken(&s, 1);
+    close(u);
+    close(t);
+    close(s);
+    expect("over a plain TIME_WAIT", bound(SOCK_STREAM, any, 7016, "a"), EADDRINUSE);
+
+    // The end that closes after the other one did leaves nothing.
+    expect("server of a client that leaves", s = served(SOCK_STREAM, any, 7017, "-"), 0);
+    t = client(lo, 7017);
+    u = taken(&s, 1);
+    close(t);
+    char gone;
+    read(u, &gone, 1);
+    close(u);
+    close(s);
+    expect("closed second", s = served(SOCK_STREAM, any, 7017, "-"), 0);
     close(s);
 
     // UDP.

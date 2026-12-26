@@ -8,8 +8,10 @@
 //!
 //! With the host's network, the sockets of Windows' own programs are listed too.
 
+use super::binds::{self, Bind};
 use crate::section;
 use crate::shape::{Name, fixed, shared};
+use std::net::IpAddr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
@@ -241,6 +243,16 @@ pub fn keep() {
     table();
 }
 
+/// A container that starts with a network of its own has nothing in TIME_WAIT, also where one
+/// that joined it kept the tables of an earlier run.
+pub fn new_namespace() {
+    let Some(t) = table() else { return };
+    for s in &t.waits {
+        s.meta.store(0, SeqCst);
+        s.ino.store(0, SeqCst);
+    }
+}
+
 /// Records or updates the entry of a socket.
 pub fn publish(e: &Entry) {
     let Some(t) = table() else { return };
@@ -302,6 +314,33 @@ fn waiting(t: &Table) -> impl Iterator<Item = Entry> + '_ {
     })
 }
 
+/// What `backlog` keeps of a connection in TIME_WAIT: that its options are told (not by older
+/// builds), and SO_REUSEADDR and SO_REUSEPORT.
+const TOLD: u32 = 4;
+const REUSE_ADDRESS: u32 = 1;
+const REUSE_PORT: u32 = 2;
+
+/// Whether a connection in TIME_WAIT keeps the port from this `bind`, as on Linux: not with
+/// SO_REUSEADDR or SO_REUSEPORT on both.
+pub fn lingering(new: &Bind) -> bool {
+    let Some(t) = table() else { return false };
+    if new.udp || new.sctp {
+        return false;
+    }
+    waiting(t).any(|w| {
+        let ip = if w.family == 2 {
+            IpAddr::from(<[u8; 4]>::try_from(&w.local[..4]).expect("4 bytes"))
+        } else {
+            IpAddr::from(w.local).to_canonical()
+        };
+        w.local_port == new.port
+            && w.backlog & TOLD != 0
+            && !(new.reuse_address && w.backlog & REUSE_ADDRESS != 0)
+            && !(new.reuse_port && w.backlog & REUSE_PORT != 0)
+            && binds::overlap((new.ip, new.v6only), (ip, false))
+    })
+}
+
 /// Lists the connection `e`, closed from this end first, as TIME_WAIT. The end that closes
 /// after the other one did leaves nothing.
 fn time_wait(t: &Table, e: &Entry) {
@@ -320,16 +359,19 @@ fn time_wait(t: &Table, e: &Entry) {
 }
 
 /// The last process that held the socket `ino` closed it; `first`: before its peer did.
-pub fn closed(ino: u64, first: bool) {
+pub fn closed(ino: u64, first: bool, reuse_address: bool, reuse_port: bool) {
     let Some(t) = table() else { return };
     let Some(s) = t.slots.iter().find(|s| s.ino.load(SeqCst) == ino) else {
         return;
     };
     if first
-        && let Some(e) = read(s)
+        && let Some(mut e) = read(s)
         && tcp(&e)
         && matches!(e.state, ESTABLISHED | SYN_SENT)
     {
+        e.backlog = TOLD
+            | (u32::from(reuse_address) * REUSE_ADDRESS)
+            | (u32::from(reuse_port) * REUSE_PORT);
         time_wait(t, &e);
     }
     s.meta.store(0, SeqCst);
@@ -455,11 +497,11 @@ pub fn entries() -> Vec<Entry> {
                 return Some(e);
             }
             // Its process ended without closing it.
-            closed(e.ino, true);
+            closed(e.ino, true, false, false);
             None
         })
         .collect();
-    all.extend(waiting(t));
+    all.extend(waiting(t).map(|e| Entry { backlog: 0, ..e }));
     if crate::ports::host_network() {
         // The container's own are there too, with the addresses Windows knows them by.
         let ours: std::collections::HashSet<(u32, u16, u16)> = all

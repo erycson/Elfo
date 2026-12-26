@@ -328,6 +328,9 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     }
     files::etc::install(m.network == crate::compose::Network::Host, joined)?;
     files::socket::table::keep();
+    if !joined {
+        files::socket::table::new_namespace();
+    }
     if m.init {
         let cmd = std::iter::once("/sbin/docker-init".to_string())
             .chain(std::iter::once("--".to_string()))

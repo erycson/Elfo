@@ -92,7 +92,7 @@ pub struct Beside {
     pub public: bool,
 }
 
-fn overlap(a: (IpAddr, bool), b: (IpAddr, bool)) -> bool {
+pub(super) fn overlap(a: (IpAddr, bool), b: (IpAddr, bool)) -> bool {
     match (a.0, b.0) {
         (IpAddr::V4(x), IpAddr::V4(y)) => x == y || x.is_unspecified() || y.is_unspecified(),
         (IpAddr::V6(x), IpAddr::V6(y)) => x == y || x.is_unspecified() || y.is_unspecified(),

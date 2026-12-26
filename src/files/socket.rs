@@ -1078,7 +1078,7 @@ impl Socket {
         };
         // A connection that never was made leaves nothing.
         let first = first && self.name_pair().is_ok();
-        table::closed(self.ino, first);
+        table::closed(self.ino, first, self.stored_on(1, 2), self.stored_on(1, 15));
     }
 
     /// Counts data that went through an interface; `to` is the other end of a datagram, when
@@ -1903,6 +1903,10 @@ impl Socket {
                 claim
             });
             let namespace = crate::ports::bind_namespace();
+            // A connection in TIME_WAIT keeps its port.
+            if asked.as_ref().is_some_and(table::lingering) {
+                return Err(-EADDRINUSE);
+            }
             let others = match &asked {
                 Some(claim) if self.hold() => binds::take(&namespace, self.ino, claim, true)?,
                 _ => binds::Beside::default(),
@@ -2315,6 +2319,12 @@ impl Socket {
             taken
         })?;
         let new = Self::from(s, self.domain, self.kind, self.protocol);
+        // As Linux, where the accepted socket inherits them.
+        for key in [(1, 2), (1, 15)] {
+            if let Some(v) = lock(&self.stored).get(&key).cloned() {
+                lock(&new.stored).insert(key, v);
+            }
+        }
         if unix {
             let from = self.accepted_beside(&new)?;
             return Ok((new, from));

@@ -76,6 +76,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `bind` of a port with a connection in `TIME_WAIT` is refused with `EADDRINUSE` unless both have `SO_REUSEADDR` (or
+  `SO_REUSEPORT`), and an accepted socket inherits these options from its listener, as on Linux.
 - With `ELFO_SANDBOX=0`, what a container had written was lost when it was started again by `restart`,
   `stop` and `start` or `kill` and `start`, unless it had run for some seconds: it is saved as the container ends,
   as in the AppContainer. Since 0.1.0.
