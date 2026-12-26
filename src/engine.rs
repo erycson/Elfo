@@ -540,8 +540,8 @@ impl Session {
     fn start(&self) -> Result<i32, String> {
         // Without the sandbox there is no process outside it to attach to.
         if matches!(crate::sandbox::image_mode(), crate::sandbox::Mode::Disabled) {
-            let mut attached = Attached::new(&self.name, None);
-            attached.child = Some(c::start(&self.name, true)?);
+            let attached = Attached::new(&self.name);
+            c::start(&self.name, true)?;
             return Ok(attach_output(&self.name, self.proxy, attached));
         }
         let pipe = crate::attach::pipe_name();
@@ -596,7 +596,7 @@ impl Session {
             }
         };
         let Some(attachment) = attachment else {
-            let attached = Attached::new(&self.name, None);
+            let attached = Attached::new(&self.name);
             return attach_output(&self.name, self.proxy, attached);
         };
         announce(Some(&self.name), "attach");
@@ -720,65 +720,24 @@ impl Session {
     }
 }
 
-/// What an attached terminal follows: the log from where it was when it attached.
+/// The way to follow a container that has no pipe to attach to: its log, from where it was.
 struct Attached {
-    child: Option<std::process::Child>,
-    offset: u64,
     /// `run_end` as it was: the restart policy's runs that are over already.
     ran: Option<String>,
-    log: Option<File>,
-    times: Option<File>,
-    base: u64,
+    log: c::LogTail,
 }
 
 impl Attached {
-    fn new(name: &str, child: Option<std::process::Child>) -> Attached {
-        let path = c::log_path(name);
-        let held = |p: PathBuf| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .read(true)
-                .open(p)
-                .ok()
-        };
-        let base = c::log_contents(name).0;
+    fn new(name: &str) -> Attached {
         Attached {
-            child,
-            offset: c::log_end(name),
             ran: c::running(name).and_then(|p| status::get(p, "run_end")),
-            log: held(path.clone()),
-            times: held(path.with_extension("times")),
-            base,
+            log: c::LogTail::new(name, true),
         }
     }
 
     /// Writes what is new, up to `limit`, each stream to its own.
-    fn print(&mut self, name: &str, limit: u64) {
-        let (base, data, times) = if c::exists(name) {
-            let (base, data) = c::log_contents(name);
-            self.base = base;
-            let times = c::log_path(name).with_extension("times");
-            (
-                base,
-                data,
-                std::fs::read_to_string(times).unwrap_or_default(),
-            )
-        } else {
-            let all = |f: &mut Option<File>| {
-                let mut data = Vec::new();
-                if let Some(f) = f
-                    && f.seek(SeekFrom::Start(0)).is_ok()
-                {
-                    let _ = f.read_to_end(&mut data);
-                }
-                data
-            };
-            let data = all(&mut self.log);
-            let times = String::from_utf8_lossy(&all(&mut self.times)).into_owned();
-            (self.base, data, times)
-        };
-        for (stderr, bytes) in c::streams(base, &data, &times, &mut self.offset, limit) {
+    fn print(&mut self, limit: u64) {
+        for (stderr, bytes) in self.log.read(limit) {
             let _ = if stderr {
                 let mut e = std::io::stderr().lock();
                 e.write_all(&bytes).and_then(|()| e.flush())
@@ -807,14 +766,14 @@ fn attach_output(name: &str, proxy: bool, mut attached: Attached) -> i32 {
                     words.next()?.parse::<i32>().ok()?,
                 ))
             });
-        attached.print(name, ended.map_or(u64::MAX, |(end, _)| end));
+        attached.print(ended.map_or(u64::MAX, |(end, _)| end));
         if let Some((_, code)) = ended {
             return code;
         }
         if pid.is_none() {
+            // With `--rm` its record is gone too.
             let recorded = c::read(name).get("exit").and_then(|e| e.parse().ok());
-            let code = recorded.or_else(|| attached.child.as_mut()?.wait().ok()?.code());
-            return code.unwrap_or(0);
+            return recorded.unwrap_or(137);
         }
         if proxy
             && interrupted()
@@ -1945,12 +1904,17 @@ impl Window {
 }
 
 pub fn print_log(name: &str, offset: &mut u64, stamps: bool, window: Window) {
-    let stdout = std::io::stdout();
-    let mut o = stdout.lock();
-    for (at, text) in c::log_after(name, offset) {
-        if let Some(line) = window.line(at, &text, stamps) {
-            let _ = writeln!(o, "{line}");
-        }
+    let (mut o, mut e) = (std::io::stdout().lock(), std::io::stderr().lock());
+    for l in c::log_after(name, offset) {
+        let Some(line) = window.line(l.at, &l.text, stamps) else {
+            continue;
+        };
+        let _ = if l.stderr {
+            // In the order in which they were written, where both are seen together.
+            o.flush().and_then(|()| writeln!(e, "{line}"))
+        } else {
+            writeln!(o, "{line}")
+        };
     }
     let _ = o.flush();
 }

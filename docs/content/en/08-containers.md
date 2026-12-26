@@ -60,7 +60,7 @@ A process whose parent ended becomes a child of pid 1 (or of the nearest `PR_SET
 | `pause` / `unpause` | Hold and resume every thread of the program. A paused container keeps answering reads of its `/proc`, `top` and `cp`; `exec`, `attach` and `start` are refused, no health test runs, and `stop` unpauses it to deliver the signal. So does `kill`, unless the container has a stop signal of its own (`--stop-signal`, `STOPSIGNAL`) and this is another one: that signal waits for `unpause` |
 | `rename` | Also a running container; other containers find it by the new name |
 | `wait` | Polls every 100 ms and prints the exit code |
-| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. `--details` is accepted and has no effect. |
+| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. Elfo records when each line is written, and `-t` and the time filters use that time. What the container wrote to standard error comes out on standard error. `--details` is accepted and has no effect. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. A running container takes the new limits at once. This also works for containers created by Compose. |
 
 ## The control channel

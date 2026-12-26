@@ -961,11 +961,11 @@ struct Tail {
 }
 
 impl Tail {
-    fn new(path: std::path::PathBuf, pos: u64) -> Tail {
+    fn new(path: std::path::PathBuf) -> Tail {
         Tail {
             path,
             file: None,
-            pos,
+            pos: 0,
         }
     }
 
@@ -974,14 +974,11 @@ impl Tail {
             self.file = File::open(&self.path).ok();
         }
         let mut data = Vec::new();
-        if let Some(f) = self.file.as_mut() {
-            // Rotation truncates the file.
-            if f.metadata().is_ok_and(|m| m.len() < self.pos) {
-                self.pos = 0;
-            }
-            if f.seek(SeekFrom::Start(self.pos)).is_ok() && f.read_to_end(&mut data).is_ok() {
-                self.pos += data.len() as u64;
-            }
+        if let Some(f) = self.file.as_mut()
+            && f.seek(SeekFrom::Start(self.pos)).is_ok()
+            && f.read_to_end(&mut data).is_ok()
+        {
+            self.pos += data.len() as u64;
         }
         data
     }
@@ -995,7 +992,7 @@ fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
         ));
     }
     let tty = tty_of(name);
-    let wanted = req.flag("stdout") || (tty && req.flag("stderr"));
+    let (stdout, stderr) = (req.flag("stdout"), req.flag("stderr"));
     let stamps = req.flag("timestamps");
     let seconds = |k: &str| {
         req.param(k)
@@ -1017,8 +1014,13 @@ fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
     loop {
         let alive = c::running(name).is_some() && !gone.as_ref().is_some_and(|g| g.load(SeqCst));
         let mut piece = Vec::new();
-        for (at, text) in c::log_after(name, &mut offset) {
-            let t = at.map(|n| n as f64 / 1e9);
+        for l in c::log_after(name, &mut offset) {
+            let t = l.at.map(|n| n as f64 / 1e9);
+            let wanted = match (tty, l.stderr) {
+                (true, _) => stdout || stderr,
+                (false, true) => stderr,
+                (false, false) => stdout,
+            };
             if !wanted
                 || since.is_some_and(|s| t.is_some_and(|t| t < s))
                 || until.is_some_and(|u| t.is_some_and(|t| t > u))
@@ -1026,11 +1028,12 @@ fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
                 continue;
             }
             let stamp = if stamps {
-                format!("{} ", engine::rfc3339_nanos(at.unwrap_or(0)))
+                format!("{} ", engine::rfc3339_nanos(l.at.unwrap_or(0)))
             } else {
                 String::new()
             };
-            piece.extend(http::frame(tty, 1, format!("{stamp}{text}\n").as_bytes()));
+            let text = format!("{stamp}{}\n", l.text);
+            piece.extend(http::frame(tty, 1 + u8::from(l.stderr), text.as_bytes()));
         }
         out.send(&piece)?;
         if !req.flag("follow") || !alive {
@@ -1041,27 +1044,49 @@ fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
     Ok(out.end()?)
 }
 
-/// Sends what the container prints from now (or from the start, with `logs`) until it ends.
-fn follow(run: &Started, name: &str, s: &Stream, tail: &mut Tail, tty: bool, gone: &AtomicBool) {
-    let before = c::read(name).get("finished").cloned();
-    let mut seen = false;
-    loop {
-        let running = c::running(name).is_some();
-        seen |= running;
-        let over = run.exit().is_some()
-            || (!running
-                && !run.launched.load(SeqCst)
-                && (seen || c::read(name).get("finished").cloned() != before))
-            || !c::exists(name) && !run.launched.load(SeqCst);
-        let data = tail.read();
-        if !data.is_empty() && s.send(&http::frame(tty, 1, &data)).is_err() {
-            return;
+/// What an attachment gets of the log.
+struct Shown {
+    log: c::LogTail,
+    /// The streams are not told apart: with a terminal, and over a websocket.
+    raw: bool,
+    stdout: bool,
+    stderr: bool,
+}
+
+impl Shown {
+    /// Sends what is new, each stream as its own. How much it was.
+    fn send(&mut self, to: &Stream) -> std::io::Result<usize> {
+        let mut sent = 0;
+        for (stderr, data) in self.log.read(u64::MAX) {
+            sent += data.len();
+            if if stderr { self.stderr } else { self.stdout } {
+                to.send(&http::frame(self.raw, 1 + u8::from(stderr), &data))?;
+            }
         }
-        if over && data.is_empty() || gone.load(SeqCst) {
-            return;
-        }
-        if data.is_empty() {
-            std::thread::sleep(Duration::from_millis(10));
+        Ok(sent)
+    }
+
+    /// Sends all that the container writes until it ends.
+    fn follow(&mut self, run: &Started, name: &str, to: &Stream, gone: &AtomicBool) {
+        let before = c::read(name).get("finished").cloned();
+        let mut seen = false;
+        loop {
+            let running = c::running(name).is_some();
+            seen |= running;
+            let over = run.exit().is_some()
+                || (!running
+                    && !run.launched.load(SeqCst)
+                    && (seen || c::read(name).get("finished").cloned() != before))
+                || !c::exists(name) && !run.launched.load(SeqCst);
+            // Read first: the log is whole by then.
+            let last = gone.load(SeqCst);
+            let Ok(sent) = self.send(to) else { return };
+            if over && sent == 0 || last {
+                return;
+            }
+            if sent == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -1128,7 +1153,12 @@ fn attach(
     };
     let output = wants.stdout || wants.stderr;
     let run = current(state, name);
-    let mut tail = Tail::new(c::log_path(name), 0);
+    let mut shown = Shown {
+        log: c::LogTail::new(name, false),
+        raw: tty || web,
+        stdout: wants.stdout,
+        stderr: wants.stderr,
+    };
     if !web {
         http::upgrade(s, req, tty)?;
     }
@@ -1139,8 +1169,8 @@ fn attach(
     };
     let raw = tty || web;
     if !req.flag("stream") {
-        if output && logs {
-            to.send(&http::frame(raw, 1, &tail.read()))?;
+        if logs {
+            shown.send(&to)?;
         }
         return Ok(());
     }
@@ -1170,7 +1200,7 @@ fn attach(
                             a.follow(|_, _| true);
                             gone.store(true, SeqCst);
                         });
-                        follow(&run, &name, &to, &mut tail, raw, &gone);
+                        shown.follow(&run, &name, &to, &gone);
                         a.leave();
                     });
                 } else {
@@ -1555,8 +1585,8 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
     let printer = {
         let (s, over, left, exec) = (s.clone(), over.clone(), left.clone(), exec.clone());
         let (mut out, mut err) = (
-            Tail::new(pending.path("out"), 0),
-            Tail::new(pending.path("err"), 0),
+            Tail::new(pending.path("out")),
+            Tail::new(pending.path("err")),
         );
         let code_file = pending.path("exit");
         let pid = pending.pid();

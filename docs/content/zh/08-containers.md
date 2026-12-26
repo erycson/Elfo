@@ -60,7 +60,7 @@ pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_n
 | `pause` / `unpause` | 暂停和恢复程序的所有线程。暂停的容器仍可被读取 `/proc`，并响应 `top` 和 `cp`；`exec`、`attach` 和 `start` 会被拒绝，健康检查不运行，`stop` 会先解除暂停以投递信号。`kill` 也是如此，除非容器有自己的停止信号（`--stop-signal`、`STOPSIGNAL`）而发送的是另一个信号：该信号会等到 `unpause` |
 | `rename` | 运行中的容器也可以；其他容器按新名称找到它 |
 | `wait` | 每 100 ms 轮询一次并打印退出码 |
-| `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`。Elfo 记录每一行的写入时间，`-t` 和时间过滤使用该时间。`--details` 会被接受但没有效果。 |
+| `logs` | `-f`、`--tail/-n`、`-t`、`--since`、`--until`。Elfo 记录每一行的写入时间，`-t` 和时间过滤使用该时间。容器写入标准错误的内容会输出到标准错误。`--details` 会被接受但没有效果。 |
 | `update` | `--restart`、`-m`、`--memory-swap`、`--memory-reservation`、`--kernel-memory`、`--pids-limit`、`--cpus`、`-c`、`--cpu-period`、`--cpu-quota`、`--cpu-rt-*`、`--cpuset-*`、`--blkio-weight`。运行中的容器立即采用新限制。由 Compose 创建的容器同样适用。 |
 
 ## 控制通道

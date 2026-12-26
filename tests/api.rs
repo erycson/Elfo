@@ -857,9 +857,20 @@ fn attaching_over_the_api() {
     // With what was written before.
     let seen = api.take_over(&format!("/containers/p/attach?logs=1&{all}"), "");
     let out = finish(seen, b"two\n");
-    assert!(frames(&out).0.starts_with("up\n"), "{out:?}");
+    assert_eq!(frames(&out), ("up\n".into(), "got=one\n".into()));
     let (_, v) = api.json("POST", "/containers/p/wait", "");
     assert_eq!(v["StatusCode"], 5, "{v}");
+    // The log alone, of one stream or of both.
+    let written = |what: &str| frames(&api.call("GET", &format!("/containers/p/{what}"), b"").1);
+    let both = ("up\n".to_string(), "got=one\n".to_string());
+    assert_eq!(written("logs?stdout=1&stderr=1"), both);
+    assert_eq!(written("logs?stdout=1"), (both.0.clone(), String::new()));
+    assert_eq!(written("logs?stderr=1"), (String::new(), both.1.clone()));
+    let mut end = Vec::new();
+    api.take_over("/containers/p/attach?logs=1&stderr=1", "")
+        .read_to_end(&mut end)
+        .expect("the end");
+    assert_eq!(frames(&end), (String::new(), both.1));
 
     // With one: raw, and the keys end the attachment alone.
     create(

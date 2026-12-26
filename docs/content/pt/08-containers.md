@@ -60,7 +60,7 @@ Um processo cujo pai terminou passa a ser filho do pid 1 (ou do `PR_SET_CHILD_SU
 | `pause` / `unpause` | Param e retomam todas as threads do programa. Um contêiner pausado continua respondendo a leituras do seu `/proc`, a `top` e `cp`; `exec`, `attach` e `start` são recusados, nenhum teste de saúde roda, e `stop` o despausa para entregar o sinal. `kill` também, a não ser que o contêiner tenha um sinal de parada próprio (`--stop-signal`, `STOPSIGNAL`) e este seja outro: esse sinal espera o `unpause` |
 | `rename` | Também um contêiner em execução; os outros o encontram pelo nome novo |
 | `wait` | Consulta a cada 100 ms e imprime o código de saída |
-| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. `--details` é aceita e não tem efeito. |
+| `logs` | `-f`, `--tail/-n`, `-t`, `--since`, `--until`. O Elfo registra quando cada linha é gravada, e `-t` e os filtros de tempo usam esse horário. O que o contêiner escreveu na saída de erro sai na saída de erro. `--details` é aceita e não tem efeito. |
 | `update` | `--restart`, `-m`, `--memory-swap`, `--memory-reservation`, `--kernel-memory`, `--pids-limit`, `--cpus`, `-c`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-*`, `--cpuset-*`, `--blkio-weight`. Um contêiner em execução recebe os novos limites na hora. Isso também vale para contêineres criados pelo Compose. |
 
 ## O canal de controle

@@ -1935,8 +1935,8 @@ fn print_window(
     use std::io::Write;
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
-    for (at, text) in c::log_after(name, offset) {
-        let Some(line) = window.line(at, &text, stamps) else {
+    for l in c::log_after(name, offset) {
+        let Some(line) = window.line(l.at, &l.text, stamps) else {
             continue;
         };
         let _ = if prefix && colored() {

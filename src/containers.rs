@@ -176,7 +176,7 @@ fn parse_time_line(l: &str) -> Option<(u64, u64, bool)> {
 
 /// The bytes of a log from position `offset` (which moves past them) to `limit`, cut where the
 /// stream changes: `(is stderr, bytes)`. `data` starts at position `base`.
-pub fn streams(
+fn streams(
     base: u64,
     data: &[u8],
     times: &str,
@@ -199,6 +199,77 @@ pub fn streams(
     }
     *offset = (*offset).max(end);
     out
+}
+
+/// Follows a log, each stream apart. What was written is read to its end even if the record goes
+/// away meanwhile (`--rm`).
+pub struct LogTail {
+    name: String,
+    offset: u64,
+    base: u64,
+    log: Option<fs::File>,
+    times: Option<fs::File>,
+    /// How long both files were at the last read.
+    seen: Option<(u64, u64)>,
+}
+
+impl LogTail {
+    /// Of all that is kept, or of what comes from now on.
+    pub fn new(name: &str, from_now: bool) -> LogTail {
+        let path = log_path(name);
+        let held = |p: PathBuf| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(p)
+                .ok()
+        };
+        LogTail {
+            name: name.to_string(),
+            offset: if from_now { log_end(name) } else { 0 },
+            base: older_of(&path).0,
+            log: held(path.clone()),
+            times: held(path.with_extension("times")),
+            seen: None,
+        }
+    }
+
+    /// What is new, up to position `limit`: `(is stderr, bytes)`.
+    pub fn read(&mut self, limit: u64) -> Vec<(bool, Vec<u8>)> {
+        let len = |f: &Option<fs::File>| {
+            (f.as_ref().and_then(|f| f.metadata().ok())).map_or(0, |m| m.len())
+        };
+        let now = (len(&self.log), len(&self.times));
+        if self.seen.replace(now) == Some(now) {
+            return Vec::new();
+        }
+        let (data, times) = if exists(&self.name) {
+            let (base, data) = log_contents(&self.name);
+            self.base = base;
+            let times = log_path(&self.name).with_extension("times");
+            (data, fs::read(times).unwrap_or_default())
+        } else {
+            use std::io::{Read, Seek, SeekFrom};
+            let all = |f: &mut Option<fs::File>| {
+                let mut data = Vec::new();
+                if let Some(f) = f
+                    && f.seek(SeekFrom::Start(0)).is_ok()
+                {
+                    let _ = f.read_to_end(&mut data);
+                }
+                data
+            };
+            (all(&mut self.log), all(&mut self.times))
+        };
+        let times = String::from_utf8_lossy(&times);
+        let new = streams(self.base, &data, &times, &mut self.offset, limit);
+        if self.offset >= limit {
+            // There may be more after it.
+            self.seen = None;
+        }
+        new
+    }
 }
 
 /// The position after all that was written to the log.
@@ -231,9 +302,16 @@ pub fn log_contents(name: &str) -> (u64, Vec<u8>) {
     (base, data)
 }
 
-/// The whole lines written after position `offset`, which moves past them, each with the
-/// nanoseconds since 1970 at which it was written (when the writer recorded them).
-pub fn log_after(name: &str, offset: &mut u64) -> Vec<(Option<u64>, String)> {
+/// A line of the log.
+pub struct LogLine {
+    /// The nanoseconds since 1970 at which it was written, when the writer recorded them.
+    pub at: Option<u64>,
+    pub stderr: bool,
+    pub text: String,
+}
+
+/// The whole lines written after position `offset`, which moves past them.
+pub fn log_after(name: &str, offset: &mut u64) -> Vec<LogLine> {
     let (base, data) = log_contents(name);
     let start = (offset.saturating_sub(base) as usize).min(data.len());
     let end = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -251,10 +329,12 @@ pub fn log_after(name: &str, offset: &mut u64) -> Vec<(Option<u64>, String)> {
             let i = times.partition_point(|&(p, ..)| p <= at);
             at += line.len() as u64;
             let text = String::from_utf8_lossy(line);
-            (
-                i.checked_sub(1).map(|i| times[i].1),
-                text.trim_end_matches(['\n', '\r']).to_string(),
-            )
+            let write = i.checked_sub(1).map(|i| times[i]);
+            LogLine {
+                at: write.map(|w| w.1),
+                stderr: write.is_some_and(|w| w.2),
+                text: text.trim_end_matches(['\n', '\r']).to_string(),
+            }
         })
         .collect()
 }
