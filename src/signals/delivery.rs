@@ -481,6 +481,7 @@ fn mount_pending(ctx: &mut CONTEXT) {
     // The mask the oldest frame restores: the one from before a sigsuspend/ppoll, if any.
     let mut restore = super::mask_previous();
     let mut fail = FAIL.take();
+    threads::heeds();
     loop {
         if tracee::active() {
             frame::show(ctx);

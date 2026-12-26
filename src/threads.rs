@@ -88,6 +88,8 @@ pub struct Line {
     inside: AtomicBool,
     /// In a blocking wait, outside the gate.
     waiting: AtomicBool,
+    /// Poked, and it has not looked at its signals since (see [`insist`]).
+    poked: AtomicBool,
     /// The Windows id of the thread [`halt`] suspended here.
     held: AtomicU32,
     /// The name of a thread other than the leader (see [`name_of`]).
@@ -114,6 +116,7 @@ impl Line {
             host: AtomicU64::new(0),
             inside: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            poked: AtomicBool::new(false),
             held: AtomicU32::new(0),
             name: [AtomicU64::new(0), AtomicU64::new(0)],
             tracee: AtomicU32::new(0),
@@ -211,6 +214,7 @@ fn occupy(i: usize, leader: bool) {
     l.host.store(host_top(RSP_HOST.get()), SeqCst);
     l.inside.store(false, SeqCst);
     l.waiting.store(false, SeqCst);
+    l.poked.store(false, SeqCst);
     // SAFETY: no preconditions.
     l.id.store(unsafe { GetCurrentThreadId() }, SeqCst);
     EU.set(i);
@@ -381,28 +385,64 @@ pub fn in_module(address: u64) -> bool {
 /// guest code, moves it to an int3 on its Windows stack: an exception raised where it was would be
 /// written on the guest stack, which can be a few KB (Go).
 pub fn poke(i: usize) {
+    let l = &LINES[i];
+    if i == EU.get() || l.handle.load(SeqCst) == 0 {
+        return wake(i);
+    }
+    l.poked.store(true, SeqCst);
+    if !reach(i, 100) {
+        tree::insist();
+    }
+}
+
+/// This thread is about to look at its signals.
+pub fn heeds() {
+    if let Some(l) = my()
+        && l.poked.load(SeqCst)
+    {
+        l.poked.store(false, SeqCst);
+    }
+}
+
+/// Has a thread that was poked still to look at its signals?
+pub fn unheeded() -> bool {
+    lines().iter().any(is_unheeded)
+}
+
+fn is_unheeded(l: &Line) -> bool {
+    l.poked.load(SeqCst) && !matches!(l.id.load(SeqCst), 0 | BEING_BORN)
+}
+
+/// Pokes again the threads that [`poke`] did not reach for sure: one on its way out of the loader
+/// may have looked already, and one on its way into a system call of Windows is not in it yet.
+pub fn insist() {
+    for (i, l) in lines().iter().enumerate() {
+        if is_unheeded(l) {
+            reach(i, 1);
+        }
+    }
+}
+
+/// Tries to have thread `i` look at its signals. `true`: it surely does.
+fn reach(i: usize, tries: u32) -> bool {
     wake(i);
     let l = &LINES[i];
     let h = l.handle.load(SeqCst) as HANDLE;
-    if i == EU.get() || h.is_null() {
-        return;
-    }
-    for _ in 0..100 {
+    for _ in 0..tries {
         if l.waiting.load(SeqCst) {
             // SAFETY: thread handle; with no I/O in progress it does nothing.
-            unsafe { CancelSynchronousIo(h) };
-            return;
+            return unsafe { CancelSynchronousIo(h) } != 0;
         }
-        // Inside the loader, it checks the signals on the way out.
+        // Inside the loader, it checks the signals on the way out, if it has not done that yet.
         if l.inside.load(SeqCst) {
-            return;
+            return false;
         }
         // SAFETY: handle of the thread itself, with full access; nothing is allocated while it is
         // suspended.
         let turn = crate::others::turn();
         unsafe {
             if SuspendThread(h) == u32::MAX {
-                return;
+                return false;
             }
             let mut r: Records = std::mem::zeroed();
             r.0.ContextFlags = CONTEXT_FULL | CONTEXT_EXCEPTION_REQUEST;
@@ -430,12 +470,13 @@ pub fn poke(i: usize) {
             }
             ResumeThread(h);
             if ready {
-                return;
+                return true;
             }
         }
         drop(turn);
         std::thread::yield_now();
     }
+    false
 }
 
 /// Where the guest was before `poke` moved this thread.

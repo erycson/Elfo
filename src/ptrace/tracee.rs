@@ -319,6 +319,8 @@ fn stop_with(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>, message: u
     tell(e, CLD_TRAPPED, code & 0x7f);
     let mut listening = false;
     loop {
+        // What it was poked for is looked at after the stop, or below.
+        threads::heeds();
         if threads::tracee_of(i).load(SeqCst) != k || e.tracer.load(SeqCst) == 0 {
             frame::load(e);
             unbind(i, k);

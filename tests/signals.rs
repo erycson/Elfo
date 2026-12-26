@@ -45,6 +45,18 @@ fn a_signal_ends_a_write_that_waits_in_a_pipe() {
     );
 }
 
+/// None waits for a system call that the program never makes.
+#[test]
+fn signals_reach_a_program_that_only_computes() {
+    let out = run_loader(&fixture("musl/signals_computing"), &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "lost 0 enough 1\nended by 9\n",
+        "{}",
+        describe(&out)
+    );
+}
+
 #[test]
 fn parent_death_signal_and_sync_file_range() {
     let out = run_loader(&fixture("musl/pdeath"), &[], &[]);

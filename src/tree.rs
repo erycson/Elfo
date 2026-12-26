@@ -22,7 +22,7 @@ use std::sync::atomic::{
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
@@ -624,9 +624,22 @@ fn listen() {
         .stack_size(64 << 10)
         .spawn(move || {
             let e = EVENT.load(SeqCst) as HANDLE;
+            // How long to wait before poking again the threads that did not look yet, in ms.
+            let mut again = INFINITE;
             loop {
                 // SAFETY: process event.
-                if unsafe { WaitForSingleObject(e, INFINITE) } != WAIT_OBJECT_0 {
+                let came = unsafe { WaitForSingleObject(e, again) };
+                if came == WAIT_TIMEOUT {
+                    let _p = threads::port_host();
+                    threads::insist();
+                    again = if threads::unheeded() {
+                        (again * 2).min(16)
+                    } else {
+                        INFINITE
+                    };
+                    continue;
+                }
+                if came != WAIT_OBJECT_0 {
                     return;
                 }
                 halt_or_go_on();
@@ -635,6 +648,7 @@ fn listen() {
                 // Orphans given to a subreaper ring the same bell. Not in `receive`, which
                 // `wait` calls holding the list of children.
                 crate::process::adopt_given();
+                again = if threads::unheeded() { 1 } else { INFINITE };
             }
         });
     match r {
@@ -707,6 +721,12 @@ pub fn ring_for_memory(pid: u32) -> Peer {
     }
     ring(t, pid);
     Peer::Rung
+}
+
+/// Has the thread that brings in the signals poke again whoever does not look at its own.
+pub fn insist() {
+    // SAFETY: event of this process (without one the call only fails).
+    unsafe { SetEvent(EVENT.load(SeqCst) as HANDLE) };
 }
 
 /// Wakes process `pid`, to take the orphans given to it.

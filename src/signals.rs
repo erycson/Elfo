@@ -348,6 +348,7 @@ pub fn collect_alone() -> bool {
 
 /// Is there a signal with a handler to run on this thread? Those without a handler already take effect here.
 pub fn delivery() -> bool {
+    threads::heeds();
     // A tracer sees every signal, whatever becomes of it.
     if ptrace::active() && ptrace::me() {
         return ptrace::due() || position(&queue(), !mask()).is_some();

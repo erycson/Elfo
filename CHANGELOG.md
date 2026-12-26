@@ -28,6 +28,7 @@ All notable changes to this project are written here. The format follows
 ### Fixed
 
 - Containers started by 0.2.4 or before and still running: `unpause` and `stop` resume one that was paused, and `--pid container:` on one is refused with a message instead of reading its process table, whose layout changed. `pid: host` leaves them out.
+- A signal that comes as a thread leaves a system call, or on a busy machine, no longer waits for the next system call of a program that only computes.
 - After `execve`, and after a library is unloaded, code loaded where the old one had been rewritten is no longer taken for the old rewriting, which could hold a traced program forever.
 - A process made less important with `nice`, on a busy machine, answers about itself at once: its `/proc` entries and the calls about it no longer fail as if it did not exist.
 - A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
