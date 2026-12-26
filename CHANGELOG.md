@@ -56,6 +56,9 @@ All notable changes to this project are written here. The format follows
 
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they
   were always 0.
+- A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an
+  abstract name, finds nobody listening. It told the other where to look in a memory they do not share, and
+  what listens in a container of 0.2.4 died of it.
 - A container that another version of Elfo started is told, and not answered for with nothing: `top`,
   the `PIDS` of `stats` (`--`), `--ipc container:` and a `tmpfs` volume that it has in memory say to
   restart it. `stop`, `kill`, `rm`, `pause`, `exec`, `logs` and the others work on it.

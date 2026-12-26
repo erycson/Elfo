@@ -116,7 +116,7 @@ In a measurement recorded in the project notes, the working set dropped from 262
 RAM file state lives in memory shared by the process tree and is inherited by `fork` at the same address, so the processes of one container see the same RAM files. The sections that hold the content belong to one process per container, which has no thread and never runs; the others take them when they open a file.
 
 !!! note "Upgrading with containers running"
-    Containers started by versions of Elfo that keep different structures in memory do not share IPC, `tmpfs` volumes or descriptors passed with `SCM_RIGHTS`. File locks on the disk, published ports and the addresses of the networks are shared by all versions since 0.2.3. A `tmpfs` volume that a running container of another version mounts is refused with a message, instead of appearing empty. Restart the older containers after the update; see [Containers](08-containers.md#containers-of-another-version).
+    Containers started by versions of Elfo that keep different structures in memory do not share IPC or `tmpfs` volumes, and their Unix sockets do not meet: to one, nobody listens at the path or at the abstract name of the other (`ECONNREFUSED`), so no descriptors pass with `SCM_RIGHTS` either. File locks on the disk, published ports and the addresses of the networks are shared by all versions since 0.2.3. A `tmpfs` volume that a running container of another version mounts is refused with a message, instead of appearing empty. Restart the older containers after the update; see [Containers](08-containers.md#containers-of-another-version).
 
 ## The cache extension
 

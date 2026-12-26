@@ -796,10 +796,14 @@ fn folder() -> PathBuf {
     p
 }
 
+/// The key of a name among the containers that share a memory of the same shape. Who connects tells
+/// the listener where in it their channel is: one that has other structures there, or another
+/// memory, would write over what it finds. To it, nobody listens at the name.
 fn summary(parts: &[&[u8]]) -> u64 {
+    let shape = crate::ram::common::shape().to_le_bytes();
     // FNV-1a.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for p in parts {
+    for p in std::iter::once(&&shape[..]).chain(parts) {
         for &b in *p {
             h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
