@@ -30,7 +30,8 @@ All notable changes to this project are written here. The format follows
   may search it cost a user that is not root more than the call itself. A `stat` in a bind mount went from 51 us to 19, of
   a name that is not there from 67 to 25, and in a missing folder of a named volume from 153 to 52. What a guest does to a
   folder is seen by the next call; when a program of Windows puts another folder in the place of one the user was going
-  through, the modes of the new one hold after a tenth of a second at the latest.
+  through, the modes of the new one hold after a tenth of a second at the latest. A file that is
+  made, or given a mode, no longer makes every user look at the folders again.
 - A call that is given a buffer no longer waits for another thread of the program that is mapping
   a file, when the buffer can already be used. With four threads that map files of a volume beside
   four that read them, the readers went from 8,400 to 12,500 files per second, and `fstat` beside

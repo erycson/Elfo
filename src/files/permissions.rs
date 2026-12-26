@@ -16,6 +16,7 @@
 //! leaves a record of each: once they add up, whoever registers the root while nobody writes to its
 //! log takes out those of files that are gone (see `tidy`).
 
+use crate::files::meta::{S_IFMT, S_IFREG};
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common;
 use crate::shape::{shapes, shared};
@@ -245,7 +246,14 @@ fn put(r: Reg, disk: u32, old: bool) {
         flags: r.flags & HAS | TAKEN | disk << DISK,
         ..r
     };
-    given().fetch_add(1, SeqCst);
+    if of_a_folder(&r) {
+        given().fetch_add(1, SeqCst);
+    }
+}
+
+/// Whether the record may be of a folder: not all of them tell.
+fn of_a_folder(r: &Reg) -> bool {
+    !r.has(HAS_MODE) || r.mode & S_IFMT != S_IFREG
 }
 
 /// What the table knows of the file `id`. With the lock held.
@@ -259,8 +267,8 @@ fn given() -> &'static AtomicU64 {
     unsafe { &(*common::bus()).given }
 }
 
-/// How many times a mode or an owner was given, by every container: with the same count and the
-/// same folders, who could go through a folder still can.
+/// How many times a mode or an owner was given to a folder, by every container: with the same count
+/// and the same folders, who could go through a folder still can.
 pub fn count() -> u64 {
     given().load(SeqCst)
 }
@@ -730,6 +738,17 @@ mod tests {
             gid: 0,
             flags: HAS_MODE,
         }
+    }
+
+    #[test]
+    fn only_the_mode_of_a_file_closes_no_folder() {
+        assert!(!of_a_folder(&reg(1, 0o100600)));
+        assert!(of_a_folder(&reg(1, 0o040700)));
+        let owner = Reg {
+            flags: HAS_UID,
+            ..reg(1, 0)
+        };
+        assert!(of_a_folder(&owner));
     }
 
     fn bytes(log: &[Reg]) -> Vec<u8> {
