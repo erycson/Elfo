@@ -11,13 +11,14 @@ use crate::signals::{
     self, Info, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
     SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP,
 };
-use crate::sys::errno::{EPERM, ESRCH};
+use crate::sys::errno::{EAGAIN, EPERM, ESRCH};
 use crate::{process, threads};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
 };
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -51,6 +52,7 @@ const ADJ: i64 = 1001;
 /// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
+const TIME_REAL: u32 = 32;
 const EVENT_MODIFY_STATE: u32 = 2;
 /// Room for the other containers of a shared PID namespace.
 const PEERS: usize = 64;
@@ -93,6 +95,11 @@ struct Slot {
     apart: AtomicU32,
     /// Signals waiting in this process's queue.
     queued: AtomicU32,
+    /// `RLIMIT_SIGPENDING`, which those who send it a signal go by, plus one: 0 until it says.
+    sigpending: AtomicU64,
+    /// The real-time signals being passed through the slot, one bit each: each instance waits for
+    /// the one before to be queued.
+    passing: AtomicU64,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     /// What it used of its own and of the children it waited for (see `iocount`).
@@ -736,6 +743,8 @@ fn receive_signals(t: &Table) {
             pid: v.sender[i].load(SeqCst),
             value: v.value[i].load(SeqCst),
         });
+        // After it is queued, and counted.
+        v.passing.fetch_and(!(1 << i >> 1), SeqCst);
     }
 }
 
@@ -1036,7 +1045,10 @@ pub fn set_queued(n: usize) {
 /// The signals queued for the real user of this process, in all its processes (`SigQ`).
 pub fn queued_signals() -> u64 {
     let Some(t) = table() else { return 0 };
-    let uid = t.slots[MY.load(SeqCst)].uid.load(SeqCst);
+    queued_of(t, t.slots[MY.load(SeqCst)].uid.load(SeqCst))
+}
+
+fn queued_of(t: &Table, uid: u32) -> u64 {
     (t.taken().iter())
         .filter(|v| v.uid.load(SeqCst) == uid)
         .map(|v| (v.pid.load(SeqCst), v.queued.load(SeqCst)))
@@ -1044,6 +1056,17 @@ pub fn queued_signals() -> u64 {
         .map(|(_, n)| u64::from(n))
         .sum()
 }
+
+pub fn set_sigpending_limit(limit: u64) {
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)]
+            .sigpending
+            .store(limit.saturating_add(1), SeqCst);
+    }
+}
+
+/// How long a real-time signal waits for the one before it to be taken from the slot.
+const PASSING: Duration = Duration::from_secs(1);
 
 /// The real user of this process changed, or is being told for the first time.
 pub fn set_uid(uid: u32) {
@@ -1155,6 +1178,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
         t.slots[i].subreaper.store(0, SeqCst);
         t.slots[i].apart.store(u32::from(apart), SeqCst);
         t.slots[i].queued.store(0, SeqCst);
+        t.slots[i].passing.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].stop.store(0, SeqCst);
         t.slots[i].warning_mq.store(0, SeqCst);
@@ -1175,6 +1199,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
         v.sid.store(own(p.sid.load(SeqCst)), SeqCst);
         v.adj.store(p.adj.load(SeqCst), SeqCst);
         v.uid.store(p.uid.load(SeqCst), SeqCst);
+        v.sigpending.store(p.sigpending.load(SeqCst), SeqCst);
         t.taken.fetch_max(i + 1, SeqCst);
         i
     };
@@ -1304,7 +1329,7 @@ pub fn end_others() {
             }
             unborn -= 1;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1322,7 +1347,7 @@ pub fn teardown() -> ! {
         if others.iter().all(|&p| gone(p)) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
     process::exit(128 + u64::from(SIGKILL))
 }
@@ -1541,7 +1566,7 @@ pub fn stop(pid: u32, signal: u32) {
         // Nothing more of this thread runs before the stop.
         threads::run_blocking(|| {
             while v.stop.load(SeqCst) & ASKED != 0 {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
             }
         });
     }
@@ -1621,8 +1646,8 @@ pub fn change(pid: u32, stops: bool, continued: bool, consume: bool) -> Option<O
 /// Delivers `info` to another process in the tree (or to this one).
 fn send_to(pid: u32, info: Info) -> i64 {
     if pid == self_pid() {
-        if info.signal != 0 {
-            signals::send(info);
+        if info.signal != 0 && !signals::send(info) {
+            return -EAGAIN;
         }
         return 0;
     }
@@ -1630,6 +1655,22 @@ fn send_to(pid: u32, info: Info) -> i64 {
         return -ESRCH;
     };
     let i = info.signal as usize;
+    if info.signal >= TIME_REAL {
+        let bit = 1 << (info.signal - 1);
+        let start = Instant::now();
+        while v.passing.fetch_or(bit, SeqCst) & bit != 0 && start.elapsed() < PASSING {
+            ring(t, pid);
+            std::thread::yield_now();
+        }
+        // `__sigqueue_alloc` goes by the limit of who the signal is for; `kill` is delivered
+        // without what it carries, which the receiver sees to.
+        let limit = v.sigpending.load(SeqCst).checked_sub(1);
+        let full = limit.is_some_and(|l| queued_of(t, v.uid.load(SeqCst)) >= l);
+        if full && info.code != SI_USER {
+            v.passing.fetch_and(!bit, SeqCst);
+            return -EAGAIN;
+        }
+    }
     v.code[i].store(info.code as u32, SeqCst);
     v.sender[i].store(info.pid, SeqCst);
     v.value[i].store(info.value, SeqCst);

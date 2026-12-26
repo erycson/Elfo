@@ -168,8 +168,8 @@ fn serve() {
         drop(v);
         for (info, thread) in firings {
             match thread.and_then(threads::find) {
-                Some(i) => super::send_thread(i, info),
-                None => super::send(info),
+                Some(i) => _ = super::send_thread(i, info),
+                None => _ = super::send(info),
             }
         }
         drop(port);

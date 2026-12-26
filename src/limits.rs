@@ -61,11 +61,24 @@ fn default_of(r: usize) -> (u64, u64) {
         6 => (INFINITY, INFINITY),
         7 => (1024, 524_288),
         8 => (8 << 20, 8 << 20),
-        11 => (31_000, 31_000),
+        11 => {
+            let n = max_threads() / 2;
+            (n, n)
+        }
         12 => (819_200, 819_200),
         13 | 14 => (0, 0),
         _ => (INFINITY, INFINITY),
     }
+}
+
+/// The threads the kernel gives a machine (`fork_init`): what takes an eighth of its memory with
+/// stacks of 16 KiB. Half of it is what one user may have of pending signals.
+pub fn max_threads() -> u64 {
+    static THREADS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let ram = crate::hostinfo::physical_memory();
+        (ram / (8 * 16 * 1024)).clamp(20, 0x3fff_ffff)
+    })
 }
 
 /// Resource number for a ulimit name (`nofile`, `RLIMIT_NOFILE`...).
@@ -453,6 +466,9 @@ pub fn set_rlimit(resource: u64, soft: u64, hard: u64, root: bool) -> Result<(),
         .expect("limits mutex poisoned")
         .get_or_insert_with(|| build(BTreeMap::new(), None))
         .rlimits[i] = (soft, hard);
+    if i == 11 {
+        crate::tree::set_sigpending_limit(soft);
+    }
     Ok(())
 }
 

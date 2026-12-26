@@ -124,6 +124,7 @@ pub fn publish() {
         let Some(p) = g.as_ref() else { return };
         let ids = crate::cred::ids();
         crate::tree::set_uid(ids[0]);
+        crate::tree::set_sigpending_limit(crate::limits::rlimit(RLIMIT_SIGPENDING).0);
         let i = ids.map(|v| v.to_string()).join(" ");
         let guard = crate::ptrace::published();
         let strings = |list: &[String]| {
@@ -2091,6 +2092,10 @@ pub fn sysctl_table() -> std::collections::BTreeMap<String, String> {
     t.insert(
         "fs.inotify.max_user_watches".into(),
         inotify_watches(ram_total()).to_string(),
+    );
+    t.insert(
+        "kernel.threads-max".into(),
+        crate::limits::max_threads().to_string(),
     );
     t.insert("kernel.random.boot_id".into(), uuid(boot_seed()));
     let mut fresh = [0u8; 16];

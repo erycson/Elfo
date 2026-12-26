@@ -133,3 +133,9 @@ fn locked_memory_page_tables_and_thread_self() {
     let (stdout, _) = output("musl/memlock", &[], &[]);
     assert_eq!(stdout, "end 0\n");
 }
+
+#[test]
+fn pending_signals_are_limited_as_on_linux() {
+    let (stdout, _) = output("musl/sigpending", &[], &[]);
+    assert_eq!(stdout, "end 0\n");
+}

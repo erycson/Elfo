@@ -33,6 +33,17 @@ unsafe extern "system" {
 const FILE_FS_ATTRIBUTE_INFORMATION: u32 = 5;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
+/// The memory of the machine, in bytes.
+pub fn physical_memory() -> u64 {
+    // SAFETY: a structure of integers, whose size goes in it.
+    unsafe {
+        let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
+        memory.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        GlobalMemoryStatusEx(&mut memory);
+        memory.ullTotalPhys
+    }
+}
+
 /// Prints one line about Windows and one about the volume the files of the guest are on.
 pub fn tell() {
     // SAFETY: structures of integers, whose size goes in them.

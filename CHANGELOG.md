@@ -14,6 +14,7 @@ All notable changes to this project are written here. The format follows
 - `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
 - `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
   `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.
+- `RLIMIT_SIGPENDING` holds the signals queued, with the default Linux derives from the memory and `EAGAIN` past it; `kernel.threads-max` follows the memory too.
 
 ## [0.2.4] - 2026-12-25
 

@@ -5,7 +5,7 @@ pub mod clocks;
 pub mod delivery;
 
 use crate::sys::errno::{EAGAIN, EINTR, EINVAL, EPERM, ESRCH};
-use crate::{mem, process, threads, tree};
+use crate::{limits, mem, process, threads, tree};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -39,7 +39,10 @@ pub const SIGWINCH: u32 = 28;
 const MAX: u64 = 64;
 /// From here on signals are queued, one per send.
 const TIME_REAL: u32 = 32;
+const SI_USER: i32 = 0;
+const SI_TIMER: i32 = -2;
 const SI_TKILL: i32 = -6;
+const RLIMIT_SIGPENDING: u64 = 11;
 
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
@@ -189,15 +192,32 @@ pub fn no_exec() {
     clocks::no_exec();
 }
 
-fn enqueue(target: Option<usize>, info: Info) {
+/// Queues `info`; false if `RLIMIT_SIGPENDING` refuses it, which the sender is told as `EAGAIN`.
+fn enqueue(target: Option<usize>, mut info: Info) -> bool {
     let mut f = queue();
-    let repeated = info.signal < TIME_REAL
-        && f.iter()
-            .any(|p| p.target == target && p.info.signal == info.signal);
-    if !repeated {
-        f.push(Pending { target, info });
-        tree::set_queued(f.len());
+    let mut pending = f
+        .iter()
+        .filter(|p| p.target == target && p.info.signal == info.signal);
+    let repeated = pending.next().is_some();
+    if repeated && info.signal < TIME_REAL {
+        return true;
     }
+    // What the kernel itself sends, and the timers, which took their place when they were made,
+    // are not held to it (`__send_signal_locked`).
+    let sent = info.code == SI_USER || info.code < 0 && info.code != SI_TIMER;
+    if sent && tree::queued_signals() >= limits::rlimit(RLIMIT_SIGPENDING).0 {
+        if info.signal >= TIME_REAL && info.code != SI_USER {
+            return false;
+        }
+        // The signal is delivered, without what it carried.
+        if repeated {
+            return true;
+        }
+        info = Info::new(info.signal, SI_USER, 0);
+    }
+    f.push(Pending { target, info });
+    tree::set_queued(f.len());
+    true
 }
 
 /// Position of this thread's next pending signal in `serve`: its own before the process's, the lowest
@@ -283,10 +303,10 @@ pub fn delivery() -> bool {
     }
 }
 
-fn send_to(target: Option<usize>, info: Info) {
+fn send_to(target: Option<usize>, info: Info) -> bool {
     let signal = info.signal;
     if signal == 0 || u64::from(signal) > MAX {
-        return;
+        return true;
     }
     let a = action(signal)[0];
     let accepted = match target {
@@ -295,7 +315,7 @@ fn send_to(target: Option<usize>, info: Info) {
     };
     match accepted {
         // While the process is stopped only SIGKILL takes effect; the rest waits for SIGCONT.
-        _ if threads::stopped() && signal != SIGKILL => enqueue(target, info),
+        _ if threads::stopped() && signal != SIGKILL => return enqueue(target, info),
         // With no handler and no blocking the effect is immediate, even if the program is just computing.
         Some(_) if a <= SIG_IGN => {
             without_handler(info, a);
@@ -305,13 +325,16 @@ fn send_to(target: Option<usize>, info: Info) {
             }
         }
         _ => {
-            enqueue(target, info);
+            if !enqueue(target, info) {
+                return false;
+            }
             threads::wake_all();
             if let Some(i) = accepted {
                 threads::poke(i);
             }
         }
     }
+    true
 }
 
 /// The process goes on after a stop: its threads see to what came meanwhile.
@@ -324,13 +347,13 @@ pub fn went_on() {
 }
 
 /// Sends a signal to this process. Can be called from any thread.
-pub fn send(info: Info) {
-    send_to(None, info);
+pub fn send(info: Info) -> bool {
+    send_to(None, info)
 }
 
 /// Sends a signal to a thread of this process.
-pub fn send_thread(index: usize, info: Info) {
-    send_to(Some(index), info);
+pub fn send_thread(index: usize, info: Info) -> bool {
+    send_to(Some(index), info)
 }
 
 /// rt_sigaction(sig, act, oact, sigsetsize).
@@ -531,8 +554,11 @@ pub fn tkill(tid: u64, signal: u64) -> i64 {
     }
     match threads::find(tid as u32) {
         Some(i) => {
-            if signal != 0 && !own_shielded(signal) {
-                send_thread(i, Info::new(signal as u32, SI_TKILL, std::process::id()));
+            if signal != 0
+                && !own_shielded(signal)
+                && !send_thread(i, Info::new(signal as u32, SI_TKILL, std::process::id()))
+            {
+                return -EAGAIN;
             }
             0
         }
@@ -568,8 +594,8 @@ pub fn sigqueue(pid: u64, tid: Option<u64>, signal: u64, address: u64) -> i64 {
     match tid {
         Some(t) => match threads::find(t as u32) {
             Some(i) => {
-                if !own_shielded(signal) {
-                    send_thread(i, info);
+                if !own_shielded(signal) && !send_thread(i, info) {
+                    return -EAGAIN;
                 }
                 0
             }

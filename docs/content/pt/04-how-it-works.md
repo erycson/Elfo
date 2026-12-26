@@ -99,6 +99,7 @@ Um acesso inválido (além do fim de um mapeamento de arquivo, a um intervalo n�
   sobre o novo mapeamento (`rewrite.rs`).
 - O código de saída visto pelo pai é o valor de `exit` do convidado mascarado com `0xff`. A morte por sinal é reportada como 128 mais o número do sinal.
 - Uma tabela em uma seção compartilhada (`tree.rs`) registra pai, grupo de processos, sessão, estado de parada e sinais pendentes de toda a árvore de processos.
+- Os sinais na fila obedecem a `RLIMIT_SIGPENDING`, cujo padrão é a metade de `kernel.threads-max`, que por sua vez vem da memória da máquina como o Linux o calcula: passado o limite, `sigqueue` e `tgkill` de um sinal de tempo real falham com `EAGAIN` e `kill` entrega sem o que o sinal carrega. Os timers POSIX não contam para ele.
 - O estado compartilhado que precisa sobreviver ao `fork` (arquivos em RAM, IPC SysV, locks) fica em memória herdada no mesmo endereço.
 - O filho avisa o pai de que terminou assim que não segura mais nada que o pai possa notar (descritores, locks, views de arquivos em disco), sem esperar o Windows desmontar o processo. Um filho que ainda tem outras threads rodando é informado pelo Windows.
 - Os arquivos em RAM são mantidos para o contêiner por um processo criado só para isso, que não tem thread e nunca roda. Os demais pegam um handle apenas dos arquivos que têm abertos, então o `fork` e o fim de um processo custam conforme o que está aberto, e não conforme a quantidade de arquivos do contêiner (veja [Armazenamento](storage.md#arquivos-em-ram)).
