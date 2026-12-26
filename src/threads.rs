@@ -90,6 +90,8 @@ pub struct Line {
     waiting: AtomicBool,
     /// Poked, and it has not looked at its signals since (see [`insist`]).
     poked: AtomicBool,
+    /// Odd while in a read that has to be interrupted (see [`read_blocking`]).
+    reading: AtomicU32,
     /// The Windows id of the thread [`halt`] suspended here.
     held: AtomicU32,
     /// The name of a thread other than the leader (see [`name_of`]).
@@ -117,6 +119,7 @@ impl Line {
             inside: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             poked: AtomicBool::new(false),
+            reading: AtomicU32::new(0),
             held: AtomicU32::new(0),
             name: [AtomicU64::new(0), AtomicU64::new(0)],
             tracee: AtomicU32::new(0),
@@ -215,6 +218,7 @@ fn occupy(i: usize, leader: bool) {
     l.inside.store(false, SeqCst);
     l.waiting.store(false, SeqCst);
     l.poked.store(false, SeqCst);
+    l.reading.store(0, SeqCst);
     // SAFETY: no preconditions.
     l.id.store(unsafe { GetCurrentThreadId() }, SeqCst);
     EU.set(i);
@@ -428,6 +432,12 @@ fn reach(i: usize, tries: u32) -> bool {
     wake(i);
     let l = &LINES[i];
     let h = l.handle.load(SeqCst) as HANDLE;
+    let read = l.reading.load(SeqCst);
+    if !read.is_multiple_of(2) {
+        // It looks at its signals once out of the read.
+        crate::files::console::interrupt(|| l.reading.load(SeqCst) != read);
+        return true;
+    }
     for _ in 0..tries {
         if l.waiting.load(SeqCst) {
             // SAFETY: thread handle; with no I/O in progress it does nothing.
@@ -488,7 +498,7 @@ pub fn take_hijack() -> Option<(u64, u64)> {
 
 /// One step of a wait on the gate: spins a little, then sleeps. Under a CPU limit, spinning
 /// would take the quota from the very thread being waited for.
-fn pause(turns: &mut u32) {
+pub fn pause(turns: &mut u32) {
     if *turns < 64 {
         *turns += 1;
         std::thread::yield_now();
@@ -778,6 +788,32 @@ pub fn run_blocking<T>(f: impl FnOnce() -> T) -> T {
         close(l);
     }
     DEPTH.set(p);
+    r
+}
+
+/// Runs a read of Windows that has no event to wait for next to it and that a signal has to end.
+/// `None`: there is a signal to deliver, and it was not started. Whoever sends one finds the read
+/// announced, or the announced read finds the signal.
+pub fn read_blocking<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let l = my();
+    if let Some(l) = l {
+        l.reading.fetch_add(1, SeqCst);
+    }
+    let r = (!crate::signals::delivery() && !dying()).then(|| {
+        run_blocking(|| {
+            let r = f();
+            // Before the gate, which whoever cancels it may hold back.
+            if let Some(l) = l {
+                l.reading.fetch_add(1, SeqCst);
+            }
+            r
+        })
+    });
+    if r.is_none()
+        && let Some(l) = l
+    {
+        l.reading.fetch_add(1, SeqCst);
+    }
     r
 }
 

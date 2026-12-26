@@ -4,6 +4,7 @@
 //! Files are written to the real disk: RAM only keeps what the guest mapped.
 
 pub mod cache;
+pub mod console;
 pub(crate) mod disk;
 mod dns;
 pub mod etc;

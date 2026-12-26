@@ -53,6 +53,10 @@ All notable changes to this project are written here. The format follows
   for the room of the pipe before each one.
 - `sendfile` from a pipe, a socket or a terminal fails with `EINVAL`, as on Linux, and programs go on
   with `read`. It took the end of the input for a pause: `cat` at a terminal did not end at `^D`.
+- A signal always ends a read of the console. Windows may lose the cancellation of one, and then
+  neither the read nor whoever sent the signal went on; now the read is woken by a character of the
+  console itself. What was typed of a line before the signal is kept for the next read, as on
+  Linux, and so is what one program read of a line and did not take, for the others.
 
 ## [0.2.4] - 2026-12-25
 

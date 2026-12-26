@@ -3,6 +3,10 @@
 mod common;
 
 use common::{InTime, describe, fixture, run_loader};
+use std::os::windows::process::CommandExt;
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const OUTPUT: &str = "faults ok\nsiginfo ok\nclocks ok\navx ok\ndescriptor ok\nwaits ok\nrestarts ok\nthreads ok\nprocesses ok\nsignals: all good\n";
 
@@ -336,4 +340,23 @@ fn signals_from_outside_are_queued() {
     assert_eq!(elfo(&["wait", "elfogap-queue"]).trim(), "137");
     elfo(&["rm", "-f", "elfogap-queue"]);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// A signal always ends a read of the console, also when it arrives as the read begins.
+#[test]
+fn a_signal_ends_a_read_of_the_console() {
+    let mut command = Command::new("cmd");
+    // The console of its own that it gets has no window.
+    command.creation_flags(CREATE_NO_WINDOW).raw_arg(format!(
+        "/c \"\"{}\" \"{}\" 2000 <CON\"",
+        env!("CARGO_BIN_EXE_elfo"),
+        fixture("musl/readsignal").display()
+    ));
+    let out = command.output_in_time().expect("cmd");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2000 ended\n",
+        "{}",
+        describe(&out)
+    );
 }

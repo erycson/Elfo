@@ -124,6 +124,7 @@ struct Private {
     scans: u64,
     sound: u64,
     built: u64,
+    typed: u64,
 }
 
 /// Where a shared namespace is mapped: the pointers inside are the same in every container.
@@ -996,6 +997,12 @@ pub fn built_root() -> *mut u64 {
 pub fn sound_root() -> *mut u64 {
     // SAFETY: field of the container's own roots.
     unsafe { &raw mut (*private()).sound }
+}
+
+/// Where what was typed at the console is (0 = none yet). With the lock held.
+pub fn typed_root() -> *mut u64 {
+    // SAFETY: field of the container's own roots.
+    unsafe { &raw mut (*private()).typed }
 }
 
 /// Vector in the common memory. Zeroed is an empty vector. Only touched with the lock held.

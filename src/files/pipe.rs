@@ -4,7 +4,8 @@
 use super::disk::NtQueryInformationFile;
 use super::meta::{S_IFCHR, S_IFIFO};
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
-use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, install, io_errno, with};
+use super::{Fd, O_CLOEXEC, O_NONBLOCK, S_IFREG, Stat, console, install, io_errno, with};
+use crate::ram::common;
 use crate::sys::errno::ERESTART;
 use crate::sys::errno::{EAGAIN, EINVAL, EPIPE};
 use crate::{bell, signals, threads};
@@ -22,9 +23,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, ReadFile,
 };
-use windows_sys::Win32::System::Console::{
-    GetStdHandle, INPUT_RECORD, KEY_EVENT, PeekConsoleInputW, STD_HANDLE, STD_INPUT_HANDLE,
-};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_HANDLE, STD_INPUT_HANDLE};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Pipes::{
     CreatePipe, PIPE_NOWAIT, PeekNamedPipe, SetNamedPipeHandleState,
@@ -358,23 +357,11 @@ pub fn ready_input() -> u32 {
     match unsafe { GetFileType(h) } {
         FILE_TYPE_PIPE => ready_read(h),
         FILE_TYPE_DISK => READ,
-        _ => {
-            let mut events = [INPUT_RECORD::default(); 64];
-            let mut n = 0;
-            // SAFETY: buffer with 64 records.
-            if unsafe { PeekConsoleInputW(h, events.as_mut_ptr(), 64, &mut n) } == 0 {
-                // Not a console (NUL): the read returns end of file immediately.
-                return READ;
-            }
-            let key = events[..n as usize].iter().any(|e| {
-                // SAFETY: KeyEvent is valid when EventType is KEY_EVENT.
-                u32::from(e.EventType) == KEY_EVENT
-                    && unsafe {
-                        e.Event.KeyEvent.bKeyDown != 0 && e.Event.KeyEvent.uChar.UnicodeChar != 0
-                    }
-            });
-            if key { READ } else { 0 }
-        }
+        // What is not a console (NUL) gives the end of file immediately.
+        _ => match console::ready(h) {
+            Some(false) => 0,
+            _ => READ,
+        },
     }
 }
 
@@ -527,25 +514,26 @@ fn read_host_input(buf: &mut [u8]) -> i64 {
     }
     // SAFETY: the handle belongs to the process; ManuallyDrop keeps it from being closed here.
     let f = ManuallyDrop::new(unsafe { File::from_raw_handle(h) });
+    // SAFETY: as above.
+    let pipe = unsafe { GetFileType(h) } == FILE_TYPE_PIPE;
+    if !pipe && let Some(r) = console::read(h, buf) {
+        return r;
+    }
     let mut turns = 0;
     loop {
-        // SAFETY: as above.
-        if unsafe { GetFileType(h) } == FILE_TYPE_PIPE && available(h) == Some(0) {
-            if signals::delivery() || threads::dying() {
-                return -ERESTART;
-            }
-            wait_turn(0, &mut turns, &mut None);
-            continue;
-        }
-        match threads::run_blocking(|| (&*f).read(buf)) {
-            Ok(n) => return n as i64,
-            Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => return 0,
-            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
-                if signals::delivery() || threads::dying() {
-                    return -ERESTART;
-                }
-            }
-            Err(e) => return io_errno(&e),
+        // Processes of the container share it: what one saw there is still there to read.
+        let lock = pipe.then(common::lock);
+        let waits = pipe && available(h) == Some(0);
+        let r = (!waits).then(|| (&*f).read(buf));
+        drop(lock);
+        match r {
+            Some(Ok(n)) => return n as i64,
+            Some(Err(e)) => match e.raw_os_error().map(|c| c as u32) {
+                Some(ERROR_BROKEN_PIPE) => return 0,
+                _ => return io_errno(&e),
+            },
+            None if signals::delivery() || threads::dying() => return -ERESTART,
+            None => wait_turn(0, &mut turns, &mut None),
         }
     }
 }
