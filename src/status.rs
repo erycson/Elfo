@@ -75,6 +75,11 @@ fn file(id: u32) -> PathBuf {
     dir().join(id.to_string())
 }
 
+/// Where the registry has the run `id`, from any folder.
+pub fn entry_path(id: u32) -> PathBuf {
+    std::path::absolute(file(id)).unwrap_or_else(|_| file(id))
+}
+
 /// The id of this container, if the process runs one.
 pub fn current_id() -> Option<u32> {
     std::env::var(VAR_ID).ok()?.parse().ok()
@@ -225,11 +230,25 @@ pub fn register(image: &str, restart: &str) {
     // SAFETY: still a single thread, before any work of the loader.
     unsafe { std::env::set_var(VAR_ID, id.to_string()) };
     let _ = std::fs::create_dir_all(dir());
+    // An entry with this id is of a run that was killed: what it left is taken before its place.
+    if file(id).exists() {
+        settle(id);
+    }
+    // The others that were killed too, so that the sweep does not take what is still to be kept.
+    list();
+    let recorded = std::fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    crate::layer::sweep(&recorded);
     // Windows reuses process ids: a `stop` or health left by an earlier holder is not ours.
     for kind in ["ctl", "health", "up"] {
         let _ = std::fs::remove_file(ctl_dir().join(format!("elfo-{kind}-{id}")));
     }
     crate::layer::forget_stale(&ctl_dir(), id);
+    crate::layer::forget_stale(&crate::layer::home_dir(), id);
     let mut f = Fields::new();
     f.insert("pid".into(), id.to_string());
     f.insert("image".into(), image.to_string());
@@ -256,6 +275,11 @@ pub fn register(image: &str, restart: &str) {
         f.insert(
             "ctl_dir".into(),
             std::env::temp_dir().to_string_lossy().into_owned(),
+        );
+        // Not in `%TEMP%`: a cleaner would take what a killed loader last saved.
+        f.insert(
+            crate::layer::DIR_FIELD.into(),
+            crate::layer::home_dir().to_string_lossy().into_owned(),
         );
     }
     if let Ok(pipe) = std::env::var(crate::attach::VAR_HELD) {
@@ -494,7 +518,7 @@ pub fn finish(code: i32) {
             }
         }
         // The mark of `--rm` among them.
-        crate::layer::forget_stale(&ctl_dir(), id);
+        crate::layer::forget(id);
         let _ = std::fs::remove_file(file(id));
         crate::resources::publish_hosts();
     }
@@ -579,12 +603,28 @@ pub fn list() -> Vec<(u32, Fields)> {
         if alive(id) {
             v.push((id, merged(id)));
         } else {
-            reap(&read_fields(&e.path()));
-            let _ = std::fs::remove_file(e.path());
+            settle(id);
         }
     }
     v.sort_by_key(|(id, _)| *id);
     v
+}
+
+/// The entry of a run that ended without saying so goes, and what it left is dealt with.
+fn settle(id: u32) {
+    // What it saved last: it ends up in the record, as if it had left by itself.
+    let taken = crate::layer::collect(id);
+    reap(&read_fields(&file(id)));
+    // Else both stay, and whoever looks next tries again.
+    if taken {
+        crate::layer::forget(id);
+        let _ = std::fs::remove_file(file(id));
+    }
+}
+
+/// The registry entry of `id`, as written.
+pub fn read_entry(id: u32) -> Fields {
+    read_fields(&file(id))
 }
 
 /// A container that died without saying so (killed): its record gets the exit code 137.

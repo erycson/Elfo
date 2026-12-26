@@ -2,19 +2,30 @@
 //! files, and `diff`, `cp`, `export` and `commit` work on a stopped container.
 //!
 //! The guest's files live in RAM, so the container writes what it changed (the added and changed
-//! files and the list of deleted ones) as `elfo-layer-<id>.tar` and `.changes` in its control
-//! folder: when it ends, every few seconds while it runs, and when a `stop` or `kill` asks for it.
+//! files and the list of deleted ones) as `elfo-layer-<id>.tar` and `.changes` in `ELFO_HOME/layers`
+//! (inside the AppContainer, in its control folder, the one it may write): when it ends, every few seconds while it runs, and when a `stop` or `kill` asks for it.
 //! Whoever outlives it (the broker, the stopper) moves them to `containers/<name>/layer.*`. The
 //! next start offers them back as `elfo-restore-<id>.*`. An `elfo-layer-<id>.none` says that nobody
 //! will (`--rm`), and nothing is written.
+//!
+//! Older builds left these files in `%TEMP%`, where a temporary file cleaner takes them and nobody
+//! removed them: every start sweeps what no record and no process can still want.
 
 use crate::{containers, files, image, section, status, tar, threads};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Memory::PAGE_READONLY;
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    WaitForSingleObject,
+};
 
 /// Generated at every start; restoring an old copy would show stale addresses.
 const GENERATED: [&str; 3] = ["/etc/hosts", "/etc/resolv.conf", "/etc/hostname"];
@@ -45,6 +56,34 @@ fn skipped(path: &str) -> bool {
 
 fn stash(dir: &Path, id: u32, kind: &str, ext: &str) -> PathBuf {
     dir.join(format!("elfo-{kind}-{id}.{ext}"))
+}
+
+/// The field of the registry that says where the layer files of the run are. Without it (the
+/// AppContainer, older builds) they are in its control folder.
+pub const DIR_FIELD: &str = "layer_dir";
+
+/// Set for the test runs of the project: what older builds left in `%TEMP%` is not swept.
+const VAR_KEEP_TEMP: &str = "ELFO_KEEP_TEMP";
+
+/// Where a run outside the AppContainer leaves its layer files.
+pub fn home_dir() -> PathBuf {
+    let dir = crate::store::home().join("layers");
+    std::path::absolute(&dir).unwrap_or(dir)
+}
+
+/// The same, for the process that is the container.
+fn own_dir() -> PathBuf {
+    match std::env::var_os(status::VAR_CTL) {
+        Some(ctl) => PathBuf::from(ctl),
+        None => home_dir(),
+    }
+}
+
+/// The same, for another process.
+fn dir_of(id: u32) -> Option<PathBuf> {
+    status::get(id, DIR_FIELD)
+        .or_else(|| status::get(id, "ctl_dir"))
+        .map(PathBuf::from)
 }
 
 fn changes_text(list: &[(char, String)]) -> String {
@@ -154,7 +193,7 @@ fn kept(id: u32) -> bool {
     // Only the yes lasts: a `restart` may come to want it (`keep`).
     static KEPT: OnceLock<()> = OnceLock::new();
     KEPT.get().is_some()
-        || !stash(&status::ctl_dir(), id, "layer", "none").exists() && {
+        || !stash(&own_dir(), id, "layer", "none").exists() && {
             let _ = KEPT.set(());
             true
         }
@@ -162,13 +201,14 @@ fn kept(id: u32) -> bool {
 
 /// The run `id` of a `--rm` container ends to start again: its files stay.
 pub fn keep(id: u32) {
-    if let Some(ctl) = status::get(id, "ctl_dir") {
-        let _ = std::fs::remove_file(stash(Path::new(&ctl), id, "layer", "none"));
+    if let Some(dir) = dir_of(id) {
+        let _ = std::fs::remove_file(stash(&dir, id, "layer", "none"));
     }
 }
 
 fn save_as(id: u32) -> bool {
-    let dir = status::ctl_dir();
+    let dir = own_dir();
+    let _ = std::fs::create_dir_all(&dir);
     write_layer(
         &stash(&dir, id, "layer", "tar"),
         &stash(&dir, id, "layer", "changes"),
@@ -207,8 +247,8 @@ pub fn autosave() {
 
 /// How far container `id` is in writing its layer: a number that moves while it does.
 fn progress(id: u32) -> u64 {
-    status::get(id, "ctl_dir").map_or(0, |ctl| {
-        let part = stash(Path::new(&ctl), id, "layer", "part");
+    dir_of(id).map_or(0, |dir| {
+        let part = stash(&dir, id, "layer", "part");
         std::fs::metadata(part).map_or(0, |m| m.len())
     })
 }
@@ -228,28 +268,129 @@ pub fn forget_stale(dir: &Path, id: u32) {
     }
 }
 
-/// Moves what the container saved into its record (by whoever outlives it).
-pub fn collect(id: u32) {
-    let (Some(name), Some(ctl)) = (status::get(id, "name"), status::get(id, "ctl_dir")) else {
+/// Removes every file of the run `id`, which is over.
+pub fn forget(id: u32) {
+    if let Some(dir) = dir_of(id) {
+        forget_stale(&dir, id);
+    }
+}
+
+/// The run a layer file is of.
+fn owner(name: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix("elfo-layer-")
+        .or_else(|| name.strip_prefix("elfo-restore-"))?;
+    let (id, ext) = rest.split_once('.')?;
+    matches!(ext, "none" | "tar" | "changes" | "part")
+        .then(|| id.parse().ok())
+        .flatten()
+}
+
+/// Removes, up to `most`, the layer files of `dir` whose owner is gone: none of `recorded`, and no
+/// process of that id that was there when the file was written.
+fn sweep_dir(dir: &Path, recorded: &HashSet<u32>, most: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let ctl = PathBuf::from(ctl);
-    let keep = containers::exists(&name)
-        && (status::get(id, status::RESTARTING).is_some() || !goes_away(&name));
-    let dest = containers::dir(&name);
+    let mut started = HashMap::new();
+    let mut left = most;
+    for entry in entries.flatten() {
+        if left == 0 {
+            break;
+        }
+        let Some(id) = entry.file_name().to_str().and_then(owner) else {
+            continue;
+        };
+        if recorded.contains(&id) {
+            continue;
+        }
+        if let Some(start) = *started.entry(id).or_insert_with(|| started_at(id)) {
+            // A copy keeps the time of what it was made from: the later of the two is when this
+            // file came to be.
+            let written = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok().max(m.created().ok()));
+            if written.is_none_or(|at| start <= at) {
+                continue;
+            }
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            left -= 1;
+        }
+    }
+}
+
+/// When the process that has the id now started. `None`: there is none. One that cannot be asked
+/// counts as there since ever.
+fn started_at(id: u32) -> Option<SystemTime> {
+    // SAFETY: the handle is opened and closed here; the times are plain data.
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            id,
+        );
+        if h.is_null() {
+            return (GetLastError() == ERROR_ACCESS_DENIED).then_some(SystemTime::UNIX_EPOCH);
+        }
+        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        let [created, exited, kernel, user] = &mut times;
+        let told = GetProcessTimes(h, created, exited, kernel, user) != 0;
+        CloseHandle(h);
+        let ticks = (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+        // Hundreds of nanoseconds from 1601 to 1970.
+        let since = ticks.saturating_sub(116_444_736_000_000_000);
+        running.then(|| {
+            SystemTime::UNIX_EPOCH + Duration::from_nanos(if told { since * 100 } else { 0 })
+        })
+    }
+}
+
+/// At the start of a container: the layer files that nothing can still want, here and where older
+/// builds left them. `recorded` are the runs the registry knows.
+pub fn sweep(recorded: &HashSet<u32>) {
+    // So that a start never pays for thousands of them at once.
+    const MOST: usize = 500;
+    sweep_dir(&home_dir(), recorded, MOST);
+    if std::env::var_os(VAR_KEEP_TEMP).is_none() {
+        sweep_dir(&std::env::temp_dir(), recorded, MOST);
+    }
+}
+
+/// Moves what the container saved into its record (by whoever outlives it). False: it could not be
+/// written there, and stays where it was.
+pub fn collect(id: u32) -> bool {
+    let entry = status::read_entry(id);
+    let (Some(name), Some(dir)) = (entry.get("name"), dir_of(id)) else {
+        return true;
+    };
+    let mut done = true;
+    // Not into the record of a container that was given the name later.
+    let keep = status::record_of(&entry).is_some()
+        && (entry.contains_key(status::RESTARTING) || !goes_away(name));
+    let dest = containers::dir(name);
     for ext in ["tar", "changes"] {
-        let from = stash(&ctl, id, "layer", ext);
+        let from = stash(&dir, id, "layer", ext);
+        let to = dest.join(format!("layer.{ext}"));
         if keep && from.is_file() {
-            let to = dest.join(format!("layer.{ext}"));
-            let tmp = to.with_extension("part");
-            if std::fs::copy(&from, &tmp).is_ok() {
-                let _ = std::fs::rename(&tmp, &to);
+            let tmp = to.with_extension(format!("part{}", std::process::id()));
+            if std::fs::copy(&from, &tmp)
+                .and_then(|_| std::fs::rename(&tmp, &to))
+                .is_err()
+            {
+                // It stays, for another try.
+                let _ = std::fs::remove_file(&tmp);
+                done = false;
+                continue;
             }
         }
         let _ = std::fs::remove_file(from);
     }
     // One cut short.
-    let _ = std::fs::remove_file(stash(&ctl, id, "layer", "part"));
+    let _ = std::fs::remove_file(stash(&dir, id, "layer", "part"));
+    done
 }
 
 /// Whether the container is removed when it ends (`--rm`).
@@ -262,18 +403,18 @@ pub fn offer(id: u32) {
     // What an earlier run of this container saved and nobody outlived it to take, under a restart
     // policy.
     collect(id);
-    let (Some(name), Some(ctl)) = (status::get(id, "name"), status::get(id, "ctl_dir")) else {
+    let (Some(name), Some(dir)) = (status::get(id, "name"), dir_of(id)) else {
         return;
     };
     let src = containers::dir(&name);
-    let ctl = PathBuf::from(ctl);
+    let _ = std::fs::create_dir_all(&dir);
     if goes_away(&name) {
-        let _ = std::fs::write(stash(&ctl, id, "layer", "none"), "");
+        let _ = std::fs::write(stash(&dir, id, "layer", "none"), "");
     }
     for ext in ["tar", "changes"] {
         let from = src.join(format!("layer.{ext}"));
         if from.is_file() {
-            let _ = std::fs::copy(&from, stash(&ctl, id, "restore", ext));
+            let _ = std::fs::copy(&from, stash(&dir, id, "restore", ext));
         }
     }
 }
@@ -311,7 +452,7 @@ pub fn restore() {
     let Some(id) = status::current_id() else {
         return;
     };
-    let dir = status::ctl_dir();
+    let dir = own_dir();
     let (t, c) = (
         stash(&dir, id, "restore", "tar"),
         stash(&dir, id, "restore", "changes"),
@@ -431,5 +572,52 @@ mod tests {
         assert!(!skipped("/runner"));
         assert!(!skipped("/etc/passwd"));
         set_tmpfs(&[]);
+    }
+
+    #[test]
+    fn layer_files_are_told_by_name() {
+        assert_eq!(owner("elfo-layer-12.none"), Some(12));
+        assert_eq!(owner("elfo-restore-7.changes"), Some(7));
+        assert_eq!(owner("elfo-layer-12.txt"), None);
+        assert_eq!(owner("elfo-oom-12"), None);
+        assert_eq!(owner("elfo-layer-x.tar"), None);
+    }
+
+    #[test]
+    fn only_files_of_owners_that_are_gone_are_swept() {
+        use std::os::windows::process::CommandExt;
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "target/tmp/elfo-layer-sweep-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("folder");
+        let write = |name: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"x").expect("file");
+            path
+        };
+        // No process has an id that is not a multiple of four.
+        let dead = write("elfo-layer-4294967293.tar".into());
+        let recorded = write("elfo-layer-4294967289.tar".into());
+        let other = write("elfo-oom-4294967293".into());
+        let ours = write(format!("elfo-layer-{}.none", std::process::id()));
+        // A process that took the id after the file was written.
+        let reused = dir.join("reused");
+        std::fs::write(&reused, b"x").expect("file");
+        std::thread::sleep(Duration::from_millis(50));
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("ping");
+        let taken = dir.join(format!("elfo-layer-{}.changes", child.id()));
+        std::fs::rename(&reused, &taken).expect("rename");
+        sweep_dir(&dir, &HashSet::from([4294967289]), usize::MAX);
+        let found = [&dead, &recorded, &other, &ours, &taken].map(|p| p.exists());
+        let _ = child.kill();
+        let _ = child.wait();
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(found, [false, true, true, true, false]);
     }
 }

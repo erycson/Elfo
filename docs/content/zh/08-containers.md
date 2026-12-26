@@ -75,7 +75,7 @@ pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_n
 
 与 Docker 的差异：
 
-- 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。`top` 按给定的 `ps` 选项显示程序的命令行（默认 `-ef`；也支持 `aux`，以及带列名列表的 `-o`、`-eo`）。PID 是容器内的 PID，与容器内 `ps` 显示的一致（第一个进程为 1），而不像 Docker 那样是主机的 PID：在这里主机的 PID 是 Windows 的，对程序没有意义。`inspect` 的 `State.Pid` 是 Windows 的 PID。root 以外的用户显示为数字。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
+- 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。`top` 按给定的 `ps` 选项显示程序的命令行（默认 `-ef`；也支持 `aux`，以及带列名列表的 `-o`、`-eo`）。PID 是容器内的 PID，与容器内 `ps` 显示的一致（第一个进程为 1），而不像 Docker 那样是主机的 PID：在这里主机的 PID 是 Windows 的，对程序没有意义。`inspect` 的 `State.Pid` 是 Windows 的 PID。root 以外的用户显示为数字。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。被强制结束的加载器（任务管理器、崩溃）保留最后一次保存的内容，因此最近几秒的写入会丢失。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
 - `-t` 的终端（`run`、`exec`、`start -ai`、Compose 和 API）是容器中的单个对象，由其进程共享。设置（`stty`）、大小、会话和前台进程组都属于终端：子进程可以读取按键，编辑器退出后 shell 的设置会恢复。即使没有进程在读取，`^C`、`^\` 和 `^Z` 也会送达前台进程组；后台进程读取时会因 `SIGTTIN` 停止；窗口大小变化以 `SIGWINCH` 通知。终端由容器的启动进程持有，`run -it`、`start -ai` 和 `attach` 都是它的客户端：`ctrl-p,ctrl-q`（或 `--detach-keys`）分离后容器继续运行；关闭窗口也一样，除非第一个进程因 `run` 转发的 `SIGHUP` 而结束，与 Docker 相同。`--rm` 仍会在容器结束时将其删除。
 - `attach` 把输入传给以 `-i` 创建的容器（使用 `--no-stdin` 时不传），容器有终端时把控制台置于原始模式，并以容器的状态码退出；用按键分离时以 0 退出。客户端的输入结束时，没有终端的容器只有在创建时已附加（`run -i`）才会关闭其输入，使用 `run -di` 时输入保持打开。客户端会一直显示输出直到容器结束，即使它自己的输入已经结束。不带 `-t` 的前台 `run` 和 `compose run` 同样只是客户端：其他客户端可以同时附加，客户端消失后容器继续运行。使用 `ELFO_SANDBOX=0` 和 `1` 时也是如此。

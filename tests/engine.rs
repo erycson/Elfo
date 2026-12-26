@@ -4102,3 +4102,104 @@ fn files_stay_when_a_container_runs_again() {
         ok(&["rm", "-f", "elfonc-k"]);
     }
 }
+
+/// The loader is killed by force (Task Manager, a crash): the container keeps what it saved last,
+/// in the AppContainer and without it, and no layer file is left behind.
+#[test]
+fn a_killed_loader_keeps_the_last_save() {
+    let (home, ctx) = (folder("home-crash"), folder("ctx-crash"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let stays = "echo x >>/marks; echo $(/bin/busybox wc -l </marks); exec /bin/busybox sleep 60";
+    for sandbox in ["", "0", "1"] {
+        let ok = |args: &[&str]| {
+            let o = elfo_boxed(&home, sandbox, args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        ok(&["run", "-d", "--name", "elfonc-c", "bb", "sh", "-c", stays]);
+        let id = ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-c"]);
+        let id = id.trim();
+        // The autosave: a list of changes with the file in it.
+        let entry = std::fs::read_to_string(home.join("run").join(id)).expect("registry");
+        let field = |key: &str| entry.lines().find_map(|l| l.strip_prefix(key));
+        let dir = field("layer_dir=")
+            .or_else(|| field("ctl_dir="))
+            .expect("a folder");
+        let saved = Path::new(dir).join(format!("elfo-layer-{id}.changes"));
+        let begin = std::time::Instant::now();
+        while !std::fs::read_to_string(&saved).is_ok_and(|t| t.contains("/marks")) {
+            assert!(begin.elapsed().as_secs() < 60, "{sandbox}: no autosave");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let killed = Command::new("taskkill")
+            .args(["/F", "/PID", id])
+            .stdin(Stdio::null())
+            .output_in_time()
+            .expect("taskkill");
+        assert!(killed.status.success(), "{}", describe(&killed));
+        let state = until(
+            &home,
+            &[
+                "inspect",
+                "-f",
+                "{{.State.Status}} {{.State.ExitCode}}",
+                "elfonc-c",
+            ],
+            |o| text(o).starts_with("exited"),
+        );
+        assert_eq!(text(&state), "exited 137\n", "sandbox {sandbox}");
+        ok(&["start", "elfonc-c"]);
+        let logs = until(&home, &["logs", "elfonc-c"], |o| text(o).contains('2'));
+        assert_eq!(text(&logs), "1\n2\n", "sandbox {sandbox}");
+        ok(&["rm", "-f", "elfonc-c"]);
+        let left: Vec<_> = std::fs::read_dir(home.join("layers"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "sandbox {sandbox}: {left:?}");
+    }
+}
+
+/// What nothing can still want is swept at a start: in the home and, from older builds, in
+/// `%TEMP%` (here one of the test).
+#[test]
+fn a_start_sweeps_orphaned_layer_files() {
+    let (home, ctx, temp) = (
+        folder("home-sweep"),
+        folder("ctx-sweep"),
+        folder("temp-sweep"),
+    );
+    if !image(&home, &ctx) {
+        return;
+    }
+    std::fs::create_dir_all(home.join("layers")).expect("folder");
+    // No process has an id that is not a multiple of four.
+    let gone = [
+        temp.join("elfo-layer-4294967293.none"),
+        temp.join("elfo-layer-4294967293.tar"),
+        home.join("layers").join("elfo-restore-4294967293.changes"),
+    ];
+    // This process was there before the file: it may be of a container it runs.
+    let kept = temp.join(format!("elfo-layer-{}.tar", std::process::id()));
+    for path in gone.iter().chain([&kept]) {
+        std::fs::write(path, b"x").expect("write");
+    }
+    let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
+        .args(["run", "--rm", "bb", "true"])
+        .env("ELFO_HOME", &home)
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .env_remove("ELFO_KEEP_TEMP")
+        .stdin(Stdio::null())
+        .output_in_time()
+        .expect("run the loader");
+    assert!(o.status.success(), "{}", describe(&o));
+    for path in &gone {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert!(kept.exists());
+}

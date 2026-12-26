@@ -167,6 +167,7 @@ services:
 | `volumes\<name>` | 命名卷数据 |
 | `meta\volumes\<name>.json`、`meta\networks\<name>.json` | 卷和网络的元数据 |
 | `containers\<name>\` | `spec`、`state`、`log`（及 `log.times`）、`compose.json`、`layer.tar` 和 `layer.changes`（可写层）、`anon-volumes`（其匿名卷列表） |
+| `layers\` | 运行中的容器已写入、尚未进入其记录的内容（在 AppContainer 中则位于容器自己的临时文件夹） |
 | `run\<pid>` | 正在运行的容器的注册表 |
 | `projects\<project>\...` | Compose 为以 `content` 或 `environment` 给出的 config 和 secret 生成的文件 |
 | `events.jsonl` | 事件日志 |

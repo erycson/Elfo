@@ -167,6 +167,7 @@ Em um volume com cache, um arquivo criado por `open(O_CREAT)` nasce apenas na RA
 | `volumes\<name>` | Dados do volume nomeado |
 | `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Metadados de volumes e redes |
 | `containers\<name>\` | `spec`, `state`, `log` (e `log.times`), `compose.json`, `layer.tar` e `layer.changes` (a camada gravável), `anon-volumes` (a lista dos seus volumes anônimos) |
+| `layers\` | o que os contêineres em execução escreveram e ainda não está nos seus registros (fora do AppContainer, onde fica na pasta temporária do próprio contêiner) |
 | `run\<pid>` | Registro dos contêineres em execução |
 | `projects\<project>\...` | Arquivos que o Compose materializa para configs e secrets fornecidos como `content` ou `environment` |
 | `events.jsonl` | Log de eventos |

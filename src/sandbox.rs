@@ -309,6 +309,11 @@ pub fn run_appcontainer(
     let _ = std::fs::remove_dir_all(&exec);
     std::fs::create_dir_all(&temp).map_err(|x| format!("sandbox: {}: {x}", temp.display()))?;
     if let Some(id) = crate::status::current_id() {
+        // Whose registry has the run: see `sweep_runs`.
+        let _ = std::fs::write(
+            exec.join(HOME_FILE),
+            crate::status::entry_path(id).as_os_str().as_encoded_bytes(),
+        );
         crate::status::set(id, "ctl_dir", &temp.to_string_lossy());
         crate::resources::publish_hosts();
     }
@@ -1605,11 +1610,20 @@ fn sweep_runs(folder: &Path) {
             .to_str()
             .and_then(|n| n.strip_prefix("exec-"))
             .and_then(|n| n.parse::<u32>().ok());
-        if pid.is_some_and(|pid| !may_be_running(pid)) {
+        // One killed by force stays while its registry has it: what it saved last is still to be
+        // taken from here, also by another `ELFO_HOME` than this one.
+        if pid.is_some_and(|pid| !may_be_running(pid) && !recorded(&e.path())) {
             // Links the guest left in its TEMP are removed, never followed.
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// The file of a run's folder with the path of its registry entry.
+const HOME_FILE: &str = "entry";
+
+fn recorded(run: &Path) -> bool {
+    std::fs::read_to_string(run.join(HOME_FILE)).is_ok_and(|p| Path::new(&p).is_file())
 }
 
 /// Whether a process with this id exists. In doubt (one we may not open), it does.
@@ -1707,6 +1721,12 @@ mod tests {
             .join(format!("elfo-sweep-{}", std::process::id()));
         // No process has an id that is not a multiple of four.
         let dead = folder.join("exec-4294967293");
+        // Killed, and still in its registry.
+        let kept = folder.join("exec-4294967289");
+        std::fs::create_dir_all(&kept).expect("folder");
+        let entry = folder.join("entry");
+        std::fs::write(&entry, b"").expect("entry");
+        std::fs::write(kept.join(HOME_FILE), entry.as_os_str().as_encoded_bytes()).expect("file");
         let ours = folder.join(format!("exec-{}", std::process::id()));
         for d in [&dead.join("tmp"), &ours.join("tmp")] {
             std::fs::create_dir_all(d).expect("folder");
@@ -1721,6 +1741,7 @@ mod tests {
         remove_old_copies(&folder, &current);
         assert!(current.exists());
         assert!(!dead.exists());
+        assert!(kept.exists());
         assert!(ours.join("tmp/file").exists());
         let left = std::fs::read_dir(&folder)
             .expect("read")

@@ -1236,12 +1236,14 @@ fn rows() -> Vec<Row> {
     // First the records of containers that were killed are settled: a `--rm` one is not listed.
     status::list();
     for n in c::names() {
+        // Looked for before the record is read: finding a run that was killed records its end,
+        // and removes a `--rm` one.
+        let pid = c::running(&n);
         let st = c::read(&n);
         // Being removed as it was listed.
         if st.is_empty() {
             continue;
         }
-        let pid = c::running(&n);
         let reg = pid.map(status::all_fields).unwrap_or_default();
         let state = if pid.is_some() {
             if reg.contains_key("paused") {
@@ -1577,21 +1579,21 @@ fn log_config(name: &str) -> serde_json::Value {
 
 pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
     let rec = c::resolve(name);
+    // Looked for before the record is read: finding a run that was killed records its end.
+    let pid = rec
+        .as_deref()
+        .and_then(c::running)
+        .or_else(|| status::resolve(name));
     let (cname, st) = match &rec {
         Some(n) => (n.clone(), c::read(n)),
         None => {
-            let pid = status::resolve(name)?;
-            let f = status::all_fields(pid);
+            let f = status::all_fields(pid?);
             (
                 f.get("name").cloned().unwrap_or_default(),
                 status::Fields::new(),
             )
         }
     };
-    let pid = rec
-        .as_deref()
-        .and_then(c::running)
-        .or_else(|| status::resolve(name));
     let reg = pid.map(status::all_fields).unwrap_or_default();
     let running = pid.is_some();
     let ts = |k: &str, f: &status::Fields| {

@@ -1,0 +1,3 @@
+# Test and development runs never sweep what older builds left in the %TEMP% of the machine.
+[env]
+ELFO_KEEP_TEMP = "1"

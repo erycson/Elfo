@@ -167,6 +167,7 @@ On a cached volume, a file created by `open(O_CREAT)` is born only in RAM. It re
 | `volumes\<name>` | Named volume data |
 | `meta\volumes\<name>.json`, `meta\networks\<name>.json` | Volume and network metadata |
 | `containers\<name>\` | `spec`, `state`, `log` (and `log.times`), `compose.json`, `layer.tar` and `layer.changes` (the writable layer), `anon-volumes` (the list of its anonymous volumes) |
+| `layers\` | what running containers have written and is not yet in their records (outside the AppContainer, where it is in the container's own temporary folder) |
 | `run\<pid>` | Registry of running containers |
 | `projects\<project>\...` | Files that Compose materializes for configs and secrets given as `content` or `environment` |
 | `events.jsonl` | Event log |
