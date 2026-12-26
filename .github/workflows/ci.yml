@@ -4,7 +4,7 @@ name: ci
 # pushed once the run of its commit on main is green (scripts/check-release.ps1).
 on:
   push:
-    branches: [main, "ci/**"]
+    branches: ["ci/hogs"]
   workflow_dispatch:
     inputs:
       filter:
@@ -64,49 +64,11 @@ jobs:
           python fixtures/alpine-php/fetch.py
           python fixtures/alpine-x11/fetch.py
 
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-
-      # The tests write there a dump of each process that is late.
-      - name: Tell what the runner is
+      - run: cargo build --release
+      - run: |
+          git worktree add ../new fdc67f8
+          cargo build --release --manifest-path ../new/Cargo.toml --target-dir ../new/target
+      - name: Hogs
         shell: pwsh
-        run: |
-          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
-          New-Item -ItemType Directory -Force $dumps | Out-Null
-          "ELFO_TEST_DUMPS=$dumps" >> $env:GITHUB_ENV
-          Get-CimInstance Win32_OperatingSystem | Format-List Version, TotalVisibleMemorySize
-          Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors
-
-      - name: Test
-        shell: pwsh
-        timeout-minutes: 30
-        env:
-          FILTER: ${{ inputs.filter }}
-        run: |
-          $filter = @("$env:FILTER".Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
-          cargo test --release --no-fail-fast @filter 2>&1 |
-            Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'tests.txt')
-          exit $LASTEXITCODE
-
-      - name: Read the dumps
-        if: always()
-        shell: pwsh
-        timeout-minutes: 5
-        run: |
-          $dumps = Join-Path $env:RUNNER_TEMP 'crash'
-          $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
-          if (Test-Path $cdb) {
-            $symbols = (Get-ChildItem target\release -Recurse -Filter elfo.pdb | Select-Object -First 1).DirectoryName
-            foreach ($dump in Get-ChildItem $dumps -Filter *.dmp | Select-Object -First 30) {
-              & $cdb -y "$symbols" -z $dump.FullName -c '.lines;.exr -1;.ecxr;k 40;~*k 40;lm;q' > "$($dump.FullName).txt"
-            }
-          }
-
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: tests
-          path: |
-            ${{ runner.temp }}/tests.txt
-            ${{ runner.temp }}/crash
-          if-no-files-found: ignore
+        timeout-minutes: 22
+        run: python scripts/hogs.py

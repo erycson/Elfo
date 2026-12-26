@@ -1010,12 +1010,32 @@ impl Monitor {
             self.resume();
             return;
         };
-        let tmpfs: usize = self
+        let said = self
             .folder
             .as_ref()
-            .and_then(|f| std::fs::read_to_string(f.join("elfo-tmpfs")).ok())
+            .map(|f| std::fs::read_to_string(f.join("elfo-tmpfs")));
+        let tmpfs: usize = said
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
+        for (pid, p) in &self.processes {
+            crate::trace!(
+                "HOG process {pid}: account {:#x} heard {} answered {} private {} shared {} commit {} {} \
+                 cap {} trimmed {} leaving {}",
+                p.account,
+                p.read,
+                p.answered,
+                p.private,
+                p.shared,
+                p.commit,
+                p.shared_commit,
+                p.cap,
+                p.trimmed,
+                p.leaving
+            );
+        }
+        crate::trace!("HOG file {said:?}");
         // Not a time to look. What is resident says nothing of the sum, since the limit bounds it:
         // taken for the sum, it would let those that wait go on.
         let Some(all) = self.charged(bound.saturating_sub(tmpfs)) else {
@@ -1024,6 +1044,7 @@ impl Monitor {
         let private: usize = all.iter().map(|p| p.1).sum();
         // What is mapped of the tmpfs files is already in the shared pages.
         let shared = all.iter().map(|p| p.2).max().unwrap_or(0).max(tmpfs);
+        crate::trace!("HOG counted {all:?} bound {bound} held {}", self.held);
         let used = private + shared;
         let swap = used.saturating_sub(self.group.memory).min(bound);
         self.now.reclaims += u64::from(swap > self.now.swap);
@@ -1092,7 +1113,9 @@ impl Monitor {
         unsafe {
             let code = crate::process::killed_code(crate::signals::SIGKILL);
             crate::files::socket::closing::close_of(p.handle);
+            crate::trace!("HOG kills {pid}");
             if TerminateProcess(p.handle, code) == 0 {
+                crate::trace!("HOG refused: {}", std::io::Error::last_os_error());
                 return;
             }
             // Gone before the next look, or it would be counted again.

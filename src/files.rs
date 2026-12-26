@@ -3837,7 +3837,8 @@ fn charge_tmpfs(more: u64) {
     SAID_AT.store(now, Ordering::Relaxed);
     let used = tmpfs_used();
     let file = crate::status::ctl_dir().join("elfo-tmpfs");
-    let _ = std::fs::write(file, (used + more).to_string());
+    let r = std::fs::write(file, (used + more).to_string());
+    crate::trace!("HOG said {} {r:?}", used + more);
 }
 
 /// Bytes in the `tmpfs` mounts and `/dev/shm`.

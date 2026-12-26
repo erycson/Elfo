@@ -124,6 +124,9 @@ fn main() {
     end_on_a_fault();
     cpusets::keep_windows_free();
     api::remember_environment();
+    if let Some(how) = env::var_os("LOADER_TRACE") {
+        trace::enable(&how);
+    }
     if env::args().nth(1).as_deref() == Some(audio::midi::HUB) {
         audio::midi::hub();
         return;
