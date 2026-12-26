@@ -6,6 +6,8 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-25
+
 ### Added
 
 - `LOADER_TRACE=calls`: each process says at its end how many times it made each system call and how long

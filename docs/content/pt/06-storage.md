@@ -116,7 +116,7 @@ Em uma medição registrada nas notas do projeto, o working set caiu de 262 MB p
 O estado dos arquivos em RAM vive em memória compartilhada pela árvore de processos e é herdado pelo `fork` no mesmo endereço, então os processos de um mesmo contêiner enxergam os mesmos arquivos em RAM. As seções que guardam o conteúdo pertencem a um processo por contêiner, que não tem thread e nunca roda; os demais as obtêm quando abrem um arquivo.
 
 !!! note "Atualização com contêineres no ar"
-    Contêineres da versão 0.2.3 e de versões anteriores que rodam ao mesmo tempo não compartilham IPC, volumes `tmpfs` nem descritores passados por `SCM_RIGHTS`. Reinicie os antigos depois de atualizar.
+    Contêineres da versão 0.2.4 e de versões anteriores que rodam ao mesmo tempo não compartilham IPC, volumes `tmpfs` nem descritores passados por `SCM_RIGHTS`. Reinicie os antigos depois de atualizar.
 
 ## A extensão de cache
 
