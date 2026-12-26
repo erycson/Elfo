@@ -11,15 +11,16 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// A run of a container as the server follows it: what clients typed before it started and how
-/// it ended (a `--rm` container leaves no record behind).
+/// A run of a container as the server follows it: who attached to it before it started and how it
+/// ended (a `--rm` container leaves no record behind).
 pub struct Started {
-    input: Mutex<Option<Sender<Vec<u8>>>>,
-    output: Mutex<Option<Receiver<Vec<u8>>>>,
+    /// Where the run will be found by those who attach before it starts, and how many they are.
+    pipe: String,
+    waiting: Mutex<usize>,
     launched: AtomicBool,
     exit: Mutex<Option<i32>>,
     ended: Condvar,
@@ -27,10 +28,9 @@ pub struct Started {
 
 impl Started {
     fn new() -> Arc<Started> {
-        let (tx, rx) = channel();
         Arc::new(Started {
-            input: Mutex::new(Some(tx)),
-            output: Mutex::new(Some(rx)),
+            pipe: crate::attach::pipe_name(),
+            waiting: Mutex::new(0),
             launched: AtomicBool::new(false),
             exit: Mutex::new(None),
             ended: Condvar::new(),
@@ -118,7 +118,8 @@ pub fn route(
             done(s, 204)
         }
         ("GET", [id, "logs"]) => logs(req, &find(id)?, s),
-        ("POST", [id, "attach"]) => attach(state, req, conn, s, &find(id)?),
+        ("POST", [id, "attach"]) => attach(state, req, conn, s, &find(id)?, false),
+        ("GET", [id, "attach", "ws"]) => attach(state, req, conn, s, &find(id)?, true),
         ("POST", [id, "resize"]) => {
             let (h, w) = (req.param("h").unwrap_or("0"), req.param("w").unwrap_or("0"));
             let (rows, cols) = (h.parse().unwrap_or(0), w.parse().unwrap_or(0));
@@ -472,6 +473,8 @@ fn create(req: &Request, conn: &mut Connection, s: &Stream) -> Reply {
         .collect();
     if body["OpenStdin"].as_bool() == Some(true) {
         c::set_spec(&name, "stdin", "1");
+        let once = body["StdinOnce"].as_bool() == Some(true);
+        c::set_spec(&name, "stdin_once", if once { "1" } else { "0" });
     }
     Ok(http::respond_json(
         s,
@@ -515,28 +518,25 @@ fn update(req: &Request, conn: &mut Connection, s: &Stream, name: &str) -> Reply
 
 // ---- start / stop / wait -------------------------------------------------------------------
 
-/// Starts it as `start` does, keeping the input open for `attach` and watching how it ends.
+/// Starts it as `start` does, with those who attached already, and watches how it ends.
 fn launch(state: &State, name: &str) -> Result<(), Failure> {
-    let run = current(state, name);
-    let stdin = c::spec(name).get("stdin").is_some_and(|v| v == "1");
-    let mut child = c::start_with(
-        name,
-        true,
-        if stdin { Stdio::piped() } else { Stdio::null() },
-    )?;
-    run.launched.store(true, SeqCst);
-    if let (Some(mut pipe), Some(typed)) =
-        (child.stdin.take(), run.output.lock().expect("in").take())
-    {
-        std::thread::spawn(move || {
-            // An empty piece is the end of the input.
-            for piece in typed {
-                if piece.is_empty() || pipe.write_all(&piece).is_err() {
-                    break;
-                }
-            }
-        });
-    }
+    let run = {
+        let mut all = state.containers.lock().expect("containers");
+        let entry = all.entry(name.to_string()).or_insert_with(Started::new);
+        // Not the run before, whose end may not have been seen yet.
+        if entry.launched.load(SeqCst) {
+            *entry = Started::new();
+        }
+        entry.clone()
+    };
+    let started = {
+        let waiting = run.waiting.lock().expect("waiting");
+        run.launched.store(true, SeqCst);
+        let awaited = crate::attach::await_these(&run.pipe, *waiting, (0, 0));
+        drop(waiting);
+        c::start_awaited(name, true, Some(&awaited))
+    };
+    let mut child = started.inspect_err(|_| run.launched.store(false, SeqCst))?;
     std::thread::spawn(move || {
         let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(137);
         *run.exit.lock().expect("exit") = Some(code);
@@ -722,7 +722,8 @@ pub fn inspect(name: &str) -> Result<Value, Failure> {
     c_config["Entrypoint"] = json!(entrypoint);
     c_config["Labels"] = Value::Object(labels);
     c_config["Tty"] = json!(tty);
-    c_config["OpenStdin"] = json!(spec.contains_key("stdin"));
+    c_config["OpenStdin"] = json!(c::takes_input(name));
+    c_config["StdinOnce"] = json!(c::input_once(name));
     c_config["User"] = json!(text("user", "User"));
     c_config["WorkingDir"] = json!(text("working_dir", "WorkingDir"));
     c_config["ExposedPorts"] =
@@ -1036,62 +1037,150 @@ fn follow(run: &Started, name: &str, s: &Stream, tail: &mut Tail, tty: bool, gon
     }
 }
 
-fn attach(state: &State, req: &Request, conn: &mut Connection, s: &Stream, name: &str) -> Reply {
-    if c::running(name).is_some_and(crate::status::paused) {
-        return Err(Failure(409, engine::attach_paused(name)));
+/// The keys that detach from a terminal, as the request has them.
+fn detach_keys(keys: &str) -> Result<crate::attach::Escape, Failure> {
+    crate::attach::detach_keys(keys)
+        .map(crate::attach::Escape::new)
+        .map_err(|_| Failure(400, format!("Invalid detach keys ({keys}) provided")))
+}
+
+/// Attaches to the run, or to the next one if the container does not run. `None`: there is none.
+fn join(
+    run: &Started,
+    name: &str,
+    wants: crate::attach::Wants,
+) -> Option<crate::attach::Attachment> {
+    loop {
+        // Read first: a run that ended has no pipe any more.
+        let over = run.exit().is_some();
+        let field = c::running(name).and_then(|p| crate::status::get(p, crate::attach::FIELD));
+        let launched = run.launched.load(SeqCst);
+        if let Some(pipe) = field.as_deref().or(launched.then_some(run.pipe.as_str()))
+            && let Ok(a) = crate::attach::Attachment::connect(pipe, wants)
+        {
+            return Some(a);
+        }
+        if over || !launched && !c::exists(name) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(if launched { 1 } else { 5 }));
+    }
+}
+
+/// `attach`, and with `web` the same over a websocket, where the streams are not told apart.
+fn attach(
+    state: &State,
+    req: &Request,
+    conn: &mut Connection,
+    s: &Stream,
+    name: &str,
+    web: bool,
+) -> Reply {
+    let mut escape = detach_keys(req.param("detachKeys").unwrap_or(""))?;
+    if let Some(pid) = c::running(name) {
+        if crate::status::paused(pid) {
+            return Err(Failure(409, engine::attach_paused(name)));
+        }
+        if crate::status::get(pid, "died").is_some() {
+            return Err(Failure(
+                409,
+                format!("container {name} is restarting, wait until the container is running"),
+            ));
+        }
     }
     let tty = tty_of(name);
-    let run = current(state, name);
-    let path = c::log_path(name);
-    let start = if req.flag("logs") {
-        0
-    } else {
-        std::fs::metadata(&path).map_or(0, |m| m.len())
+    // Before 1.42 a websocket had all of the streams, whatever the request said.
+    let all = web && req.version.is_some_and(|v| v < (1, 42));
+    let logs = req.flag("logs");
+    let wants = crate::attach::Wants {
+        stdin: (all || req.flag("stdin")) && c::takes_input(name),
+        stdout: all || req.flag("stdout"),
+        stderr: all || req.flag("stderr"),
     };
-    let mut tail = Tail::new(path, start);
-    let output = req.flag("stdout") || req.flag("stderr");
-    let input = req.flag("stdin") && c::spec(name).contains_key("stdin");
-    http::upgrade(s, req, tty)?;
+    let output = wants.stdout || wants.stderr;
+    let run = current(state, name);
+    let mut tail = Tail::new(c::log_path(name), 0);
+    if !web {
+        http::upgrade(s, req, tty)?;
+    }
+    let to = if web {
+        http::websocket(s, req)?
+    } else {
+        s.clone()
+    };
+    let raw = tty || web;
     if !req.flag("stream") {
-        if output {
-            s.send(&http::frame(tty, 1, &tail.read()))?;
+        if output && logs {
+            to.send(&http::frame(raw, 1, &tail.read()))?;
         }
         return Ok(());
     }
-    let gone = Arc::new(AtomicBool::new(false));
-    if !input {
-        follow(&run, name, s, &mut tail, tty, &gone);
-        return Ok(());
+    if c::running(name).is_none() {
+        // The start waits for it, so that it misses nothing.
+        let mut waiting = run.waiting.lock().expect("waiting");
+        if !run.launched.load(SeqCst) {
+            *waiting += 1;
+        }
     }
-    let typed = run.input.lock().expect("in").clone();
+    let (found, attached) = channel();
     let printer = {
-        let (run, name, s, gone) = (run.clone(), name.to_string(), s.clone(), gone.clone());
+        let (name, to) = (name.to_string(), to.clone());
         std::thread::spawn(move || {
-            if output {
-                follow(&run, &name, &s, &mut tail, tty, &gone);
-            } else {
-                exit_code(&run, &name, "next-exit");
+            let mut wants = wants;
+            if logs && output {
+                // What was written before and what comes next, in one piece: the log has both.
+                (wants.stdout, wants.stderr) = (false, false);
             }
-            // Also ends the reading below.
-            s.finish();
-        })
-    };
-    let mut buf = vec![0u8; 16 << 10];
-    loop {
-        match conn.input.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Some(t) = &typed {
-                    let _ = t.send(buf[..n].to_vec());
+            if let Some(a) = join(&run, &name, wants) {
+                engine::announce(Some(&name), "attach");
+                let _ = found.send(a.clone());
+                if logs && output {
+                    let gone = AtomicBool::new(false);
+                    std::thread::scope(|t| {
+                        t.spawn(|| {
+                            a.follow(|_, _| true);
+                            gone.store(true, SeqCst);
+                        });
+                        follow(&run, &name, &to, &mut tail, raw, &gone);
+                        a.leave();
+                    });
+                } else {
+                    a.follow(|stream, data| to.send(&http::frame(raw, stream, data)).is_ok());
+                    a.leave();
                 }
             }
+            // Also ends the reading below.
+            to.finish();
+        })
+    };
+    if wants.stdin
+        && let Ok(a) = attached.recv()
+    {
+        let mut web = web.then(http::Messages::default);
+        let mut buf = vec![0u8; 16 << 10];
+        loop {
+            let n = match &mut web {
+                Some(m) => m.read(&mut conn.input, s, &mut buf),
+                None => conn.input.read(&mut buf),
+            };
+            let Ok(n @ 1..) = n else {
+                a.end_input();
+                break;
+            };
+            if !tty {
+                a.type_in(&buf[..n]);
+                continue;
+            }
+            let (typed, detach) = escape.pass(&buf[..n]);
+            a.type_in(&typed);
+            if detach {
+                a.leave();
+                engine::announce(Some(name), "detach");
+                break;
+            }
         }
     }
-    if let Some(t) = &typed {
-        let _ = t.send(Vec::new());
-    }
     let _ = printer.join();
-    gone.store(true, SeqCst);
     Ok(())
 }
 
@@ -1307,6 +1396,7 @@ pub struct Exec {
     tty: bool,
     stdin: bool,
     output: bool,
+    detach_keys: String,
     progress: Mutex<Progress>,
 }
 
@@ -1328,6 +1418,7 @@ fn exec_create(
     if cmd.is_empty() {
         return Err(Failure(400, "No exec command specified".into()));
     }
+    detach_keys(body["DetachKeys"].as_str().unwrap_or(""))?;
     let id = crate::resources::random_id(name);
     let text = |k: &str| body[k].as_str().unwrap_or("").to_string();
     let exec = Exec {
@@ -1341,6 +1432,7 @@ fn exec_create(
         stdin: body["AttachStdin"].as_bool().unwrap_or(false),
         output: body["AttachStdout"].as_bool().unwrap_or(false)
             || body["AttachStderr"].as_bool().unwrap_or(false),
+        detach_keys: text("DetachKeys"),
         progress: Mutex::default(),
     };
     state
@@ -1422,9 +1514,13 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
         p.size = exec.tty.then(|| pending.path("size"));
     }
     http::upgrade(s, req, exec.tty)?;
+    let mut escape = detach_keys(&exec.detach_keys)?;
+    let (typed, ended) = (pending.path("in"), pending.path("ineof"));
     let over = Arc::new(AtomicBool::new(false));
+    // The client detached: the command goes on, and how it ends is still recorded.
+    let left = Arc::new(AtomicBool::new(false));
     let printer = {
-        let (s, over, exec) = (s.clone(), over.clone(), exec.clone());
+        let (s, over, left, exec) = (s.clone(), over.clone(), left.clone(), exec.clone());
         let (mut out, mut err) = (
             Tail::new(pending.path("out"), 0),
             Tail::new(pending.path("err"), 0),
@@ -1445,7 +1541,10 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
                         continue;
                     }
                     quiet = false;
-                    if exec.output && s.send(&http::frame(exec.tty, stream, &data)).is_err() {
+                    if exec.output
+                        && !left.load(SeqCst)
+                        && s.send(&http::frame(exec.tty, stream, &data)).is_err()
+                    {
                         break;
                     }
                 }
@@ -1471,33 +1570,38 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
                 &[("exitCode", &code.to_string())],
             );
             over.store(true, SeqCst);
+            pending.clean();
             // Also ends the reading below.
-            s.finish();
+            if !left.load(SeqCst) {
+                s.finish();
+            }
         })
     };
     if exec.stdin {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(pending.path("in"))
-            .ok();
+        let mut file = std::fs::OpenOptions::new().append(true).open(typed).ok();
         let mut buf = vec![0u8; 16 << 10];
         loop {
             let n = conn.input.read(&mut buf).unwrap_or(0);
             if over.load(SeqCst) {
                 break;
             }
-            let ended = n == 0
-                || file
-                    .as_mut()
-                    .is_none_or(|f| f.write_all(&buf[..n]).is_err());
-            if ended {
-                let _ = std::fs::write(pending.path("ineof"), b"");
+            let (keys, detach) = if exec.tty {
+                escape.pass(&buf[..n])
+            } else {
+                (buf[..n].to_vec(), false)
+            };
+            if n == 0 || file.as_mut().is_none_or(|f| f.write_all(&keys).is_err()) {
+                let _ = std::fs::write(&ended, b"");
                 break;
+            }
+            if detach {
+                left.store(true, SeqCst);
+                engine::announce(Some(&exec.container), "exec_detach");
+                return Ok(());
             }
         }
     }
     let _ = printer.join();
-    pending.clean();
     Ok(())
 }
 

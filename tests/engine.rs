@@ -2857,3 +2857,102 @@ fn a_container_of_another_shape_is_told_and_can_be_ended() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&ctx);
 }
+
+/// `attach` to a container created with `-i` types into it. Created detached, its input stays
+/// open when that of the client ends, and the client stays for its status.
+#[test]
+fn an_attached_client_types_into_the_container() {
+    let (home, ctx) = (folder("home-type"), folder("ctx-type"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let attach = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_in_time()
+            .expect("run the loader");
+        let mut stdin = child.stdin.take().expect("stdin");
+        std::io::Write::write_all(&mut stdin, input).expect("write");
+        child
+    };
+    let ended = |child: std::process::Child| ran(&child.wait_with_output().expect("wait"));
+    let script = "read a; echo got=$a; read b; echo got=$b >&2; exit 5";
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{}", describe(&o));
+        text(&o)
+    };
+    ok(&["run", "-di", "--name", "d", "bb", "sh", "-c", script]);
+    // This one sees everything and types nothing.
+    let mut watcher = attach(&["attach", "--no-stdin", "d"], b"not this\n");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(watcher.try_wait().expect("wait").is_none());
+    let mut first = attach(&["attach", "d"], b"one\n");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The end of its input ended the attachment, not the container or the client.
+    assert!(first.try_wait().expect("wait").is_none());
+    let state = ["inspect", "-f", "{{.State.Running}}", "d"];
+    assert_eq!(ok(&state).trim(), "true");
+    let second = attach(&["attach", "--sig-proxy=false", "d"], b"two\n");
+    assert_eq!(ended(first).0, Some(5));
+    assert_eq!(ended(second).0, Some(5));
+    let all = (Some(5), "got=one\n".to_string(), "got=two\n".to_string());
+    assert_eq!(ended(watcher), all);
+    ok(&["rm", "d"]);
+
+    // Created to be attached to, its input ends with the client's.
+    ok(&["create", "-i", "--name", "c", "bb", "wc", "-c"]);
+    let big = vec![b'x'; 3 << 20];
+    let mut child = attach(&["start", "-ai", "c"], &big);
+    drop(child.stdin.take());
+    assert_eq!(ended(child).1.trim(), (3 << 20).to_string());
+    // Without `-i` there is no input to type into.
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "n",
+        "bb",
+        "sh",
+        "-c",
+        "/bin/busybox sleep 2; /bin/busybox wc -c",
+    ]);
+    assert_eq!(ended(attach(&["attach", "n"], b"lost\n")).1.trim(), "0");
+}
+
+/// A restart policy brings the container back with an input for the next to attach.
+#[test]
+fn each_run_of_a_restart_policy_has_its_input() {
+    let (home, ctx) = (folder("home-again"), folder("ctx-again"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let script = "echo up; read a; echo got=$a; exit 5";
+    let options = ["run", "-di", "--restart", "always", "--name", "r"];
+    let o = elfo(&home, &[&options[..], &["bb", "sh", "-c", script]].concat());
+    assert!(o.status.success(), "{}", describe(&o));
+    for turn in 1..=2 {
+        let o = until(&home, &["logs", "r"], |o| {
+            text(o).matches("up").count() == turn
+        });
+        assert_eq!(text(&o).matches("up").count(), turn, "{}", describe(&o));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(["attach", "r"])
+            .env("ELFO_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn_in_time()
+            .expect("run the loader");
+        let line = format!("turn{turn}\n");
+        let mut stdin = child.stdin.take().expect("stdin");
+        std::io::Write::write_all(&mut stdin, line.as_bytes()).expect("write");
+        let o = child.wait_with_output().expect("wait");
+        let expected = (Some(5), format!("got={line}"));
+        assert_eq!((o.status.code(), text(&o)), expected);
+    }
+    assert!(elfo(&home, &["rm", "-f", "r"]).status.success());
+}

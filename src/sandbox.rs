@@ -401,6 +401,10 @@ struct Tee {
     threads: Vec<std::thread::JoinHandle<()>>,
     /// The thread of the logging driver.
     delivery: Option<std::thread::JoinHandle<()>>,
+    /// Those attached to the container, who get the output too.
+    hub: Option<Arc<crate::attach::Hub>>,
+    /// The end of the container's input for the child, when the other one is the hub's.
+    stdin: Option<File>,
 }
 
 impl Tee {
@@ -436,6 +440,16 @@ impl Tee {
             .map_err(|e| format!("cannot open the log: {e}"))?,
         ));
         let quiet = env::var_os(VAR_TEE_QUIET).is_some();
+        // A detached container has nobody at its input but those attached to it.
+        let name = env::var("ELFO_NAME").unwrap_or_default();
+        let typed = quiet && crate::containers::takes_input(&name);
+        let (stdin, typed) = match typed.then(hostfs::pipe) {
+            Some(Ok((r, w))) => (Some(r), Some(w)),
+            _ => (None, None),
+        };
+        let tty = env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
+        let once = !tty && crate::containers::input_once(&name);
+        let hub = crate::attach::Hub::open(typed, once);
         let mut child = [ptr::null_mut(); 2];
         let mut threads = Vec::new();
         for (i, which) in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
@@ -453,6 +467,7 @@ impl Tee {
             let out = if quiet { 0 } else { out };
             let (r, log) = (r as usize, log.clone());
             let mut stream = streams[i].take();
+            let hub = hub.clone();
             threads.push(std::thread::spawn(move || {
                 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
                 let mut buf = [0u8; 8192];
@@ -497,6 +512,9 @@ impl Tee {
                     if let Some(s) = stream.as_mut() {
                         s.write(data);
                     }
+                    if let Some(h) = &hub {
+                        h.show(crate::attach::STDOUT + i as u8, data);
+                    }
                 }
                 // SAFETY: closes the read end opened above.
                 unsafe { CloseHandle(r as HANDLE) };
@@ -506,6 +524,8 @@ impl Tee {
             child,
             threads,
             delivery,
+            hub,
+            stdin,
         }))
     }
 
@@ -518,10 +538,12 @@ impl Tee {
                 *h = ptr::null_mut();
             }
         }
+        self.stdin = None;
     }
 
-    /// Waits for what is still in the pipes (a grandchild left running could hold them open).
-    fn finish(mut self) {
+    /// Waits for what is still in the pipes (a grandchild left running could hold them open), and
+    /// for those attached, who are told how the container ended.
+    fn finish(mut self, code: i32) {
         self.close_child_ends();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
         for t in self.threads {
@@ -538,6 +560,9 @@ impl Tee {
             while !d.is_finished() && std::time::Instant::now() < end {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+        if let Some(hub) = self.hub {
+            hub.end(code);
         }
     }
 }
@@ -754,6 +779,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     if let Some(t) = tee.as_ref() {
         info.StartupInfo.hStdOutput = t.child[0];
         info.StartupInfo.hStdError = t.child[1];
+        if let Some(r) = &t.stdin {
+            info.StartupInfo.hStdInput = r.as_raw_handle() as HANDLE;
+        }
     }
     let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     // With no console (detached container) the child gets none: CREATE_NO_WINDOW would start a
@@ -948,6 +976,12 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     if let Some(ids) = JobLimits::from_env().processors(pi.dwProcessId) {
         crate::cpusets::set(pi.hProcess, &ids);
     }
+    if let Some(hub) = tee.as_ref().and_then(|t| t.hub.as_ref()) {
+        if let Some((rows, cols)) = crate::attach::awaited_size() {
+            let _ = std::fs::write(l.ctl.join(crate::tty::SIZE_FILE), format!("{rows} {cols}"));
+        }
+        hub.wait();
+    }
     // SAFETY: handles of the child created above.
     unsafe {
         ResumeThread(pi.hThread);
@@ -986,7 +1020,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         if let Some(t) = tee.take() {
-            t.finish();
+            t.finish(crate::process::guest_exit_code(code));
         }
         Ok(code)
     }

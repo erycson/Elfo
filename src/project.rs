@@ -3388,7 +3388,12 @@ fn attach(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         return Err("attach: requires a service".to_string());
     };
     let u = pick(ctx, svc, index_of(&flags), true)?;
-    Ok(engine::attach(&[u.name]))
+    let mut a: Vec<String> = (flags.into_iter())
+        .filter(|(k, _)| k != "--index")
+        .map(|(k, v)| v.map_or(k.clone(), |v| format!("{k}={v}")))
+        .collect();
+    a.push(u.name);
+    Ok(engine::attach(&a))
 }
 
 fn commit(ctx: &Ctx, args: &[String]) -> Result<i32, String> {

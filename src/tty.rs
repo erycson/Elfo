@@ -389,6 +389,30 @@ pub struct Remote {
     over: Arc<AtomicBool>,
 }
 
+/// What an `exec -t` shows, until its client detaches: then it goes nowhere.
+struct Shown {
+    out: File,
+    left: PathBuf,
+    over: bool,
+}
+
+impl Write for Shown {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if !self.over && self.left.exists() {
+            self.over = true;
+            let _ = self.out.set_len(0);
+        }
+        if !self.over {
+            self.out.write_all(data)?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Remote {
     pub fn open(base: &Path) -> Option<Remote> {
         let size = read_size(&base.with_extension("size")).unwrap_or((24, 80));
@@ -411,6 +435,11 @@ impl Remote {
             .open(base.with_extension("out"))
         {
             let screen = self.screen.clone();
+            let out = Shown {
+                out,
+                left: base.with_extension(crate::engine::LEFT_MARK),
+                over: false,
+            };
             worker("exec-output", move || screen.show(host, out));
         }
         let (over, base) = (self.over.clone(), base.to_path_buf());

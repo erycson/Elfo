@@ -254,6 +254,7 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(console_handler), 1) };
     let id = crate::status::current_id();
     let (mut wait, mut times) = (Duration::ZERO, 0u32);
+    let mut again = false;
     loop {
         let t = Instant::now();
         let name = id.and_then(|i| crate::status::get(i, "name"));
@@ -262,6 +263,10 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         }
         let mut command = Command::new(&exe);
         command.arg("run").args(args).env(VAR_SUPERVISED, "1");
+        // Those who asked for the start follow its first run.
+        if std::mem::replace(&mut again, true) {
+            command.env_remove(crate::attach::VAR_AWAITED);
+        }
         // Of a process with no console (a detached container) a child gets a new one, with a
         // conhost.exe and perhaps a window; when that console fails or is closed, Windows ends
         // the child with STATUS_CONTROL_C_EXIT, before its program or in the middle of it.

@@ -52,7 +52,7 @@ Campos: `status`, `id`, `Type` (`container`, `image`, `volume` ou `network`), `A
 
 | Tipo | Ações |
 | --- | --- |
-| container | `create`, `destroy`, `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `rename`, `update`, `exec_create`, `exec_start`, `exec_die` (com `exitCode`), `attach`, `top`, `copy`, `export`, `commit`, `health_status: <status>` |
+| container | `create`, `destroy`, `start`, `stop`, `die`, `kill`, `restart`, `pause`, `unpause`, `rename`, `update`, `exec_create`, `exec_start`, `exec_die` (com `exitCode`), `exec_detach`, `attach`, `detach`, `top`, `copy`, `export`, `commit`, `health_status: <status>` |
 | image | `tag`, `delete`, `save`, `import`, `push`, `load`, `pull` |
 | volume, network | create, remove e ações relacionadas dos comandos `volume` e `network` |
 

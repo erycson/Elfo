@@ -43,6 +43,7 @@ Una línea por módulo en `src\`.
 | `afd` | Espera de sockets mediante el AFD poll de NTDLL |
 | `alu` | Operaciones enteras x86 con banderas, para la emulación con prefijo `fs` |
 | `api`, `api/*` | Servidor de la Docker Engine API |
+| `attach` | Los clientes de la entrada y la salida de un contenedor: `attach`, `run -t`, `start -a` y la API |
 | `build_cache` | Resultados de `RUN` por clave de contenido, claves y registros de caché de BuildKit, destinos de `--cache-to`/`--cache-from` y limpieza |
 | `builder` | Opciones, contextos y salidas de `docker build` |
 | `caps` | Capacidades Linux del contenedor |

@@ -7,6 +7,7 @@ mod afd;
 mod alone;
 mod alu;
 mod api;
+mod attach;
 mod attest;
 mod audio;
 mod bell;
@@ -179,6 +180,9 @@ fn main() {
     {
         if engine::detach_requested(&args[1..]) {
             exit(engine::run_detached(&args[1..]));
+        }
+        if engine::runs_apart(&args[1..]) {
+            exit(engine::run_attached(&args[1..]));
         }
         match engine::run_foreground(&args[1..]) {
             Ok(a) => {
@@ -368,7 +372,7 @@ fn engine_command(program: &str, a: &[String]) -> Option<i32> {
             engine::announce_with(c.as_deref(), "exec_die", &[("exitCode", &code.to_string())]);
             code
         }
-        "attach" => engine::with_event("attach", a, engine::attach),
+        "attach" => engine::attach(a),
         "diff" => engine::diff(a),
         "export" => engine::with_event("export", a, engine::export),
         "cp" => engine::with_event("copy", a, engine::cp),

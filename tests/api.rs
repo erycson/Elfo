@@ -279,7 +279,7 @@ fn containers_over_the_api() {
     let (status, v) = api.json(
         "POST",
         "/containers/create?name=b",
-        r#"{"Image":"bb","Cmd":["cat"],"OpenStdin":true,"HostConfig":{"AutoRemove":true}}"#,
+        r#"{"Image":"bb","Cmd":["cat"],"OpenStdin":true,"StdinOnce":true,"HostConfig":{"AutoRemove":true}}"#,
     );
     assert_eq!(status, 201, "{v}");
     let attached = api.take_over(
@@ -788,4 +788,158 @@ fn working_folder_and_environment_over_the_api() {
         "{err}"
     );
     assert_eq!(api.call("DELETE", "/containers/w?force=1", b"").0, 204);
+}
+
+/// Reads until `what` came, and returns all of it.
+fn read_until(s: &mut TcpStream, what: &str) -> Vec<u8> {
+    let (mut all, mut byte) = (Vec::new(), [0u8; 1]);
+    while find(&all, what.as_bytes()).is_none() {
+        let n = s.read(&mut byte).expect("output");
+        let seen = String::from_utf8_lossy(&all).into_owned();
+        assert_eq!(n, 1, "no {what:?} in {seen:?}");
+        all.push(byte[0]);
+    }
+    all
+}
+
+/// A message of a client, masked.
+fn message(kind: u8, data: &[u8]) -> Vec<u8> {
+    let mask = [1u8, 2, 3, 4];
+    let mut out = vec![0x80 | kind, 0x80 | data.len() as u8];
+    out.extend_from_slice(&mask);
+    out.extend(data.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));
+    out
+}
+
+/// The hijacked stream and the websocket of `attach`, with a terminal and without, and `exec`: the
+/// streams, the input, the keys that detach and the errors of Docker's daemon.
+#[test]
+fn attaching_over_the_api() {
+    let (home, ctx) = (folder("home-api-attach"), folder("ctx-api-attach"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let api = Server::start(&home);
+    let create = |name: &str, body: &str| {
+        let path = format!("/containers/create?name={name}");
+        let (status, v) = api.json("POST", &path, &format!(r#"{{"Image":"bb",{body}}}"#));
+        assert_eq!(status, 201, "{v}");
+    };
+    let start = |name: &str| {
+        let path = format!("/containers/{name}/start");
+        assert_eq!(api.call("POST", &path, b"").0, 204);
+    };
+    let running = |name: &str| {
+        let (_, v) = api.json("GET", &format!("/containers/{name}/json"), "");
+        v["State"]["Running"] == true
+    };
+    let all = "stream=1&stdin=1&stdout=1&stderr=1";
+
+    // Without a terminal: each stream is its own, and the input stays open after the client's.
+    create(
+        "p",
+        r#""OpenStdin":true,"Cmd":["sh","-c","echo up; read a; echo got=$a >&2; read b; exit 5"]"#,
+    );
+    let first = api.take_over(&format!("/containers/p/attach?{all}"), "");
+    start("p");
+    let mut first = first;
+    read_until(&mut first, "up\n");
+    let mut watcher = api.take_over("/containers/p/attach?stream=1&stderr=1", "");
+    std::thread::sleep(Duration::from_millis(500));
+    send_input(&mut first, b"one\n");
+    let seen = read_until(&mut watcher, "got=one\n");
+    assert_eq!(frames(&seen), (String::new(), "got=one\n".into()));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(running("p"));
+    let (_, v) = api.json("GET", "/containers/p/json", "");
+    assert_eq!(v["Config"]["OpenStdin"], true, "{v}");
+    assert_eq!(v["Config"]["StdinOnce"], false, "{v}");
+    // With what was written before.
+    let seen = api.take_over(&format!("/containers/p/attach?logs=1&{all}"), "");
+    let out = finish(seen, b"two\n");
+    assert!(frames(&out).0.starts_with("up\n"), "{out:?}");
+    let (_, v) = api.json("POST", "/containers/p/wait", "");
+    assert_eq!(v["StatusCode"], 5, "{v}");
+
+    // With one: raw, and the keys end the attachment alone.
+    create(
+        "t",
+        r#""OpenStdin":true,"StdinOnce":true,"Tty":true,"Env":["PS1=READY> "],"Cmd":["sh"]"#,
+    );
+    let (status, v) = api.json("POST", "/containers/t/attach?detachKeys=ctrl-1", "");
+    assert_eq!(status, 400, "{v}");
+    assert_eq!(v["message"], "Invalid detach keys (ctrl-1) provided");
+    let mut t = api.take_over(&format!("/containers/t/attach?{all}"), "");
+    start("t");
+    read_until(&mut t, "READY> ");
+    t.write_all(b"echo a$((1+1))\r").expect("type");
+    read_until(&mut t, "a2");
+    t.write_all(&[0x10, 0x11]).expect("type");
+    t.read_to_end(&mut Vec::new()).expect("the end");
+    assert!(running("t"));
+
+    // The websocket: all of the streams in an old version, whatever is asked.
+    let mut w = api.send("GET /v1.41/containers/t/attach/ws?stream=1", b"");
+    w.write_all(
+        b"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .expect("send");
+    let head = String::from_utf8(read_until(&mut w, "\r\n\r\n")).expect("text");
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    // Of the example in RFC 6455.
+    assert!(head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "{head}");
+    w.write_all(&message(9, b"there?")).expect("ping");
+    read_until(&mut w, "there?");
+    w.write_all(&message(1, b"echo b$((1+1))\r")).expect("type");
+    read_until(&mut w, "b2");
+    w.write_all(&message(2, &[0x10, 0x11])).expect("type");
+    let mut end = Vec::new();
+    w.read_to_end(&mut end).expect("the end");
+    assert!(end.ends_with(&[0x88, 2, 3, 0xe8]), "{end:?}");
+    assert!(running("t"));
+
+    // The command of an `exec` goes on, and how it ends is known.
+    let body = r#"{"Tty":true,"AttachStdin":true,"AttachStdout":true,"DetachKeys":"ctrl-x",
+        "Cmd":["/bin/busybox","sh","-c","echo up; /bin/busybox sleep 2; exit 7"]}"#;
+    let (_, v) = api.json("POST", "/containers/t/exec", body);
+    let id = v["Id"].as_str().expect("exec id").to_string();
+    let mut e = api.take_over(&format!("/exec/{id}/start"), r#"{"Tty":true}"#);
+    read_until(&mut e, "up");
+    e.write_all(&[0x18]).expect("type");
+    e.read_to_end(&mut Vec::new()).expect("the end");
+    let progress = || api.json("GET", &format!("/exec/{id}/json"), "").1;
+    assert_eq!(progress()["Running"], true);
+    let begin = Instant::now();
+    while progress()["Running"] == true && begin.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(progress()["ExitCode"], 7);
+
+    let t = api.take_over(&format!("/containers/t/attach?{all}"), "");
+    let mut t = t;
+    std::thread::sleep(Duration::from_millis(500));
+    t.write_all(b"exit 4\r").expect("type");
+    t.read_to_end(&mut Vec::new()).expect("the end");
+    let (_, v) = api.json("POST", "/containers/t/wait", "");
+    assert_eq!(v["StatusCode"], 4, "{v}");
+
+    // Between two runs.
+    create(
+        "r",
+        r#""Cmd":["false"],"HostConfig":{"RestartPolicy":{"Name":"always"}}"#,
+    );
+    start("r");
+    let begin = Instant::now();
+    loop {
+        let (status, v) = api.json("POST", "/containers/r/attach?stream=0", "");
+        if status == 409 {
+            let expected = "container r is restarting, wait until the container is running";
+            assert_eq!(v["message"], expected);
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(60), "{status} {v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(api.call("DELETE", "/containers/r?force=1", b"").0, 204);
 }

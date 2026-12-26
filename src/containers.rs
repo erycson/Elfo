@@ -678,11 +678,15 @@ pub fn running(name: &str) -> Option<u32> {
 
 /// Starts a detached container (its output goes to the log). The caller keeps the `Child`.
 pub fn start(name: &str, hide_console: bool) -> Result<Child, String> {
-    start_with(name, hide_console, Stdio::null())
+    start_awaited(name, hide_console, None)
 }
 
-/// `start` with the container's input connected to `stdin`.
-pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child, String> {
+/// `start` that waits for those who are to see all of the output (`attach::await_these`).
+pub fn start_awaited(
+    name: &str,
+    hide_console: bool,
+    awaited: Option<&str>,
+) -> Result<Child, String> {
     use std::os::windows::process::CommandExt;
     let s = spec(name);
     let file = s.get("file").ok_or("container has no spec")?;
@@ -707,7 +711,8 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
         .env_remove("ELFO_SERVICE")
         .env_remove("ELFO_PROJECT")
         .env("ELFO_NAME", name)
-        .stdin(stdin)
+        .env_remove(crate::attach::VAR_AWAITED)
+        .stdin(Stdio::null())
         .stdout(log)
         .stderr(err)
         .creation_flags(flags);
@@ -718,6 +723,9 @@ pub fn start_with(name: &str, hide_console: bool, stdin: Stdio) -> Result<Child,
         c.env("ELFO_PROJECT", p);
     }
     c.env(VAR_AWAITED, "1");
+    if let Some(awaited) = awaited {
+        c.env(crate::attach::VAR_AWAITED, awaited);
+    }
     let mut st = read(name);
     if exited(&st) {
         st.insert("ran".into(), "1".into());
@@ -782,6 +790,18 @@ pub fn not_inheritable() {
             unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
         }
     }
+}
+
+/// `-i`: the container has an input that those attached to it write to.
+pub fn takes_input(name: &str) -> bool {
+    spec(name).get("stdin").is_some_and(|v| v == "1")
+        || crate::engine::service_doc(name)["stdin_open"] == true
+}
+
+/// Docker's `StdinOnce`: that input ends with the first of them. So it is unless the container was
+/// created to be detached.
+pub fn input_once(name: &str) -> bool {
+    spec(name).get("stdin_once").is_some_and(|v| v == "1")
 }
 
 /// Status text as `docker ps` shows it.

@@ -49,6 +49,7 @@ section: 参考
 | `ELFO_SERVICE`、`ELFO_PROJECT` | Compose 服务和项目 |
 | `ELFO_SUPERVISED` | 标记在重启 supervisor 之下的运行 |
 | `ELFO_TEE_LOG` | 使前台运行把其输出复制到容器日志 |
+| `ELFO_ATTACH` | 从第一个字节起就跟踪其输出的容器所用的管道、需等待的客户端数量和窗口大小 |
 | `ELFO_LIMIT_CPU_RATE`、`ELFO_LIMIT_CPU_WEIGHT`、`ELFO_LIMIT_CPUSET`、`ELFO_CGROUP` | 来自 manifest 的 CPU 和内存限制 |
 | `ELFO_OOM_WAKE` | 唤醒 OOM killer 的事件句柄 |
 | `ELFO_TEE_ROTATE`、`ELFO_TEE_QUIET` | 日志轮转；输出只写入日志（分离运行的容器） |

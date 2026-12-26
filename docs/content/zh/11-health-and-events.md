@@ -52,7 +52,7 @@ section: 指南
 
 | 类型 | Action |
 | --- | --- |
-| container | `create`、`destroy`、`start`、`stop`、`die`、`kill`、`restart`、`pause`、`unpause`、`rename`、`update`、`exec_create`、`exec_start`、`exec_die`（带 `exitCode`）、`attach`、`top`、`copy`、`export`、`commit`、`health_status: <status>` |
+| container | `create`、`destroy`、`start`、`stop`、`die`、`kill`、`restart`、`pause`、`unpause`、`rename`、`update`、`exec_create`、`exec_start`、`exec_die`（带 `exitCode`）、`exec_detach`、`attach`、`detach`、`top`、`copy`、`export`、`commit`、`health_status: <status>` |
 | image | `tag`、`delete`、`save`、`import`、`push`、`load`、`pull` |
 | volume、network | 来自 `volume` 和 `network` 命令的 create、remove 及相关 action |
 

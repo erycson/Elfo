@@ -263,3 +263,160 @@ fn a_closed_window_hangs_up() {
     assert!(tar.contains("over\n"), "{}", describe(&o));
     assert!(elfo(&home, &["rm", "-f", "tty"]).status.success());
 }
+
+fn running(home: &Path) -> bool {
+    let o = elfo(home, &["inspect", "-f", "{{.State.Running}}", "tty"]);
+    o.stdout.trim_ascii() == b"true"
+}
+
+/// The window is closed and the first program has nothing to do with SIGHUP: as with Docker, only
+/// the client is gone, and the terminal is there for the next one.
+#[test]
+fn a_container_outlives_the_window_it_was_started_in() {
+    let Some(home) = store("window") else { return };
+    let args = ["run", "-it", "--rm", "--name", "tty", "bb"];
+    let mut t = Terminal::open(&args, &home);
+    t.expect(PROMPT);
+    begin(&mut t, "kept=here");
+    t.hang_up();
+    t.ends();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(running(&home));
+    let mut t = Terminal::open(&["attach", "tty"], &home);
+    // Nothing is shown again; the shell answers what is typed now.
+    std::thread::sleep(Duration::from_millis(1000));
+    t.press("echo still=$kept\r");
+    t.expect("still=here");
+    t.press("exit 6\r");
+    assert_eq!(t.ends(), 6, "{}", t.text());
+    // `--rm` is for whoever holds the container, not for the client.
+    assert!(!elfo(&home, &["inspect", "tty"]).status.success());
+}
+
+/// `ctrl-p,ctrl-q`, or what `--detach-keys` says, for `run`, `attach` and `start`: the client ends
+/// well and says nothing, and the container goes on.
+#[test]
+fn the_detach_keys_leave_the_container_running() {
+    let Some(home) = store("detach") else { return };
+    let mut t = shell(&home);
+    // Alone, the first of the keys is one like the others.
+    begin(&mut t, "cat -v");
+    t.press("\x10x\r");
+    t.expect("^Px\r\n^Px");
+    t.press("\x04");
+    t.expect(PROMPT);
+    begin(&mut t, "kept=here");
+    t.press("\x10");
+    std::thread::sleep(Duration::from_millis(300));
+    t.press("\x11");
+    assert_eq!(t.ends(), 0, "{}", t.text());
+    let shown = t.text();
+    assert!(shown.trim_end().ends_with(PROMPT), "{shown:?}");
+    assert!(running(&home));
+    let o = elfo(&home, &["attach", "tty"]);
+    let error = String::from_utf8_lossy(&o.stderr);
+    assert!(error.contains("stdin is not a terminal"), "{error}");
+
+    for args in [
+        ["attach", "--detach-keys=ctrl-x,x", "tty"],
+        ["start", "-ai", "tty"],
+    ] {
+        let mut t = Terminal::open(&args, &home);
+        std::thread::sleep(Duration::from_millis(1000));
+        t.press("echo still=$kept\r");
+        t.expect("still=here");
+        t.press(if args[0] == "start" {
+            "\x10\x11"
+        } else {
+            "\x18x"
+        });
+        assert_eq!(t.ends(), 0, "{}", t.text());
+        assert!(running(&home));
+    }
+    let o = elfo(&home, &["attach", "--detach-keys=ctrl-1", "tty"]);
+    assert_eq!(o.status.code(), Some(1), "{}", describe(&o));
+
+    // Nothing typed reaches it, and `^C` ends this client alone.
+    let t = Terminal::open(&["attach", "--no-stdin", "tty"], &home);
+    std::thread::sleep(Duration::from_millis(1000));
+    t.press("exit\r");
+    std::thread::sleep(Duration::from_millis(1000));
+    t.press("\x03");
+    assert_eq!(t.ends(), 130, "{}", t.text());
+    assert!(running(&home));
+    let o = elfo(
+        &home,
+        &[
+            "events",
+            "--since",
+            "1h",
+            "--until",
+            "0s",
+            "--format",
+            "{{.Action}}",
+        ],
+    );
+    let events = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(events.matches("detach").count(), 3, "{events}");
+    assert!(elfo(&home, &["rm", "-f", "tty"]).status.success());
+}
+
+/// The command of an `exec -it` goes on without its client, whether that detached or lost its
+/// window.
+#[test]
+fn an_exec_goes_on_without_its_client() {
+    let Some(home) = store("left") else { return };
+    for close in [false, true] {
+        let mut t = second_shell(&home);
+        begin(&mut t, "sleep 2; echo so far; echo made > /made; sleep 60");
+        if close {
+            t.hang_up();
+            t.ends();
+        } else {
+            t.press("\x10\x11");
+            assert_eq!(t.ends(), 0, "{}", t.text());
+        }
+        let o = elfo(
+            &home,
+            &["exec", "tty", "sh", "-c", "sleep 4; cat /made; ps"],
+        );
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.starts_with("made\n"), "{close}: {}", describe(&o));
+        assert!(out.contains("sleep 60"), "{close}: {out}");
+        assert!(elfo(&home, &["rm", "-f", "tty"]).status.success());
+    }
+}
+
+/// `^C` in the window of an `attach` without a terminal is a signal for the container, or with
+/// `--sig-proxy=false` the end of the client. The same goes for `run`.
+#[test]
+fn signals_go_to_the_container_unless_told_not_to() {
+    let Some(home) = store("proxy") else { return };
+    let script = "trap 'echo told; exit 3' INT; echo ready; while :; do sleep 0.1; done";
+    let program = ["--name", "tty", "bb", "sh", "-c", script];
+    let o = elfo(&home, &[&["run", "-d"], &program[..]].concat());
+    assert!(o.status.success(), "{}", describe(&o));
+    let logs = || String::from_utf8_lossy(&elfo(&home, &["logs", "tty"]).stdout).into_owned();
+    while !logs().contains("ready") {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let t = Terminal::open(&["attach", "--sig-proxy=false", "tty"], &home);
+    std::thread::sleep(Duration::from_millis(1500));
+    t.press("\x03");
+    assert_eq!(t.ends(), 130, "{}", t.text());
+    assert!(running(&home));
+    let mut t = Terminal::open(&["attach", "tty"], &home);
+    std::thread::sleep(Duration::from_millis(1500));
+    t.press("\x03");
+    t.expect("told");
+    assert_eq!(t.ends(), 3, "{}", t.text());
+    assert!(elfo(&home, &["rm", "-f", "tty"]).status.success());
+
+    let run = [&["run", "--sig-proxy=false"], &program[..]].concat();
+    let mut t = Terminal::open(&run, &home);
+    t.expect("ready");
+    t.press("\x03");
+    assert_eq!(t.ends(), 130, "{}", t.text());
+    assert!(running(&home));
+    assert!(elfo(&home, &["rm", "-f", "tty"]).status.success());
+}

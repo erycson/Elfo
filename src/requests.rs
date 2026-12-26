@@ -191,6 +191,13 @@ fn handle(base: &Path, run: &Path) {
             serve(&req, base)
         }
     };
+    // The client of an `exec` detached from it: nobody reads its files, or clears them up.
+    if base.with_extension(crate::engine::LEFT_MARK).exists() {
+        for x in ["out", "err", "in", "size", crate::engine::LEFT_MARK] {
+            let _ = std::fs::remove_file(base.with_extension(x));
+        }
+        return;
+    }
     let tmp = base.with_extension("tmp");
     if std::fs::write(&tmp, code.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, base.with_extension("exit"));

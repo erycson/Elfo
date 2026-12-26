@@ -35,8 +35,8 @@ Elfo 没有守护进程。状态以文件形式存放在 `ELFO_HOME` 下：
 每个 Docker 标志要么被映射，要么被接受但无效果，要么报错：
 
 - 映射到 Compose 键：`-d`、`--name`、`-e/--env`、`--env-file`、`-p/--publish`、`--expose`、`-v/--volume`、`--mount`、`--tmpfs`、`--network/--net`、`--network-alias`、`-h/--hostname`、`--domainname`、`-u/--user`、`-w/--workdir`、`--entrypoint`、`--restart`、`--health-*`、`--no-healthcheck`、`-m/--memory`、`--pids-limit`、`--add-host`、`--dns*`、`-l/--label`、`--label-file`、`--stop-signal`、`--stop-timeout`、`--read-only`、`--privileged`、`--init`、`--gui`。
-- 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`。
-- 接受但无效果:`--disable-content-trust`;`-a`/`--attach` 的值会被忽略。`--pull`(默认 `missing`,另有 `always`、`never`)决定是否先下载镜像,`--cidfile` 把容器 id 写入文件,`--log-driver` 和 `--log-opt` 映射到 `logging`(`max-size`、`max-file`;`none` 不保留日志),`--detach-keys` 会被校验。
+- 与 Docker 一样实现或校验(见下文"安全、namespace 与设备选项"):`--cap-add/--cap-drop`、`--security-opt`、`--group-add`、`--sysctl`、`--init`、`--ip/--ip6/--link-local-ip/--mac-address`、`--ipc`、`--pid`、`--uts`、`--userns`、`--cgroupns`、`--cgroup-parent`、`--runtime`、`--isolation`、`--device`、`--device-cgroup-rule`、`--gpus`、`--storage-opt`、`--annotation`、`--volume-driver`、`--platform`、`--sig-proxy`、`--detach-keys`。
+- 接受但无效果:`--disable-content-trust`;`-a`/`--attach` 的值会被忽略。`--pull`(默认 `missing`,另有 `always`、`never`)决定是否先下载镜像,`--cidfile` 把容器 id 写入文件,`--log-driver` 和 `--log-opt` 映射到 `logging`(`max-size`、`max-file`;`none` 不保留日志)。
 - 未知标志会以 `unknown option: X (see `elfo run --help`)` 终止。
 
 `-P` 将镜像暴露的端口发布到主机的空闲端口。`--network` 接受 `none`、`host`、`bridge` 和 `default`，或已存在的用户网络的名称。
@@ -77,7 +77,8 @@ pid 1 是容器 PID 命名空间的 init，处理方式与 Linux 相同（`pid_n
 
 - 与 Docker 一样,`top` 和 `attach` 需要正在运行的容器。`top` 按给定的 `ps` 选项显示程序的命令行（默认 `-ef`；也支持 `aux`，以及带列名列表的 `-o`、`-eo`）。PID 是 Windows 的 PID，root 以外的用户显示为数字。可写层保存在容器记录中(`layer.tar` 与 `layer.changes`):容器结束时、运行期间每隔几秒、以及 `stop` 或 `kill` 强制结束之前都会保存。
 - `exec -i` 与 `exec -t` 的行为与 Docker 一致:`-i` 在命令运行期间持续传入 stdin,`-t` 为命令提供模拟终端(`-it` 要求输入是控制台,否则报 `the input device is not a TTY`)。
-- `-t` 的终端（`run`、`exec`、`start -ai`、Compose 和 API）是容器中的单个对象，由其进程共享。设置（`stty`）、大小、会话和前台进程组都属于终端：子进程可以读取按键，编辑器退出后 shell 的设置会恢复。即使没有进程在读取，`^C`、`^\` 和 `^Z` 也会送达前台进程组；后台进程读取时会因 `SIGTTIN` 停止；窗口大小变化以 `SIGWINCH` 通知。与 Docker 有两点不同：关闭前台 `run -it` 的窗口会挂断终端（`SIGHUP`），通常会使容器结束；没有用于分离的按键（`ctrl-p,ctrl-q`）。
+- `-t` 的终端（`run`、`exec`、`start -ai`、Compose 和 API）是容器中的单个对象，由其进程共享。设置（`stty`）、大小、会话和前台进程组都属于终端：子进程可以读取按键，编辑器退出后 shell 的设置会恢复。即使没有进程在读取，`^C`、`^\` 和 `^Z` 也会送达前台进程组；后台进程读取时会因 `SIGTTIN` 停止；窗口大小变化以 `SIGWINCH` 通知。终端由容器的启动进程持有，`run -it`、`start -ai` 和 `attach` 都是它的客户端：`ctrl-p,ctrl-q`（或 `--detach-keys`）分离后容器继续运行；关闭窗口也一样，除非第一个进程因 `run` 转发的 `SIGHUP` 而结束，与 Docker 相同。`--rm` 仍会在容器结束时将其删除。
+- `attach` 把输入传给以 `-i` 创建的容器（使用 `--no-stdin` 时不传），容器有终端时把控制台置于原始模式，并以容器的状态码退出；用按键分离时以 0 退出。客户端的输入结束时，没有终端的容器只有在创建时已附加（`run -i`）才会关闭其输入，使用 `run -di` 时输入保持打开。不带 `-t` 的前台 `run` 与其客户端不分离：客户端结束它也结束，对它执行 `attach` 只显示输出，不传入输入。
 - `rm` 保留匿名卷；`rm -v` 和 `--rm` 删除它们。
 
 ## 安全、namespace 与设备选项
@@ -98,7 +99,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 | `--gpus` | 把 Windows 的显卡交给容器(见[显卡](#显卡))。驱动可省略或为 `nvidia`；其他驱动，或没有 Vulkan 的主机，会像 Docker 一样报 `could not select device driver ... with capabilities: [[gpu]]`。 |
 | `--storage-opt` | 与 Docker 在不支持的主机上一样报错(`--storage-opt is supported only for overlay over xfs with 'pquota' mount option`)。 |
 | `--annotation`、`--volume-driver`、`--platform` | 注解会被保存并由 `inspect` 显示。只有 `local` 卷驱动。平台必须是 `linux/amd64`。 |
-| `--sig-proxy` | 使用 `start -a` 和 `attach` 时,Ctrl+C 会以 `SIGINT` 发送给容器,命令继续等待。使用 `--sig-proxy=false` 时,命令分离并以 130 退出,容器继续运行。 |
+| `--sig-proxy` | 客户端的信号会发送给容器的第一个进程，命令继续等待：Ctrl+C 为 `SIGINT`，Ctrl+Break 为 `SIGQUIT`，关闭窗口为 `SIGHUP`，Windows 会话结束为 `SIGTERM`。`run` 始终转发；`start -a` 和 `attach` 只对没有终端的容器转发，因为有终端时按键直接送达终端。使用 `--sig-proxy=false`（`run`、`attach`）时，Ctrl+C 只结束客户端（退出码 130），容器继续运行。 |
 | `use_api_socket` | 把 Docker API socket 交给容器(见 [Docker API](#docker-api))。 |
 
 ### CDI 设备
@@ -243,6 +244,8 @@ docker -H npipe:////./pipe/elfo_engine ps
 不带 `-H` 时监听命名管道 `npipe:////./pipe/elfo_engine`，只有你的 Windows 用户可以打开。`-H` 也接受 `tcp://127.0.0.1:2375` 和 `unix://<路径>`，可以重复使用。TCP 地址没有身份验证：能访问它的人就能控制 Elfo。`DOCKER_HOST` 可让整个终端中的客户端指向该服务器。
 
 `docker build`、`docker buildx build` 和 `docker compose build` 按默认设置即可使用：该 API 提供 BuildKit 控制服务和客户端会话（构建上下文、命名上下文、secret、registry 凭据和 `-o` 输出）。`DOCKER_BUILDKIT=0` 仍然选择经典构建器。`docker buildx du`、`docker builder prune` 和 `docker buildx history`（`ls`、`inspect`、`logs`、`rm`）读取同一份缓存以及最近 50 次构建（`ELFO_HOME\buildhistory`）。
+
+通过 API 执行 `attach` 与命令行相同：接管（hijack）的流（没有终端时标准错误单独传送）和 websocket（`/containers/{id}/attach/ws`）都支持输入、`detachKeys` 以及任意数量的同时连接的客户端。
 
 终端窗口大小随客户端变化（容器与 exec 的 `resize`），程序会收到 `SIGWINCH`。
 

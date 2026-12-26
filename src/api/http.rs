@@ -12,6 +12,8 @@ pub struct Request {
     /// Without the `/v1.47` prefix.
     pub path: String,
     pub query: Vec<(String, String)>,
+    /// The one in the prefix.
+    pub version: Option<(u32, u32)>,
     headers: Vec<(String, String)>,
 }
 
@@ -190,7 +192,12 @@ impl Connection {
         }
         let mut parts = line.split_whitespace();
         let method = parts.next()?.to_string();
-        let (path, query) = split_target(parts.next()?);
+        let target = parts.next()?;
+        let version = target
+            .strip_prefix("/v")
+            .and_then(|t| t.split('/').next()?.split_once('.'))
+            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        let (path, query) = split_target(target);
         let mut headers = Vec::new();
         loop {
             let mut h = String::new();
@@ -208,6 +215,7 @@ impl Connection {
             method,
             path,
             query,
+            version,
             headers,
         })
     }
@@ -345,6 +353,128 @@ pub fn upgrade(s: &Stream, req: &Request, tty: bool) -> io::Result<()> {
     }
 }
 
+/// Takes the connection over for a websocket. What is sent on the stream it gives goes in binary
+/// messages.
+pub fn websocket(s: &Stream, req: &Request) -> Result<Stream, super::Failure> {
+    let wanted = req
+        .header("upgrade")
+        .is_some_and(|u| u.eq_ignore_ascii_case("websocket"));
+    let Some(key) = req.header("sec-websocket-key").filter(|_| wanted) else {
+        return Err(super::Failure(400, "not websocket protocol".into()));
+    };
+    let hash = ring::digest::digest(
+        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
+    );
+    s.send(
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            crate::registry::base64(hash.as_ref())
+        )
+        .as_bytes(),
+    )?;
+    Ok(std::sync::Arc::new(Web(s.clone())))
+}
+
+struct Web(Stream);
+
+const BINARY: u8 = 2;
+const CLOSE: u8 = 8;
+const PING: u8 = 9;
+const PONG: u8 = 10;
+
+/// A whole message (or control frame) of a server, which does not mask what it sends.
+fn message(kind: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x80 | kind];
+    match data.len() {
+        n @ 0..126 => out.push(n as u8),
+        n @ 126..0x1_0000 => {
+            out.push(126);
+            out.extend_from_slice(&(n as u16).to_be_bytes());
+        }
+        n => {
+            out.push(127);
+            out.extend_from_slice(&(n as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(data);
+    out
+}
+
+impl super::net::Conn for Web {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.recv(buf)
+    }
+    fn send(&self, buf: &[u8]) -> io::Result<()> {
+        self.0.send(&message(BINARY, buf))
+    }
+    fn finish(&self) {
+        // 1000: the normal end.
+        let _ = self.0.send(&message(CLOSE, &1000u16.to_be_bytes()));
+        self.0.finish();
+    }
+}
+
+/// The contents of the messages of a websocket's client, one after the other.
+#[derive(Default)]
+pub struct Messages {
+    left: u64,
+    mask: [u8; 4],
+    at: usize,
+}
+
+impl Messages {
+    /// 0: the client is done. Pings are answered on `s`.
+    pub fn read(&mut self, from: &mut impl Read, s: &Stream, buf: &mut [u8]) -> io::Result<usize> {
+        while self.left == 0 {
+            let mut head = [0u8; 2];
+            from.read_exact(&mut head)?;
+            let mut long = [0u8; 8];
+            let len = match head[1] & 0x7f {
+                126 => {
+                    from.read_exact(&mut long[6..])?;
+                    u64::from_be_bytes(long)
+                }
+                127 => {
+                    from.read_exact(&mut long)?;
+                    u64::from_be_bytes(long)
+                }
+                n => n.into(),
+            };
+            self.mask = [0; 4];
+            if head[1] & 0x80 != 0 {
+                from.read_exact(&mut self.mask)?;
+            }
+            (self.at, self.left) = (0, len);
+            let kind = head[0] & 0xf;
+            if kind < CLOSE {
+                continue;
+            }
+            if kind == CLOSE || len > 125 {
+                return Ok(0);
+            }
+            let mut data = vec![0; len as usize];
+            from.read_exact(&mut data)?;
+            self.unmask(&mut data);
+            if kind == PING {
+                s.send(&message(PONG, &data))?;
+            }
+        }
+        let n = buf.len().min(self.left.min(1 << 20) as usize);
+        let n = from.read(&mut buf[..n])?;
+        self.unmask(&mut buf[..n]);
+        Ok(n)
+    }
+
+    fn unmask(&mut self, data: &mut [u8]) {
+        for b in data.iter_mut() {
+            *b ^= self.mask[self.at & 3];
+            self.at += 1;
+        }
+        self.left -= data.len() as u64;
+    }
+}
+
 /// A piece of output as the client expects it: raw with a terminal, else with the header that
 /// says which stream it belongs to (1 stdout, 2 stderr).
 pub fn frame(tty: bool, stream: u8, data: &[u8]) -> Vec<u8> {
@@ -370,6 +500,61 @@ mod tests {
         assert_eq!(q[1], ("x".into(), "a b".into()));
         assert_eq!(split_target("/volumes/v1").0, "/volumes/v1");
         assert_eq!(split_target("/version").0, "/version");
+    }
+
+    #[test]
+    fn messages_of_a_websocket_are_unmasked_and_joined() {
+        struct Sent(std::sync::Mutex<Vec<u8>>);
+        impl super::super::net::Conn for Sent {
+            fn recv(&self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn send(&self, buf: &[u8]) -> io::Result<()> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(())
+            }
+            fn finish(&self) {}
+        }
+        let sent = std::sync::Arc::new(Sent(std::sync::Mutex::default()));
+        let s: Stream = sent.clone();
+        // "ab" in a first fragment, a ping between them, "c" in the last one, and the close.
+        let mut from: &[u8] = &[
+            2,
+            0x82,
+            1,
+            2,
+            3,
+            4,
+            b'a' ^ 1,
+            b'b' ^ 2,
+            0x89,
+            0x81,
+            5,
+            0,
+            0,
+            0,
+            b'p' ^ 5,
+            0x80,
+            0x81,
+            9,
+            0,
+            0,
+            0,
+            b'c' ^ 9,
+            0x88,
+            0x80,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let (mut m, mut buf, mut all) = (Messages::default(), [0u8; 8], Vec::new());
+        while let n @ 1.. = m.read(&mut from, &s, &mut buf).unwrap() {
+            all.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(all, b"abc");
+        assert_eq!(*sent.0.lock().unwrap(), [0x8a, 1, b'p']);
+        assert_eq!(message(BINARY, &[7; 300])[..5], [0x82, 126, 1, 44, 7]);
     }
 
     #[test]

@@ -8,6 +8,9 @@ All notable changes to this project are written here. The format follows
 
 ### Changed
 
+- A container started with `run -it` or `start -ai` goes on when its client is gone, as with Docker: its terminal belongs
+  to the launcher, and not to the window. Closing the window sends the `SIGHUP` that `run` passes on to the first process, and
+  not to every process of the terminal.
 - The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
 - The threads of one process no longer wait for each other to open, read, write, look up and close files: only
   the table of descriptors is locked, not the way to the disk. 8 threads reading the files of a named volume went
@@ -38,6 +41,11 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `attach` takes input, as in Docker: it passes the keys to a container created with `-i`, with the terminal in raw mode,
+  and has `--no-stdin`, `--sig-proxy` and `--detach-keys`. The API has the same, for several clients at once, with
+  standard error apart, `StdinOnce` and the websocket (`/containers/{id}/attach/ws`).
+- `ctrl-p,ctrl-q`, or the keys of `--detach-keys`, leave the container or the command running in `run -it`, `start -ai`,
+  `attach` and `exec -it`.
 - `personality`, and `/proc/<pid>/personality`: it answered `ENOSYS`, which debuggers warn about. After `ADDR_NO_RANDOMIZE` the next program is at the same addresses in every run.
 - `ptrace`: `PTRACE_TRACEME`, `ATTACH`, `SEIZE`, `INTERRUPT`, `LISTEN`, `CONT`, `DETACH`, `KILL`, `GETSIGINFO` and `SETSIGINFO`; `wait4` and `waitid` tell the tracer of the stops, also of a process that is not its child.
 - `ptrace`: the registers and the memory of a stopped thread (`PEEKTEXT`, `POKETEXT`, `PEEKUSER`, `POKEUSER`, `GETREGS`, `GETFPREGS`, `GETREGSET` and the ones that write), and `/proc/<pid>/mem`. The tracer sees the code as the program has it.
@@ -54,6 +62,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `run --sig-proxy=false` and `start -a` of a container with a terminal follow Docker's rules for signals, and an `exec`
+  whose client is gone goes on.
 - `run` and `create` take their short options joined in any order: `-di` was refused, `-dit` lost the terminal and the
   input, and `-itv /a:/b` and `-w=/x` were not understood.
 - Programs no longer die where Windows gives no more memory: inside a Job with a limit of commit (a service, a

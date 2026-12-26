@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -81,7 +82,7 @@ pub fn split_flags(args: &[String], with_value: &[&str]) -> (Flags, Vec<String>)
                     }
                 }
             } else {
-                flags.push((k, None));
+                flags.push((k, inline));
             }
         } else {
             rest.push(a.clone());
@@ -158,6 +159,10 @@ pub fn create_from(args: &[String]) -> Result<(String, bool), String> {
     // `-i`: a later `start -ai` or `attach` has an input to write to.
     if doc["services"]["app"]["stdin_open"] == true {
         c::set_spec(&name, "stdin", "1");
+        // Docker's rule: the input of a container created to be attached to ends with the client's.
+        if !r.detach {
+            c::set_spec(&name, "stdin_once", "1");
+        }
     }
     // Without `--network`, the container is on the default bridge.
     let networks = if r.networks.is_empty()
@@ -245,21 +250,9 @@ fn fetch_image(image: &str, policy: &str) -> Result<(), String> {
     crate::registry::pull(image, crate::registry::Show::Run).map(|_| ())
 }
 
-/// `--detach-keys`: a list of keys, `a`-`z` or `ctrl-` and a character.
-pub fn check_detach_keys(keys: &str) -> Result<(), String> {
-    for k in keys.split(',') {
-        let ctrl = k.strip_prefix("ctrl-").is_some_and(|c| {
-            c.len() == 1
-                && c.chars()
-                    .all(|c| c.is_ascii_lowercase() || "@^[\\]_".contains(c))
-        });
-        if k.chars().count() != 1 && !ctrl {
-            return Err(format!(
-                "invalid detach keys ({keys}): Unknown character: '{k}'"
-            ));
-        }
-    }
-    Ok(())
+/// `--detach-keys`.
+pub fn detach_keys(keys: &str) -> Result<Vec<u8>, String> {
+    crate::attach::detach_keys(keys).map_err(|e| format!("invalid detach keys ({keys}): {e}"))
 }
 
 /// The `COMMAND` column of `ps`: entrypoint and command, those of the run over the image's.
@@ -322,9 +315,6 @@ pub fn run_detached(args: &[String]) -> i32 {
 /// Foreground `run`: the record is created and the arguments become `run -f <file>`; the
 /// caller carries on in this process (so the terminal and signals reach the container).
 pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
-    if wants_terminal(args) && !crate::tty::stdin_is_console() {
-        return Err("the input device is not a TTY".into());
-    }
     let (name, _) = create_from(args)?;
     // SAFETY: still a single thread, before any loader work.
     unsafe {
@@ -338,19 +328,44 @@ pub fn run_foreground(args: &[String]) -> Result<Vec<String>, String> {
     ])
 }
 
-/// `-t` together with `-i` (before the image): Docker needs its input to be a terminal.
-fn wants_terminal(args: &[String]) -> bool {
-    let (mut i, mut t) = (false, false);
-    for a in args {
-        match a.as_str() {
-            "-it" | "-ti" => (i, t) = (true, true),
-            "-i" | "--interactive" => i = true,
-            "-t" | "--tty" => t = true,
-            _ if !a.starts_with('-') => break,
-            _ => {}
+/// `run -t`: as with Docker, the container and its terminal are not of the client, which is
+/// attached to them. It may detach or lose its window, and the container goes on. The same goes for
+/// `--sig-proxy=false`, with which `^C` ends the client alone.
+pub fn runs_apart(args: &[String]) -> bool {
+    crate::cli::parse_run(args)
+        .is_ok_and(|r| r.service["tty"] == true || r.service["x-elfo-sig-proxy"] == false)
+        && matches!(
+            crate::sandbox::image_mode(),
+            crate::sandbox::Mode::AppContainer
+        )
+}
+
+/// Foreground `run` of a container that `runs_apart`.
+pub fn run_attached(args: &[String]) -> i32 {
+    let begin = || {
+        let r = crate::cli::parse_run(args)?;
+        let mut session = Session {
+            name: String::new(),
+            tty: r.service["tty"] == true,
+            input: r.service["stdin_open"] == true,
+            // Docker's `run` sends every signal on, with a terminal too.
+            proxy: r.service["x-elfo-sig-proxy"] != false,
+            keys: detach_keys(&r.detach_keys)?,
+        };
+        if session.tty && session.input && !crate::tty::stdin_is_console() {
+            return Err("the input device is not a TTY".to_string());
         }
-    }
-    i && t
+        session.name = create_from(args)?.0;
+        Ok(session)
+    };
+    let session = match begin() {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    session.start().unwrap_or_else(|e| {
+        fail(&e);
+        c::start_status(&e)
+    })
 }
 
 /// Whether `run`'s arguments are Docker's: options before the image, or an image by name, as in
@@ -369,11 +384,11 @@ pub fn detach_requested(args: &[String]) -> bool {
 
 // ---- start / stop / ... --------------------------------------------------------------------
 
-/// `--sig-proxy` (on by default); `--sig-proxy=false` turns it off.
-fn sig_proxy(args: &[String]) -> bool {
-    !args
-        .iter()
-        .any(|a| a == "--sig-proxy=false" || a == "--sig-proxy=0")
+/// A flag that `--flag` turns on and `--flag=false` off.
+fn is_on(flags: &Flags, name: &str, default: bool) -> bool {
+    (flags.iter().rfind(|(k, _)| k == name)).map_or(default, |(_, v)| {
+        !matches!(v.as_deref(), Some("false" | "0"))
+    })
 }
 
 pub fn start(args: &[String]) -> i32 {
@@ -387,7 +402,7 @@ pub fn start(args: &[String]) -> i32 {
     let input = has(&flags, &["-i", "--interactive"]);
     if input || has(&flags, &["-a", "--attach"]) {
         return match names.as_slice() {
-            [n] => start_attached(n, input, sig_proxy(args)),
+            [n] => start_attached(n, input, val(&flags, &["--detach-keys"]).unwrap_or("")),
             _ => fail("you cannot start and attach multiple containers at once"),
         };
     }
@@ -416,57 +431,270 @@ pub const START_PAUSED: &str = "cannot start a paused container, try unpause ins
 /// What the client says to `attach` to one, and to one that does not run.
 const ATTACH_PAUSED: &str = "You cannot attach to a paused container, unpause it first";
 const ATTACH_STOPPED: &str = "You cannot attach to a stopped container, start it first";
+const ATTACH_RESTARTING: &str =
+    "You cannot attach to a restarting container, wait until it is running";
 
 /// `start -a`/`-i`: the output of the run it starts, and with `-i` the input.
-fn start_attached(n: &str, input: bool, proxy: bool) -> i32 {
-    let name = match target(n) {
-        Ok(n) => n,
+fn start_attached(n: &str, input: bool, keys: &str) -> i32 {
+    let begin = || {
+        let keys = detach_keys(keys)?;
+        let name = target(n)?;
+        let tty = service_doc(&name)["tty"] == true;
+        Ok::<_, String>(Session {
+            tty,
+            input: input && c::takes_input(&name),
+            // With a terminal, what the keys mean is for it to say.
+            proxy: !tty,
+            keys,
+            name,
+        })
+    };
+    let session = match begin() {
+        Ok(s) => s,
         Err(e) => return fail(e),
     };
-    if let Some(p) = c::running(&name) {
-        if status::paused(p) {
-            let why = attach_paused(&name);
-            return fail(format!("Error response from daemon: {why}"));
+    match c::running(&session.name) {
+        Some(p) if status::paused(p) => {
+            let why = attach_paused(&session.name);
+            fail(format!("Error response from daemon: {why}"))
         }
-        return attach_output(&name, proxy, Attached::new(&name, None));
+        Some(p) => session.join(p),
+        None => session.start().unwrap_or_else(fail),
     }
-    let open = c::spec(&name).get("stdin").is_some_and(|v| v == "1");
-    // Opened before the start: with `--rm` the record may be gone before the output is read.
-    let mut attached = Attached::new(&name, None);
-    let stdin = if open {
-        std::process::Stdio::piped()
-    } else {
-        std::process::Stdio::null()
+}
+
+/// The container signals are sent on to.
+static PROXY: Mutex<Option<String>> = Mutex::new(None);
+/// The keys that detach were typed.
+static DETACHED: AtomicBool = AtomicBool::new(false);
+
+/// What happens to the client's window happens to the container, as the signal it would be.
+unsafe extern "system" fn on_client_event(event: u32) -> i32 {
+    // ^C, ^Break, the window closed; the session or Windows ending.
+    let signal = match event {
+        0 => 2,
+        1 => 3,
+        2 => 1,
+        _ => 15,
     };
-    match c::start_with(&name, true, stdin) {
-        Ok(mut child) => {
-            let tty = service_doc(&name)["tty"].as_bool().unwrap_or(false);
-            if tty {
-                let (name, size) = (name.clone(), crate::tty::window_size());
-                resize(&name, size.0.into(), size.1.into());
-                crate::tty::watch_size(size, move |(rows, cols)| {
-                    resize(&name, rows.into(), cols.into());
-                });
+    let name = PROXY.lock().ok().and_then(|n| n.clone());
+    match name {
+        Some(name) => {
+            if let Some(pid) = c::running(&name) {
+                status::signal_id(pid, signal);
+                announce_with(Some(&name), "kill", &[("signal", &signal.to_string())]);
             }
-            // Without `-i` an open input stays open, and nothing is written to it.
-            if input && let Some(mut pipe) = child.stdin.take() {
+        }
+        // The client goes and leaves the container running.
+        None if event <= 1 => {
+            crate::tty::restore_now();
+            std::process::exit(130);
+        }
+        None => {}
+    }
+    // Of a window that was closed, Windows ends the process now.
+    1
+}
+
+/// A client attached to a container: `run -t`, `start -a` and `attach`.
+struct Session {
+    name: String,
+    tty: bool,
+    input: bool,
+    proxy: bool,
+    keys: Vec<u8>,
+}
+
+impl Session {
+    fn wants(&self) -> crate::attach::Wants {
+        crate::attach::Wants {
+            stdin: self.input,
+            stdout: true,
+            stderr: true,
+        }
+    }
+
+    /// Starts the container with this client attached, and stays until it ends or detaches.
+    fn start(&self) -> Result<i32, String> {
+        // Without the sandbox there is no process outside it to attach to.
+        if matches!(crate::sandbox::image_mode(), crate::sandbox::Mode::Disabled) {
+            let mut attached = Attached::new(&self.name, None);
+            attached.child = Some(c::start(&self.name, true)?);
+            return Ok(attach_output(&self.name, self.proxy, attached));
+        }
+        let pipe = crate::attach::pipe_name();
+        let size = match self.tty {
+            true => crate::tty::window_size(),
+            false => (0, 0),
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let connecting = {
+            let (pipe, wants, started) = (pipe.clone(), self.wants(), started.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let last = started.load(SeqCst);
+                    match crate::attach::Attachment::connect(&pipe, wants) {
+                        Ok(a) => return Some(a),
+                        Err(_) if last => return None,
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+            })
+        };
+        let awaited = crate::attach::await_these(&pipe, 1, size);
+        let child = c::start_awaited(&self.name, true, Some(&awaited));
+        started.store(true, SeqCst);
+        let attachment = connecting.join().ok().flatten();
+        let child = child?;
+        let attachment = attachment.ok_or("could not attach to the container")?;
+        if self.tty {
+            self.follow_size(size);
+        }
+        Ok(self.converse(&attachment, None, Some(child)))
+    }
+
+    /// Attaches to the container that runs in `pid`.
+    fn join(&self, pid: u32) -> i32 {
+        let ran = status::get(pid, "run_end");
+        // Between two runs of a restart policy.
+        if status::get(pid, "died").is_some() {
+            return fail(ATTACH_RESTARTING);
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        let attachment = loop {
+            let pipe = status::get(pid, crate::attach::FIELD);
+            // One that runs outside the sandbox has none.
+            if pipe.is_none() && status::is_up(pid) {
+                break None;
+            }
+            match pipe.map(|p| crate::attach::Attachment::connect(&p, self.wants())) {
+                Some(Ok(a)) => break Some(a),
+                _ if Instant::now() > limit || c::running(&self.name) != Some(pid) => break None,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        let Some(attachment) = attachment else {
+            let attached = Attached::new(&self.name, None);
+            return attach_output(&self.name, self.proxy, attached);
+        };
+        announce(Some(&self.name), "attach");
+        if self.tty && crate::tty::stdout_is_console() {
+            // Another size first, so that a program that was there already draws its screen again.
+            let (rows, cols) = crate::tty::window_size();
+            resize(&self.name, u64::from(rows) + 1, u64::from(cols) + 1);
+            let name = self.name.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                resize(&name, rows.into(), cols.into());
+            });
+            self.follow_size((rows, cols));
+        }
+        self.converse(&attachment, ran, None)
+    }
+
+    fn follow_size(&self, size: (u16, u16)) {
+        let name = self.name.clone();
+        crate::tty::watch_size(size, move |(rows, cols)| {
+            resize(&name, rows.into(), cols.into());
+        });
+    }
+
+    /// Shows the output and sends the input until the container ends or the client detaches.
+    /// `ran`: the restart policy's runs that were over before.
+    fn converse(
+        &self,
+        to: &crate::attach::Attachment,
+        ran: Option<String>,
+        child: Option<std::process::Child>,
+    ) -> i32 {
+        if self.proxy {
+            *PROXY.lock().expect("proxy mutex poisoned") = Some(self.name.clone());
+        }
+        // SAFETY: a function with the signature of a console handler. The first call undoes what a
+        // shell that starts a program in the background may have set: `^C` counts here all the same.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_client_event), 1);
+        }
+        if self.tty {
+            crate::tty::grab_console(self.input);
+        }
+        if self.input {
+            let (to, tty) = (to.clone(), self.tty);
+            let mut escape = crate::attach::Escape::new(self.keys.clone());
+            std::thread::spawn(move || {
                 if tty {
-                    crate::tty::grab_console(true);
-                    std::thread::spawn(move || {
-                        crate::tty::read_keyboard(|keys| pipe.write_all(keys).is_ok());
+                    crate::tty::read_keyboard(|keys| {
+                        let (typed, detach) = escape.pass(keys);
+                        let taken = typed.is_empty() || to.type_in(&typed);
+                        if detach {
+                            DETACHED.store(true, SeqCst);
+                            to.leave();
+                        }
+                        taken && !detach
                     });
                 } else {
-                    std::thread::spawn(move || {
-                        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut pipe);
-                    });
+                    let mut buf = vec![0u8; 64 << 10];
+                    let mut from = std::io::stdin().lock();
+                    while let Ok(n @ 1..) = from.read(&mut buf)
+                        && to.type_in(&buf[..n])
+                    {}
                 }
-            }
-            attached.child = Some(child);
-            let code = attach_output(&name, proxy, attached);
-            crate::tty::restore();
-            code
+                if !DETACHED.load(SeqCst) {
+                    to.end_input();
+                }
+            });
         }
-        Err(e) => fail(e),
+        let mut shown = true;
+        let code = to.follow(|stream, data| {
+            shown = if stream == crate::attach::STDERR {
+                let mut e = std::io::stderr().lock();
+                e.write_all(data).and_then(|()| e.flush()).is_ok()
+            } else {
+                let mut o = std::io::stdout().lock();
+                o.write_all(data).and_then(|()| o.flush()).is_ok()
+            };
+            shown
+        });
+        let code = if DETACHED.load(SeqCst) {
+            announce(Some(&self.name), "detach");
+            0
+        } else if !shown {
+            // Nobody reads it any more: the client goes, as Docker's.
+            to.leave();
+            1
+        } else {
+            self.ended(code, ran.as_deref(), child)
+        };
+        crate::tty::restore();
+        code
+    }
+
+    /// Waits until the run is over for everybody (its record written, with `--rm` removed) and
+    /// says how it ended: `code`, or without one what the record or the process says.
+    fn ended(
+        &self,
+        code: Option<i32>,
+        ran: Option<&str>,
+        child: Option<std::process::Child>,
+    ) -> i32 {
+        let limit = code.map(|_| Instant::now() + Duration::from_secs(15));
+        let mut recorded = None;
+        while let Some(pid) = c::running(&self.name) {
+            let end = status::get(pid, "run_end").filter(|e| Some(e.as_str()) != ran);
+            if let Some(end) = end {
+                recorded = end.rsplit(' ').next().and_then(|c| c.parse().ok());
+                break;
+            }
+            if limit.is_some_and(|l| Instant::now() > l) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        code.or(recorded)
+            .or_else(|| c::read(&self.name).get("exit").and_then(|e| e.parse().ok()))
+            .or_else(|| child?.wait().ok()?.code())
+            .unwrap_or(137)
     }
 }
 
@@ -2087,7 +2315,7 @@ pub fn split_leading(args: &[String], with_value: &[&str]) -> (Flags, Vec<String
                 }
             }
         } else {
-            flags.push((k, None));
+            flags.push((k, inline));
         }
     }
     (flags, args[i..].to_vec())
@@ -2126,7 +2354,7 @@ impl Pending {
 
     pub fn clean(&self) {
         for e in [
-            "out", "err", "exit", "in", "ineof", "size", "req", "run", "tmp",
+            "out", "err", "exit", "in", "ineof", "size", "req", "run", "tmp", LEFT_MARK,
         ] {
             let _ = std::fs::remove_file(self.path(e));
         }
@@ -2221,6 +2449,10 @@ fn finish(p: &Pending, capture: bool) -> (i32, Vec<u8>) {
             drain(&mut kept);
             break p.code().unwrap_or(137);
         }
+        if DETACHED.load(SeqCst) {
+            // The container clears up after the command.
+            return (0, kept);
+        }
         if interrupted() {
             break 130;
         }
@@ -2311,6 +2543,10 @@ pub fn exec(args: &[String]) -> i32 {
             exec_paused(&name)
         ));
     }
+    let keys = match detach_keys(val(&flags, &["--detach-keys"]).unwrap_or("")) {
+        Ok(k) => k,
+        Err(e) => return fail(e),
+    };
     let detach = has(&flags, &["-d", "--detach"]);
     // `-i`: the input is streamed while the command runs (see `feed_stdin`).
     let interactive = has(&flags, &["-i", "--interactive"]) && !detach;
@@ -2348,7 +2584,13 @@ pub fn exec(args: &[String]) -> i32 {
     if tty && interactive {
         crate::tty::grab_console(true);
         let base = p.path("in");
-        std::thread::spawn(move || feed_terminal(&base));
+        // The command goes on without this window, or without its client.
+        *LEFT.lock().expect("exec mutex poisoned") = Some(p.path(LEFT_MARK));
+        // SAFETY: a function with the signature of a console handler.
+        unsafe {
+            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_exec_event), 1);
+        }
+        std::thread::spawn(move || feed_terminal(&base, keys));
     } else if interactive {
         let base = p.path("in");
         std::thread::spawn(move || feed_stdin(&base));
@@ -2358,10 +2600,35 @@ pub fn exec(args: &[String]) -> i32 {
     code
 }
 
+/// The file that tells the container that the client of an `exec` left it running.
+pub const LEFT_MARK: &str = "left";
+static LEFT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+unsafe extern "system" fn on_exec_event(event: u32) -> i32 {
+    if event >= 2
+        && let Ok(mark) = LEFT.lock()
+        && let Some(mark) = mark.as_ref()
+    {
+        let _ = std::fs::write(mark, b"");
+        return 1;
+    }
+    // The next handler's.
+    0
+}
+
 /// `exec -it`: the keys of this console, for the terminal in the container.
-fn feed_terminal(file: &std::path::Path) {
+fn feed_terminal(file: &std::path::Path, keys: Vec<u8>) {
+    let mut escape = crate::attach::Escape::new(keys);
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(file) {
-        crate::tty::read_keyboard(|keys| f.write_all(keys).is_ok());
+        crate::tty::read_keyboard(|keys| {
+            let (typed, detach) = escape.pass(keys);
+            let taken = f.write_all(&typed).is_ok();
+            if detach {
+                let _ = std::fs::write(file.with_extension(LEFT_MARK), b"");
+                DETACHED.store(true, SeqCst);
+            }
+            taken && !detach
+        });
     }
 }
 
@@ -2638,7 +2905,7 @@ pub fn cp(args: &[String]) -> i32 {
     }
 }
 
-/// `docker attach`: the output of the container until it ends (there is no terminal to attach to).
+/// `docker attach`: the output of the container until it ends, and its input.
 pub fn attach(args: &[String]) -> i32 {
     let (flags, names) = split_flags(args, &["--detach-keys"]);
     if let Err(e) = unknown(&flags, &["--no-stdin", "--sig-proxy", "--detach-keys"]) {
@@ -2647,15 +2914,37 @@ pub fn attach(args: &[String]) -> i32 {
     let [name] = names.as_slice() else {
         return fail("attach needs a container");
     };
-    let name = match target(name) {
-        Ok(n) => n,
+    let begin = || {
+        let keys = detach_keys(val(&flags, &["--detach-keys"]).unwrap_or(""))?;
+        Ok::<_, String>((keys, target(name)?))
+    };
+    let (keys, name) = match begin() {
+        Ok(b) => b,
         Err(e) => return fail(e),
     };
-    match c::running(&name) {
-        Some(p) if status::paused(p) => fail(ATTACH_PAUSED),
-        Some(_) => attach_output(&name, sig_proxy(args), Attached::new(&name, None)),
-        None => fail(ATTACH_STOPPED),
+    let pid = match c::running(&name) {
+        Some(p) if status::paused(p) => return fail(ATTACH_PAUSED),
+        Some(p) => p,
+        None => return fail(ATTACH_STOPPED),
+    };
+    let tty = service_doc(&name)["tty"] == true;
+    let input = !is_on(&flags, "--no-stdin", false) && c::takes_input(&name);
+    // `ELFO_TTY=1`: the caller is the terminal, over pipes.
+    let piped = std::env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
+    if tty && input && !piped && !crate::tty::stdin_is_console() {
+        return fail(
+            "cannot attach stdin to a TTY-enabled container because stdin is not a terminal",
+        );
     }
+    let proxy = is_on(&flags, "--sig-proxy", true) && !tty;
+    Session {
+        name,
+        tty,
+        input,
+        proxy,
+        keys,
+    }
+    .join(pid)
 }
 
 /// The volumes of a container, as the entries of a service's `volumes` (for `volumes_from`).

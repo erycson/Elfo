@@ -20,6 +20,8 @@ pub struct Request {
     pub pull: String,
     /// `--cidfile`.
     pub cidfile: String,
+    /// `--detach-keys`.
+    pub detach_keys: String,
 }
 
 fn absolute(p: &str) -> String {
@@ -129,6 +131,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
     let mut name = String::new();
     let (mut detach, mut rm) = (false, false);
     let (mut pull, mut cidfile) = (String::from("missing"), String::new());
+    let mut detach_keys = String::new();
     let mut log_driver = String::new();
     let mut log_opts = Map::new();
     let mut networks: Vec<String> = Vec::new();
@@ -498,7 +501,10 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 log_opts.insert(k.to_string(), json!(v));
             }
             "--cidfile" => cidfile = value(&mut inline)?,
-            "--detach-keys" => crate::engine::check_detach_keys(&value(&mut inline)?)?,
+            "--detach-keys" => {
+                detach_keys = value(&mut inline)?;
+                crate::engine::detach_keys(&detach_keys)?;
+            }
             "--volumes-from-ignored" => {
                 value(&mut inline)?;
             }
@@ -572,6 +578,7 @@ user specified IP address is supported on user defined networks only"
         aliases,
         pull,
         cidfile,
+        detach_keys,
     })
 }
 

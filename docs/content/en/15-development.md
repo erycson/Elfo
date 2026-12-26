@@ -43,6 +43,7 @@ One line per module in `src\`.
 | `afd` | Waiting on sockets through NTDLL's AFD poll |
 | `alu` | x86 integer operations with flags, for `fs`-prefixed emulation |
 | `api`, `api/*` | Docker Engine API server |
+| `attach` | The clients of a container's input and output: `attach`, `run -t`, `start -a` and the API |
 | `build_cache` | Results of `RUN` by content key, BuildKit's cache keys and records, `--cache-to`/`--cache-from` stores and pruning |
 | `builder` | `docker build` options, contexts and outputs |
 | `caps` | Linux capabilities of the container |

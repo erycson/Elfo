@@ -49,6 +49,7 @@ El cargador define estas variables para sus propios procesos hijos. No las defin
 | `ELFO_SERVICE`, `ELFO_PROJECT` | Servicio y proyecto de Compose |
 | `ELFO_SUPERVISED` | Marca una ejecución bajo el supervisor de reinicio |
 | `ELFO_TEE_LOG` | Hace que una ejecución en primer plano copie su salida al log del contenedor |
+| `ELFO_ATTACH` | Pipe, número de clientes que esperar y tamaño de la ventana de un contenedor cuya salida se sigue desde el primer byte |
 | `ELFO_LIMIT_CPU_RATE`, `ELFO_LIMIT_CPU_WEIGHT`, `ELFO_LIMIT_CPUSET`, `ELFO_CGROUP` | Límites de CPU y de memoria tomados del manifiesto |
 | `ELFO_OOM_WAKE` | Handle del evento que despierta al OOM killer |
 | `ELFO_TEE_ROTATE`, `ELFO_TEE_QUIET` | Rotación del log; salida solo al log (contenedor desacoplado) |
