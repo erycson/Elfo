@@ -23,9 +23,12 @@ impl Rig {
         std::fs::create_dir_all(&ctx).expect("create the folder");
         std::fs::create_dir_all(root.join("bind")).expect("create the folder");
         std::fs::copy(fixture("musl/filerace"), ctx.join("filerace")).expect("copy");
+        for name in ["one", "two"] {
+            std::fs::write(ctx.join(name), [b'i'; 100_000]).expect("write");
+        }
         std::fs::write(
             ctx.join("Dockerfile"),
-            "FROM scratch\nCOPY filerace /filerace\nENTRYPOINT [\"/filerace\"]\n",
+            "FROM scratch\nCOPY filerace one two /\nENTRYPOINT [\"/filerace\"]\n",
         )
         .expect("write");
         let rig = Rig { root };
@@ -112,6 +115,12 @@ fn in_memory() {
     rig.race(&["-v", "mem:/m"], "/m/r");
     let gone = rig.elfo(&["rm", "-f", "holder"]);
     assert!(gone.status.success(), "{}", describe(&gone));
+}
+
+#[test]
+fn a_file_of_the_image_changes_after_it_was_mapped() {
+    let rig = Rig::new("mapped");
+    rig.run(&[], &["mapped", "/one", "/two"]);
 }
 
 #[test]

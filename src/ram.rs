@@ -229,8 +229,8 @@ struct Node {
     /// A descriptor of it went to another container, and the file is now guarded by the lock
     /// of the bus too.
     crossed: u32,
-    /// Where the content is while nothing changed or mapped it: in the image, mapped read-only at
-    /// the same address in every process of the tree. 0 = in the segments. `len` bytes long.
+    /// Where the content is while nothing changed it: in the image, mapped read-only at the same
+    /// address in every process of the tree. 0 = in the segments. `len` bytes long.
     image: u64,
     /// The file on an NFS server this is (see [`crate::nfs::client`]); 0 = none.
     remote: u64,
@@ -254,8 +254,10 @@ const _: () = assert!(size_of::<Node>() <= 256);
 const UNNAMED: u32 = 1 << 31;
 /// The same: see [`RamNode::define_cached`].
 const CACHED: u32 = 1 << 30;
+/// The same: the segments have what the image has, for the mappings that change neither.
+const COPIED: u32 = 1 << 29;
 /// What is kept with the seals and is not one.
-const MARKS: u32 = UNNAMED | CACHED;
+const MARKS: u32 = UNNAMED | CACHED | COPIED;
 const SEAL_SEAL: u32 = 1;
 const SEAL_SHRINK: u32 = 2;
 const SEAL_GROW: u32 = 4;
@@ -1673,9 +1675,17 @@ impl RamNode {
         }
     }
 
-    /// Copies the content still in the image into the file's own memory, to change or map it.
+    /// Leaves the content only in the file's own memory, to be changed.
     fn own(n: &mut Node, l: &mut Vec<Option<Local>>) -> Result<(), i64> {
-        if n.image == 0 {
+        Self::copy(n, l)?;
+        n.image = 0;
+        n.seals &= !COPIED;
+        Ok(())
+    }
+
+    /// Copies the content still in the image into the file's own memory, to map it.
+    fn copy(n: &mut Node, l: &mut Vec<Option<Local>>) -> Result<(), i64> {
+        if n.image == 0 || n.seals & COPIED != 0 {
             return Ok(());
         }
         // SAFETY: `set_image` got a slice of this length that lasts as long as the process.
@@ -1687,7 +1697,7 @@ impl RamNode {
         unsafe {
             windows_sys::Win32::System::Memory::VirtualUnlock(data.as_ptr().cast(), data.len())
         };
-        n.image = 0;
+        n.seals |= COPIED;
         Ok(())
     }
 
@@ -1740,6 +1750,7 @@ impl RamNode {
             }
             if new_len == 0 {
                 n.image = 0;
+                n.seals &= !COPIED;
             } else if new_len != n.len {
                 Self::own(n, l)?;
             }
@@ -1816,8 +1827,14 @@ impl RamNode {
     }
 
     /// Section and offset that show the file from `off` (a page multiple), and how many
-    /// bytes of address follow in it. `None`: beyond the end of the file.
-    pub fn span(self: &Arc<Self>, off: u64) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
+    /// bytes of address follow in it. `None`: beyond the end of the file. `writes`: what is written
+    /// there goes to the file. Otherwise the image goes on being its content, which costs far less
+    /// to read than a segment that has to be opened.
+    pub fn span(
+        self: &Arc<Self>,
+        off: u64,
+        writes: bool,
+    ) -> Result<Option<(Arc<Section>, u64, u64)>, i64> {
         if self.remote() != 0 {
             // The pages of the rest of this segment come from the server.
             let step = self.with(|n, _| n.step);
@@ -1830,7 +1847,11 @@ impl RamNode {
             if off >= n.len {
                 return Ok(None);
             }
-            Self::own(n, l)?;
+            if writes {
+                Self::own(n, l)?;
+            } else {
+                Self::copy(n, l)?;
+            }
             let (i, inside) = (off / n.step, off % n.step);
             Self::reach(n, i)?;
             let used = (n.len - i * n.step).min(n.step).next_multiple_of(PAGE);

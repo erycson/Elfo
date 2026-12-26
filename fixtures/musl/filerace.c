@@ -5,6 +5,7 @@
 //        filerace check DIR CONTAINERS PROCESSES THREADS ROUNDS
 //        filerace all DIR 1 0 PROCESSES THREADS ROUNDS   the three, in one container
 //        filerace gate DIR                               who may go through a folder, as it changes
+//        filerace mapped FILE FILE                       files of the image, mapped and then changed
 //        filerace hold                                   waits to be killed
 // `run` prints how many times its workers won each name; those of all the containers add up to
 // ROUNDS. `bad` counts what no Linux file system does; stderr says what it was.
@@ -124,6 +125,11 @@ static void *worker(void *arg) {
         snprintf(record, sizeof record, "%04d %09d\n", w->me, k);
         if (write(log, record, RECORD - 1) != RECORD - 1) bad("append");
 
+        // The first bytes of a file, written by all at once, each to its place.
+        if ((fd = open(at(a, "fresh", k), O_CREAT | O_WRONLY, 0644)) < 0) bad("open of fresh %d", k);
+        if (pwrite(fd, &w->me, sizeof w->me, w->me * sizeof w->me) != sizeof w->me) bad("fresh %d", k);
+        close(fd);
+
         // The position moves on for one at a time, and pread does not move it.
         int i;
         if (read(w->shared, &i, sizeof i) == sizeof i) {
@@ -188,7 +194,7 @@ static int run(void) {
 }
 
 static int check(void) {
-    char a[300], line[RECORD];
+    char a[300], b[300], line[RECORD];
     struct stat s;
     int workers = containers * processes * threads, records = 0, *next = calloc(workers, sizeof(int));
     sprintf(a, "%s/target", dir);
@@ -202,7 +208,14 @@ static int check(void) {
     sprintf(a, "%s/current", dir);
     whole(a);
     sprintf(a, "%s/log", dir);
-    int fd = open(a, O_RDONLY);
+    int fd;
+    for (int k = 0, i; k < rounds; k++) {
+        if ((fd = open(at(b, "fresh", k), O_RDONLY)) < 0) bad("fresh %d is not there", k);
+        for (int w = 0; w < workers; w++)
+            if (read(fd, &i, sizeof i) != sizeof i || i != w) bad("fresh %d lacks what %d wrote", k, w);
+        close(fd);
+    }
+    fd = open(a, O_RDONLY);
     while (read(fd, line, RECORD - 1) == RECORD - 1) {
         int w, k;
         line[RECORD - 1] = 0;
@@ -280,6 +293,57 @@ static void gate(void) {
     waitpid(child, NULL, 0);
 }
 
+// What the file has at `at`, for this process, for another and by a mapping made now.
+static void has(int fd, int at, char c, const char *what) {
+    char got = 0;
+    int st;
+    if (pread(fd, &got, 1, at) != 1 || got != c) bad("%s: read %d", what, got);
+    if (!fork()) _exit(pread(fd, &got, 1, at) != 1 || got != c);
+    if (wait(&st) < 0 || st) bad("%s: read by another", what);
+    char *m = mmap(NULL, at + 1, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (m == MAP_FAILED || m[at] != c) bad("%s: mapped", what);
+    munmap(m, at + 1);
+}
+
+// A file of the image, all of 'i', that is mapped and then changed in each way there is.
+static void mapped(const char *path) {
+    struct stat s;
+    int fd = open(path, O_RDWR), far = 9000;
+    if (fd < 0 || fstat(fd, &s)) return bad("the file");
+    char *own = mmap(NULL, s.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    char *view = mmap(NULL, s.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    if (own == MAP_FAILED || view == MAP_FAILED) return bad("mmap");
+    has(fd, far, 'i', "mapped");
+    own[0] = 'p';
+    has(fd, 0, 'i', "written in private");
+    if (pwrite(fd, "w", 1, far) != 1) bad("pwrite");
+    has(fd, far, 'w', "written");
+    if (view[far] != 'w' || view[0] != 'i' || own[0] != 'p') bad("the views of what was written");
+    munmap(own, s.st_size);
+    if (mprotect(view, s.st_size, PROT_READ | PROT_WRITE)) bad("mprotect");
+    view[1] = 'v';
+    has(fd, 1, 'v', "written by the mapping");
+    if (ftruncate(fd, 0) || ftruncate(fd, s.st_size)) bad("ftruncate");
+    has(fd, far, 0, "cut and grown");
+    if (view[1]) bad("the view of what was cut");
+    close(fd);
+}
+
+// The same with a mapping that may write from the start of it, and with a cut.
+static void mapped_to_write(const char *path) {
+    int fd = open(path, O_RDWR);
+    char *own = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (fd < 0 || own == MAP_FAILED || own[5] != 'i') return bad("mmap");
+    char *view = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED) return bad("mmap to write");
+    view[5] = 'v';
+    has(fd, 5, 'v', "written by a mapping");
+    if (ftruncate(fd, 100) || ftruncate(fd, 10000)) bad("ftruncate");
+    has(fd, 5, 'v', "before the cut");
+    has(fd, 200, 0, "after the cut");
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "hold")) return pause();
     all = mmap(NULL, sizeof *all, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -287,6 +351,7 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc && i < 8; i++) n[i - 3] = atoi(argv[i]);
     dir = argv[2];
     if (argc == 3 && !strcmp(argv[1], "gate")) gate();
+    else if (argc == 4 && !strcmp(argv[1], "mapped")) mapped(argv[2]), mapped_to_write(argv[3]);
     else if (argc == 4 && !strcmp(argv[1], "make")) rounds = n[0], make();
     else if (argc == 8) {
         int whole = !strcmp(argv[1], "all");

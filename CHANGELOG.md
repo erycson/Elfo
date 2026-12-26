@@ -22,6 +22,10 @@ All notable changes to this project are written here. The format follows
   a file, when the buffer can already be used. With four threads that map files of a volume beside
   four that read them, the readers went from 8,400 to 12,500 files per second, and `fstat` beside
   seven other mapping threads from 170 us to 8.
+- A file of the image goes on being read from the image after a program maps it without writing to it, and what
+  a program writes in memory is opened before the lock all the processes of the container share, which who waits
+  for no longer sleeps at once. 16 processes that open, read and close files mapped before went from 16,542
+  files per second to 86,503, files they wrote from 16,574 to 40,241, and writing files anew from 7,943 to 13,703.
 
 ### Added
 

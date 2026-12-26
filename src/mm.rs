@@ -111,7 +111,8 @@ fn size(f: &File) -> u64 {
 
 impl Origin {
     /// What the file has at `off` (a page multiple), up to `max` bytes. `None`: beyond the end.
-    fn span(&self, off: u64, max: u64) -> Result<Option<Span>, i64> {
+    /// `writes`: the program may write to the file there.
+    fn span(&self, off: u64, max: u64, writes: bool) -> Result<Option<Span>, i64> {
         match self {
             Origin::Disk { f, sec, prot } => {
                 let size = size(f);
@@ -136,7 +137,7 @@ impl Origin {
                     visible,
                 }))
             }
-            Origin::Ram(node) => Ok(node.span(off)?.map(|(sec, sec_off, n)| Span {
+            Origin::Ram(node) => Ok(node.span(off, writes)?.map(|(sec, sec_off, n)| Span {
                 sec,
                 sec_off,
                 len: n.min(max),
@@ -1712,7 +1713,7 @@ fn update(st: &mut State, a: u64, b: u64) -> Result<(), i64> {
             let mut x = i;
             while x < f {
                 let off = m.off + (x - k);
-                let Some(t) = m.origin.span(off, f - x)? else {
+                let Some(t) = m.origin.span(off, f - x, m.shared && m.write)? else {
                     break;
                 };
                 let n = t.len;
