@@ -124,6 +124,11 @@ fn main() {
     end_on_a_fault();
     cpusets::keep_windows_free();
     api::remember_environment();
+    // Also in the process outside the sandbox, which opens files for the one inside and has the
+    // OOM killer.
+    if let Some(how) = env::var_os("LOADER_TRACE") {
+        trace::enable(&how);
+    }
     if env::args().nth(1).as_deref() == Some(audio::midi::HUB) {
         audio::midi::hub();
         return;
@@ -234,12 +239,8 @@ fn main() {
             eprintln!("[loader] warning: {a}");
         }
     }
-    // Also in the process outside the sandbox, which opens files for the one inside.
-    if let Some(how) = env::var_os("LOADER_TRACE") {
-        trace::enable(&how);
-        if trace::enabled() {
-            hostinfo::tell();
-        }
+    if trace::enabled() {
+        hostinfo::tell();
     }
     if sandbox::request() {
         match sandbox::run_child() {
