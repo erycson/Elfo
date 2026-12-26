@@ -1337,7 +1337,7 @@ fn containers_are_less_privileged_unless_compat() {
                 "/bin/busybox",
                 "sh",
                 "-c",
-                "(echo hi | /bin/busybox nc -l -p 7000) & /bin/busybox sleep 1; /bin/busybox nc 127.0.0.1 7000 </dev/null",
+                "(echo hi | /bin/busybox nc -l -p 7000) & for i in 1 2 3 4 5 6 7 8 9; do /bin/busybox sleep 1; /bin/busybox nc 127.0.0.1 7000 </dev/null && break; done",
             ],
         );
         assert!(text(&o).contains("hi"), "{name}: {}", describe(&o));

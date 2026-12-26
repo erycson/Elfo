@@ -43,7 +43,9 @@ fn fails(home: &Path, args: &[&str]) -> String {
 }
 
 fn image(home: &Path, tag: &str) {
-    let ctx = folder(&format!("ctx-{}", tag.replace(':', "-")));
+    // Tests run at once, some with the same tag.
+    let test = home.file_name().and_then(|n| n.to_str()).expect("utf8");
+    let ctx = folder(&format!("ctx-{test}-{}", tag.replace(':', "-")));
     // Another test may be reading the same file: retry the copy.
     let mut tries = 0;
     while let Err(e) = std::fs::copy(fixture("alpine/busybox"), ctx.join("busybox")) {
