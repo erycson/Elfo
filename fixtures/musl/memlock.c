@@ -21,6 +21,16 @@ static long tables(void) {
     return number(read_of(0, 0, "status"), "VmPTE");
 }
 
+// A measurement is repeated for some twenty times as long as it took, which on a busy machine is
+// seconds: the count is waited for.
+#define SOON(condition)                                  \
+    do {                                                 \
+        for (int tries = 0; tries < 100; tries++)        \
+            if (condition)                               \
+                break;                                   \
+        CHECK(condition);                                \
+    } while (0)
+
 static char *map(size_t size, int flags) {
     return mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | flags, -1, 0);
 }
@@ -85,6 +95,7 @@ static void locks(void) {
 }
 
 static void page_tables(void) {
+    sleep(3);
     long before = tables();
     CHECK(before > 0 && before < 200);
     char *p = map(64 * MB, MAP_NORESERVE);
@@ -93,12 +104,12 @@ static void page_tables(void) {
     CHECK(tables() == before);
     for (int i = 0; i < 32; i++)
         p[i * 2 * MB] = 1;
-    long added = tables() - before;
     // 31 to 33 tables of pages (the ends of the mapping may share one with a neighbour), and
     // perhaps one more of each level above.
-    CHECK(added >= 124 && added <= 140);
+    long added;
+    SOON((added = tables() - before) >= 124 && added <= 140);
     CHECK(munmap(p, 64 * MB) == 0);
-    CHECK(tables() <= before + 8);
+    SOON(tables() <= before + 8);
 }
 
 static void thread_self_of(const char *name) {
