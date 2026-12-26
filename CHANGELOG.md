@@ -11,13 +11,13 @@ All notable changes to this project are written here. The format follows
 - The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
 - The threads of one process no longer wait for each other to open, read, write, look up and close files: only
   the table of descriptors is locked, not the way to the disk. 8 threads reading the files of a named volume went
-  from 4,115 files per second to 20,067, and 16 from 3,512 to 26,642.
+  from 3,960 files per second to 18,361, and 16 from 4,008 to 20,589.
 - Finding a file in a container's memory asks for the lock of all its processes once per path, and no longer
-  once or twice per folder. 8 threads that open, read and close the files of the root went from about 39,500 to
-  78,000 files per second, and 16 processes of a user that is not root from 22,800 to 44,000.
+  once or twice per folder. 8 threads that open, read and close the files of the root went from 21,407 to
+  74,967 files per second, and 16 processes of a user that is not root from 28,445 to 49,039.
 - A user that is not root opens the files of a named volume without asking Windows again about each folder on the
   way: a folder it went through is looked at again only after a mode or an owner was given or a folder renamed. An
-  open went from 199 us to 132, and 16 processes from 18,600 files per second to 38,500.
+  open went from 204 us to 135, and 16 processes from 10,919 files per second to 32,191.
 - A call that is given a buffer no longer waits for another thread of the program that is mapping
   a file, when the buffer can already be used. With four threads that map files of a volume beside
   four that read them, the readers went from 8,400 to 12,500 files per second, and `fstat` beside
