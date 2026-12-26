@@ -71,6 +71,9 @@ pub fn writev(fd: u64, iov: u64, cnt: u64) -> i64 {
     if let Some(v) = super::fs::joined(iov, cnt) {
         return write_bytes(fd, &super::network::join(&v));
     }
+    if let Some(r) = super::fs::claimed(fd, iov, cnt, true) {
+        return r;
+    }
     let mut total = 0i64;
     for i in 0..cnt {
         // SAFETY: the guest's iov array has iovcnt entries of 16 bytes.

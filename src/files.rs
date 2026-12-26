@@ -36,7 +36,7 @@ use crate::hostfs::{Open as OpenOptions, Way};
 use crate::maps::Behind;
 use crate::procfs;
 pub use crate::ram::RamEntry;
-use crate::ram::{Cursor, RamNode, Space};
+use crate::ram::{Cursor, RamNode, Space, common};
 use crate::sys::errno::ENXIO;
 use crate::sys::errno::*;
 use crate::{bell, signals, threads};
@@ -123,7 +123,15 @@ pub struct Opened {
     /// Whose turn it is to use the position, which the duplicates share. Windows moves it even in
     /// a read or a write at a given place, which then has to put it back. Taken last of all locks.
     turn: Arc<Mutex<()>>,
+    /// The same between the processes that have the description.
+    id: u64,
 }
+
+/// The turn, among the threads of this process and then among the processes.
+struct OpenedTurn<'a>(
+    common::PositionTurn,
+    #[allow(dead_code)] std::sync::MutexGuard<'a, ()>,
+);
 
 impl std::ops::Deref for Opened {
     type Target = File;
@@ -135,9 +143,15 @@ impl std::ops::Deref for Opened {
 
 impl Opened {
     fn new(f: File) -> Arc<Opened> {
+        Opened::received(f, common::position_id())
+    }
+
+    /// The handle of the description that other processes know as `id`.
+    fn received(f: File, id: u64) -> Arc<Opened> {
         Arc::new(Opened {
             f,
             turn: Arc::default(),
+            id,
         })
     }
 
@@ -146,30 +160,51 @@ impl Opened {
         Ok(Arc::new(Opened {
             f: self.f.try_clone()?,
             turn: Arc::clone(&self.turn),
+            id: self.id,
         }))
     }
 
-    fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().expect("position mutex poisoned")
+    fn turn(&self) -> io::Result<OpenedTurn<'_>> {
+        let own = self.turn.lock().expect("position mutex poisoned");
+        let turn = common::position_turn(self.id);
+        if let Some(back) = turn.lost() {
+            (&self.f).seek(SeekFrom::Start(back))?;
+            turn.is_back();
+        }
+        Ok(OpenedTurn(turn, own))
+    }
+
+    /// Moves the position past `len` bytes that are read or written at the place this gives. With
+    /// `inside`, no further than the end of the file.
+    fn claim(&self, len: u64, inside: bool) -> io::Result<u64> {
+        let _turn = self.turn()?;
+        let mut file = &self.f;
+        let at = file.stream_position()?;
+        let mut end = at.saturating_add(len);
+        if inside {
+            end = end.min(file.metadata()?.len()).max(at);
+        }
+        file.seek(SeekFrom::Start(end))?;
+        Ok(at)
     }
 
     fn position(&self) -> io::Result<u64> {
-        let _turn = self.turn();
+        let _turn = self.turn()?;
         (&self.f).stream_position()
     }
 
     fn seek(&self, to: SeekFrom) -> io::Result<u64> {
-        let _turn = self.turn();
+        let _turn = self.turn()?;
         (&self.f).seek(to)
     }
 
     fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let _turn = self.turn();
+        let _turn = self.turn()?;
         (&self.f).read(buf)
     }
 
     fn write(&self, data: &[u8]) -> io::Result<usize> {
-        let _turn = self.turn();
+        let _turn = self.turn()?;
         (&self.f).write(data)
     }
 
@@ -183,12 +218,14 @@ impl Opened {
 
     /// Runs `f`, which moves the position, and puts it back.
     fn in_place(&self, f: impl FnOnce(&File) -> io::Result<usize>) -> io::Result<usize> {
-        let _turn = self.turn();
+        let turn = self.turn()?;
         let mut file = &self.f;
         let before = file.stream_position()?;
-        let n = f(file)?;
+        turn.0.leaves(before);
+        let n = f(file);
         file.seek(SeekFrom::Start(before))?;
-        Ok(n)
+        turn.0.is_back();
+        n
     }
 }
 
@@ -1152,6 +1189,33 @@ impl Held {
         }
     }
 
+    /// See [`claim`].
+    fn claim(&self, len: u64, write: bool) -> Result<Option<u64>, i64> {
+        if !(if write { self.writable } else { self.readable }) {
+            return Err(-EBADF);
+        }
+        if write && self.append {
+            return Ok(None);
+        }
+        match &self.what {
+            Regular::Disk(f) => {
+                cache_drain(&self.name)?;
+                f.claim(len, !write).map_err(|e| io_errno(&e))
+            }
+            Regular::Ram(node, pos) => {
+                node.prepare(0, write);
+                let mut p = pos.lock().expect("no error");
+                let at = *p;
+                *p = at.saturating_add(len);
+                if !write {
+                    *p = (*p).min(node.size()).max(at);
+                }
+                Ok(at)
+            }
+        }
+        .map(Some)
+    }
+
     /// What a mapping of it maps.
     fn source(&self, shared: bool, writable: bool) -> Result<MapSrc, i64> {
         if !self.readable || (shared && writable && !self.writable) {
@@ -1437,13 +1501,18 @@ fn cache_of(guest: &str) -> Option<(&'static Arc<cache::Cache>, PathBuf)> {
 
 /// Writes through the volume's cache, if the file is on one. `None`: writes directly.
 fn write_in_cache(
-    f: &File,
+    f: &Opened,
     guest: &str,
     append: bool,
     off: Option<u64>,
     data: &[u8],
 ) -> Option<io::Result<usize>> {
     let (c, host) = cache_of(guest)?;
+    // It moves the position, in two steps.
+    let _turn = match (!append && off.is_none()).then(|| f.turn()) {
+        Some(Err(e)) => return Some(Err(e)),
+        turn => turn,
+    };
     c.write(&host, f, append, off, data).transpose()
 }
 
@@ -4854,6 +4923,18 @@ pub fn discardable(out_fd: u64, in_fd: u64) -> Option<u64> {
     }
     let st = fstat(in_fd).ok()?;
     (st.mode & S_IFMT == S_IFREG).then_some(st.size)
+}
+
+/// Moves the position of `fd` past `len` bytes that the caller then reads or writes at the place
+/// this gives, in as many steps as it likes: nobody else gets the same ones. None for what has no
+/// such place: what is not a regular file, and a write that goes to the end.
+pub fn claim(fd: u64, len: u64, write: bool) -> Result<Option<u64>, i64> {
+    on_file(fd, |h| h.claim(len, write)).unwrap_or(Ok(None))
+}
+
+/// Whether `fd` is a regular file whose writes go to the end.
+pub fn appends(fd: u64) -> bool {
+    on_file(fd, |h| h.append) == Some(true)
 }
 
 pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {

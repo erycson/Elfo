@@ -114,6 +114,30 @@ const JOINED: u64 = 32 << 10;
 /// that does not wait for more once it has something. None for what goes block by block: a single
 /// block, one that is not there, or too much to copy.
 pub fn joined(iov: u64, cnt: u64) -> Option<Vec<(u64, u64)>> {
+    let (v, total) = blocks_of(iov, cnt)?;
+    (total <= JOINED * (v.len() as u64 - 1)).then_some(v)
+}
+
+/// The vector of a file that goes block by block, at the place its position gives for all of it:
+/// nobody else who has the description gets in between. None for what has no such place.
+pub fn claimed(fd: u64, iov: u64, cnt: u64, write: bool) -> Option<i64> {
+    let (v, total) = blocks_of(iov, cnt)?;
+    if write && files::appends(fd) {
+        return Some(super::io::write_bytes(fd, &join(&v)));
+    }
+    let at = match files::claim(fd, total, write) {
+        Ok(at) => at?,
+        Err(e) => return Some(e),
+    };
+    let r = vector_at(fd, iov, cnt, at, 0, write, false);
+    if write && r.max(0) < total as i64 {
+        files::lseek(fd, r.max(0) - total as i64, 1);
+    }
+    Some(r)
+}
+
+/// The blocks of a vector that has several, all of them there, and the bytes in them.
+fn blocks_of(iov: u64, cnt: u64) -> Option<(Vec<(u64, u64)>, u64)> {
     if !(2..=1024).contains(&cnt) || iov == 0 {
         return None;
     }
@@ -130,7 +154,7 @@ pub fn joined(iov: u64, cnt: u64) -> Option<Vec<(u64, u64)>> {
             v.push((base, len));
         }
     }
-    (v.len() > 1 && total <= JOINED * (v.len() as u64 - 1)).then_some(v)
+    (v.len() > 1).then_some((v, total))
 }
 
 /// preadv, pwritev and their `2` forms: `off` -1 (only in the `2` forms) is the current position.
@@ -251,6 +275,9 @@ pub fn readv(fd: u64, iov: u64, cnt: u64) -> i64 {
             n => Ok(n as usize),
         });
         return r.map_or_else(|e| e, |n| n as i64);
+    }
+    if let Some(r) = claimed(fd, iov, cnt, false) {
+        return r;
     }
     let mut total = 0i64;
     for i in 0..cnt {

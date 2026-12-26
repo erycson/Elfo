@@ -813,6 +813,7 @@ fn write(
             s.n(mark.hand());
             s.n(mark.path_flags());
             s.n(mark.cred());
+            s.n(f.id);
         }
         Fd::Dir {
             mark,
@@ -983,7 +984,7 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             mark.set_cred(e.n());
             Fd::File {
                 mark,
-                f: Opened::new(f),
+                f: Opened::received(f, e.n()),
                 name,
                 append,
                 readable,

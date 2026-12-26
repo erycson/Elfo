@@ -40,6 +40,46 @@ fn messages_stay_whole_with_many_readers() {
     }
 }
 
+/// The position of a description that processes share by a fork or by a message: each read, write
+/// and seek takes its own part of the file, also beside others that read at given places, and
+/// beside some that are killed.
+#[test]
+fn processes_share_a_position() {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-sharedpos-{}", std::process::id()));
+    for folder in ["disk", "ram"] {
+        std::fs::create_dir_all(root.join(folder)).expect("test root");
+        let env = [
+            ("ELFO_ROOT", root.to_str().expect("path in UTF-8")),
+            ("ELFO_TMPFS", "/ram"),
+        ];
+        let file = format!("/{folder}/file");
+        let out = run_loader(&fixture("musl/sharedpos"), &[&file, "6", "3000"], &env);
+        let expected = "\
+written 288000 of 288000
+write: missing 0 twice 0 wrong 0
+read: missing 0 twice 0 wrong 0
+seek 54000 of 54000
+passed: missing 0 twice 0 wrong 0
+beside a thread: 0 late
+killed: 0 moved
+large write: missing 0 twice 0 wrong 0
+large end 27000000 of 27000000
+large read: missing 0 twice 0 wrong 0
+large append: missing 0 twice 0 wrong 0
+large end 27000000 of 27000000
+large read: missing 0 twice 0 wrong 0
+";
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{folder}: {}",
+            describe(&out)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn an_end_closed_with_something_unread_resets_the_other() {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

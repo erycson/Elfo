@@ -76,6 +76,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Processes that share an open file on disk, by a `fork` or a descriptor sent in a message, share its position as on
+  Linux: a `pread` or `pwrite` of one made a `read`, `write` or `lseek` of another take the wrong place, and lose data. A
+  `readv` or `writev` too large for one buffer takes its part of the file whole, in memory too.
 - Several processes or threads that read one `SOCK_SEQPACKET` socket at once each get whole messages: one took the size
   and another what followed it. A message looked at with `MSG_PEEK` stays where all of them find it.
 - A loader killed by force (Task Manager, a crash) lost what its container had written since it was last started:

@@ -170,6 +170,8 @@ pub struct Bus {
     /// Counts the handles that other processes put in, or closed in, those whose pid falls in each
     /// place (see [`handed`]).
     handed: [AtomicU32; HANDED],
+    /// The positions of files on disk being used, each in the place its description falls on.
+    positions: [Position; POSITIONS],
 }
 shared!(Bus {
     fifos,
@@ -192,7 +194,21 @@ shared!(Bus {
     replaced,
     swaps,
     handed,
+    positions,
 });
+
+/// The use of a position that Windows keeps, which any process with the description may move.
+#[repr(C)]
+struct Position {
+    /// Who has the turn (see [`me`]; 0 is free).
+    turn: AtomicU64,
+    /// The description whose position is away from where it belongs, and that place; 0 = none.
+    away: AtomicU64,
+    back: AtomicU64,
+}
+shared!(Position { turn, away, back });
+
+const POSITIONS: usize = 1024;
 
 const HANDED: usize = 64;
 
@@ -732,6 +748,52 @@ pub fn turn_at(word: &'static AtomicU64) -> Turn {
         }
     }
     Turn(word)
+}
+
+/// The turn to use the position that Windows keeps of a file on disk open as the description
+/// `id`, the same in all the processes that have it. Taken after any lock; two descriptions may
+/// share one.
+pub struct PositionTurn {
+    at: &'static Position,
+    id: u64,
+    _turn: Turn,
+}
+
+/// A name no other description of a file on disk has.
+pub fn position_id() -> u64 {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    u64::from(std::process::id()) << 32 | u64::from(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+pub fn position_turn(id: u64) -> PositionTurn {
+    let place = (id ^ id >> 32) as usize % POSITIONS;
+    // SAFETY: a field of the bus, only touched atomically.
+    let at = unsafe { &(&(*bus()).positions)[place] };
+    let _turn = turn_at(&at.turn);
+    PositionTurn { at, id, _turn }
+}
+
+impl PositionTurn {
+    /// The position belongs at `back`, and is about to leave it until [`Self::is_back`].
+    pub fn leaves(&self, back: u64) {
+        // What another description lost stays for whoever has it.
+        if self.at.away.load(Ordering::Relaxed) == 0 {
+            self.at.back.store(back, Ordering::Relaxed);
+            self.at.away.store(self.id, Ordering::Release);
+        }
+    }
+
+    /// Where a process that was killed left it from, if one did.
+    pub fn lost(&self) -> Option<u64> {
+        (self.at.away.load(Ordering::Acquire) == self.id)
+            .then(|| self.at.back.load(Ordering::Relaxed))
+    }
+
+    pub fn is_back(&self) {
+        if self.at.away.load(Ordering::Relaxed) == self.id {
+            self.at.away.store(0, Ordering::Release);
+        }
+    }
 }
 
 /// A rename over the name `what`, whose turn the caller has: counted now and when this is dropped.
