@@ -113,8 +113,12 @@ struct Slot {
 }
 
 const CONTENDED: u64 = 1 << 63;
-/// Tries before sleeping: the lock is held for well under a microsecond at a time.
-const SPINS: u32 = 100;
+/// Tries before sleeping. The lock is held for well under a microsecond at a time, and a thread that
+/// sleeps for it costs many times that to wake: with a few tries, all of them end up asleep and
+/// each release wakes the next. Of 100, 1000, 3000 and 8000, more than 3000 gave no more.
+const SPINS: u32 = 3000;
+/// The same for a turn of the bus, which is held for longer.
+const TURN_SPINS: u32 = 100;
 
 /// What stays each container's own even when the IPC namespace (and so this memory) is shared.
 #[repr(C)]
@@ -583,8 +587,8 @@ pub fn turn(what: u64) -> Turn {
     while let Err(now) = word.compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed) {
         tries += 1;
         match tries {
-            ..SPINS => std::hint::spin_loop(),
-            SPINS..1000 => std::thread::yield_now(),
+            ..TURN_SPINS => std::hint::spin_loop(),
+            TURN_SPINS..1000 => std::thread::yield_now(),
             _ => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 // Its process was killed in the middle.
