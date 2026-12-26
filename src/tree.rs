@@ -7,7 +7,6 @@
 //! Every container has a number; a joiner counts its pids from `number * BASE`, so they do not
 //! collide with the target's, and `pid: host` shows the others' with their number in front.
 
-use crate::ram::common::LAYOUT;
 use crate::signals::{
     self, Info, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
     SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP,
