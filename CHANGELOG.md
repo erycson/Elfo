@@ -79,6 +79,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- With `ELFO_SANDBOX=0` the other processes of a container end with its first one also when that is killed from outside,
+  as in Docker and in the other modes. They went on, beside those of the next run, until they ended by themselves.
 - `inspect` and the API tell in `RestartCount` how many times the restart policy started the container again since it was
   last started by hand. It was always 0.
 - A container whose loader is killed from outside (`taskkill`, the Task Manager) ends with 137 and `OOMKilled` false, as

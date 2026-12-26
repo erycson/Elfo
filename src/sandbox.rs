@@ -228,9 +228,12 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
         .stdout(out)
         .stderr(err);
     // SAFETY: no preconditions.
-    if unsafe { GetConsoleCP() } == 0 {
-        command.creation_flags(DETACHED_PROCESS);
-    }
+    let console = if unsafe { GetConsoleCP() } == 0 {
+        DETACHED_PROCESS
+    } else {
+        0
+    };
+    command.creation_flags(CREATE_SUSPENDED | console);
     let mut watch = crate::salvage::Watch::new(id);
     if let Some(w) = &watch {
         let (k, v) = w.env();
@@ -244,6 +247,9 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
         return Ok(crate::status::KILLED);
     };
     let mut child = started.map_err(|e| e.to_string())?;
+    // Without limits: what else runs in the container ends with its first process, however that
+    // ends.
+    let job = crate::job::Job::of_suspended(&child);
     // Without an id of its own here, the process started is the run.
     let run = id.unwrap_or(child.id());
     if let Some(w) = watch.as_mut() {
@@ -253,9 +259,10 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
     let code = crate::process::end_of_run(code as u32, crate::status::is_up(run));
     let code = crate::process::guest_exit_code(code as u32);
     if let Some(w) = watch {
-        w.ended(run, None);
+        w.ended(run, Some(job.handle()));
         crate::layer::collect(run);
     }
+    job.end();
     // It ends its record itself, unless it was killed.
     crate::status::ended_from_outside(run);
     crate::oci_hooks::tell_error();

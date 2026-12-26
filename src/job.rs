@@ -1,5 +1,5 @@
 //! A job object that ends a process with all it started: a build given up by its client, a hook
-//! past its time.
+//! past its time, a container with no sandbox whose first process ended.
 
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -33,6 +33,14 @@ impl Job {
         }
     }
 
+    /// The job of a child started suspended, which goes on in it.
+    pub fn of_suspended(child: &Child) -> Job {
+        let job = Job::of(child);
+        // SAFETY: the handle of the child, open for as long as `child`.
+        unsafe { NtResumeProcess(child.as_raw_handle()) };
+        job
+    }
+
     /// Starts the command inside a job of its own: nothing it starts is left outside.
     pub fn spawn(command: &mut Command) -> std::io::Result<(Child, Job)> {
         let mut flags = CREATE_SUSPENDED;
@@ -44,10 +52,13 @@ impl Job {
             flags |= CREATE_NO_WINDOW;
         }
         let child = command.creation_flags(flags).spawn()?;
-        let job = Job::of(&child);
-        // SAFETY: the handle of the child just started, suspended.
-        unsafe { NtResumeProcess(child.as_raw_handle()) };
+        let job = Job::of_suspended(&child);
         Ok((child, job))
+    }
+
+    /// Open for as long as the job.
+    pub fn handle(&self) -> HANDLE {
+        self.0
     }
 
     pub fn end(&self) {

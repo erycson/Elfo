@@ -4670,6 +4670,51 @@ fn a_loader_killed_from_outside_ends_with_137() {
     }
 }
 
+/// The other processes of a container end with the first one, also when it is killed from outside.
+#[test]
+fn nothing_of_a_container_outlives_its_killed_loader() {
+    let (home, ctx) = (folder("home-outlive"), folder("ctx-outlive"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let guest = "while :; do echo x >>/v/beats; /bin/busybox sleep 0.1; done & \
+        exec /bin/busybox sleep 120";
+    for sandbox in ["", "0", "1"] {
+        let ok = |args: &[&str]| {
+            let o = elfo_boxed(&home, sandbox, args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        let shared = ctx.join(format!("v{sandbox}"));
+        std::fs::create_dir_all(&shared).expect("folder");
+        let beats = || std::fs::metadata(shared.join("beats")).map_or(0, |m| m.len());
+        let volume = format!("{}:/v", shared.display());
+        let mut run = vec!["run", "-d", "--name", "elfonc-o", "-v", &volume];
+        run.extend_from_slice(&["bb", "sh", "-c", guest]);
+        ok(&run);
+        let begin = std::time::Instant::now();
+        while beats() < 6 {
+            assert!(
+                begin.elapsed().as_secs() < 60,
+                "sandbox {sandbox}: no beats"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        taskkill(ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-o"]).trim());
+        until(
+            &home,
+            &["inspect", "-f", "{{.State.Status}}", "elfonc-o"],
+            |o| text(o).starts_with("exited"),
+        );
+        // What ends the others may still be at it.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let last = beats();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(beats(), last, "sandbox {sandbox}: it goes on");
+        ok(&["rm", "-f", "elfonc-o"]);
+    }
+}
+
 /// What nothing can still want is swept at a start: in the home and, from older builds, in
 /// `%TEMP%` (here one of the test).
 #[test]
