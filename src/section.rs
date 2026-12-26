@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Memory::{
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION,
     MemExtendedParameterAddressRequirements, MemExtendedParameterNumaNode, PAGE_EXECUTE_READWRITE,
     PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_IMAGE,
-    SEC_RESERVE, SECTION_ALL_ACCESS, VirtualProtect, VirtualQuery, VirtualUnlock,
+    SEC_RESERVE, SECTION_ALL_ACCESS, SECTION_MAP_READ, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -141,6 +141,30 @@ pub struct Section(HANDLE);
 // SAFETY: kernel object handle, usable from any thread.
 unsafe impl Send for Section {}
 unsafe impl Sync for Section {}
+
+impl Section {
+    pub fn handle(&self) -> u64 {
+        self.0 as u64
+    }
+
+    /// The section that `process` knows by `handle`, to read.
+    pub fn of(process: HANDLE, handle: u64) -> Option<Section> {
+        let mut mine = std::ptr::null_mut();
+        // SAFETY: a valid output; what is no handle there fails.
+        let ok = unsafe {
+            DuplicateHandle(
+                process,
+                handle as HANDLE,
+                GetCurrentProcess(),
+                &mut mine,
+                SECTION_MAP_READ,
+                0,
+                0,
+            )
+        };
+        (ok != 0).then_some(Section(mine))
+    }
+}
 
 impl Drop for Section {
     fn drop(&mut self) {
@@ -772,7 +796,7 @@ pub fn empty(addr: u64) {
         )
     };
     // Only now: the killer may look in between.
-    crate::charge::no_longer_cached(addr);
+    crate::charge::no_longer_mapped(addr);
 }
 
 /// Reserves `len` bytes of address space as a placeholder (`at`: requested address, multiple of 64 KB).
@@ -1234,18 +1258,22 @@ pub fn map(sec: &Section, off: u64, len: u64, prot: u32, at: Option<u64>) -> Res
 /// to be killed for these pages.
 pub const CACHE: std::ops::Range<u64> = 0x3000_0000_0000..0x4000_0000_0000;
 
-/// Maps the first `len` bytes of the section, to read and write, in [`CACHE`].
-pub fn map_cache(sec: &Section, len: u64) -> Result<u64, i64> {
+/// And here the other files in memory. They are charged, but by what was written to them
+/// (`ram::written`), and not again in each process that has a view of them.
+pub const FILES: std::ops::Range<u64> = 0x2800_0000_0000..0x3000_0000_0000;
+
+/// Maps the first `len` bytes of the section, to read and write, in `place`.
+pub fn map_in(place: std::ops::Range<u64>, sec: &Section, len: u64) -> Result<u64, i64> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let size = len.next_multiple_of(GRAN);
-    let room = CACHE.end - CACHE.start;
+    let room = place.end - place.start;
     // It takes long to come round to what is still in use; what is long-lived is jumped over.
     for _ in 0..1024 {
         let at = NEXT.fetch_add(size, SeqCst) % room;
         if at + size > room {
             continue;
         }
-        if let Ok(v) = map(sec, 0, len, PAGE_READWRITE, Some(CACHE.start + at)) {
+        if let Ok(v) = map(sec, 0, len, PAGE_READWRITE, Some(place.start + at)) {
             return Ok(v.base);
         }
     }

@@ -1847,6 +1847,7 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
                     send_to(pid, info);
                     WaitForSingleObject(h, 5000);
                 }
+                crate::charge::about_to_kill(pid);
                 crate::files::socket::closing::close_of(h);
                 TerminateProcess(h, process::code_by_signal(SIGKILL, root));
                 CloseHandle(h);

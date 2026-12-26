@@ -3846,48 +3846,59 @@ fn check_size(name: &str, end: u64, current: u64) -> Result<(), i64> {
         return Err(-ENOSPC);
     }
     if end > current && sized_tmpfs(name).is_some() {
-        charge_tmpfs(end - current);
+        charge_files(end - current);
     }
     Ok(())
 }
 
-/// Change of the `tmpfs` mounts the OOM killer is told of at once.
+/// Change of the files in memory the OOM killer is told of at once.
 const STEP: u64 = 4 << 20;
 
+/// Bytes the writes of this process added to files in memory, and those it took out of them, since it
+/// last said what they hold.
+static TOOK: AtomicU64 = AtomicU64::new(0);
+static GAVE: AtomicU64 = AtomicU64::new(0);
+/// Those added since it last waited to be heard.
+static UNHEARD: AtomicU64 = AtomicU64::new(0);
+
 /// tmpfs pages are memory of the cgroup, but a file that nobody maps is in no working set: tells
-/// the OOM killer, which runs outside, how much the `tmpfs` mounts hold each time they have
-/// grown by a few MiB.
-fn charge_tmpfs(more: u64) {
-    static SAID_AT: AtomicU64 = AtomicU64::new(0);
-    static HEARD_AT: AtomicU64 = AtomicU64::new(0);
-    if !crate::limits::oom_killer_counts() {
+/// the OOM killer, which runs outside, how much the files in memory hold each time a write of
+/// `more` bytes makes them grow by a few MiB. A write past what the container may still take is
+/// heard before it is done, with all that its process has: Linux kills at that page.
+fn charge_files(more: u64) {
+    let took = TOOK.load(Ordering::Relaxed).saturating_add(more);
+    if took < STEP.min(crate::charge::room()) || !crate::limits::oom_killer_counts() {
         return;
     }
-    let now = crate::ram::growth().saturating_add(more);
-    let said = SAID_AT.load(Ordering::Relaxed);
-    if now < said.saturating_add(STEP) {
-        return;
-    }
-    SAID_AT.store(now, Ordering::Relaxed);
     // Not at every step, which costs, but often enough for the limit.
     let limit = crate::limits::num("memory").unwrap_or(0) as u64;
-    let wait = now - HEARD_AT.load(Ordering::Relaxed).min(now) >= (limit / 8).max(2 * STEP);
-    if wait {
-        HEARD_AT.store(now, Ordering::Relaxed);
-    }
-    say_tmpfs(more, wait);
+    let often = (limit / 8).max(2 * STEP).min(crate::charge::room());
+    let unheard = UNHEARD.load(Ordering::Relaxed);
+    say_files(more, unheard.saturating_add(more) >= often);
 }
 
-fn say_tmpfs(more: u64, wait: bool) {
+fn say_files(more: u64, wait: bool) {
     let at = crate::charge::now();
     GAVE.store(0, Ordering::Relaxed);
-    let bytes = tmpfs_used() + more;
-    crate::trace!("the tmpfs mounts hold {bytes} bytes");
-    crate::charge::tmpfs(bytes, at, wait);
+    TOOK.store(0, Ordering::Relaxed);
+    if wait {
+        UNHEARD.store(0, Ordering::Relaxed);
+    }
+    let bytes = crate::ram::written();
+    crate::trace!("the files in memory hold {bytes} bytes, and {more} to come");
+    crate::charge::files(bytes, at, more, wait);
 }
 
-/// Bytes this process took out of files in memory since it last said what the `tmpfs` mounts hold.
-static GAVE: AtomicU64 = AtomicU64::new(0);
+/// A write took `bytes` of memory for a file that is not cache.
+pub fn took(bytes: u64) {
+    TOOK.fetch_add(bytes, Ordering::Relaxed);
+    UNHEARD.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// Bytes the writes of this process added and the OOM killer was not told of.
+pub fn unsaid() -> u64 {
+    TOOK.load(Ordering::Relaxed)
+}
 
 /// A file in memory lost `bytes`, or its last name. Says nothing by itself: the caller may hold
 /// the lock of the files.
@@ -3895,23 +3906,14 @@ pub fn gave_back(bytes: u64) {
     GAVE.fetch_add(bytes, Ordering::Relaxed);
 }
 
-/// Tells the OOM killer that the `tmpfs` mounts hold less, if this process made it so: a few
-/// MiB less, or anything at all when it is the `last` time it can.
-pub fn tell_tmpfs(last: bool) {
-    let gave = GAVE.load(Ordering::Relaxed);
-    if gave >= if last { 1 } else { STEP } && crate::limits::oom_killer_counts() {
-        say_tmpfs(0, false);
+/// Tells the OOM killer what the files in memory hold, if this process changed it: by a few MiB,
+/// or by anything at all when it is the `last` time it can.
+pub fn tell_files(last: bool) {
+    let step = if last { 1 } else { STEP };
+    let changed = [&GAVE, &TOOK].map(|n| n.load(Ordering::Relaxed) >= step);
+    if changed.contains(&true) && crate::limits::oom_killer_counts() {
+        say_files(0, false);
     }
-}
-
-/// Bytes of memory the `tmpfs` mounts and `/dev/shm` have, which a hole does not take.
-pub fn tmpfs_used() -> u64 {
-    crate::limits::tmpfs_mounts()
-        .iter()
-        .map(String::as_str)
-        .chain(["/dev/shm"])
-        .map(|root| sum_under(root, |n| n.memory()))
-        .sum()
 }
 
 /// Limits of a write to a host file: `RLIMIT_FSIZE`, then the I/O rate.

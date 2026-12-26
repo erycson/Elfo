@@ -1166,15 +1166,19 @@ struct CgroupMemory {
 }
 
 fn cgroup_memory() -> CgroupMemory {
+    crate::files::tell_files(true);
     let all = crate::oom::together(&crate::tree::pids());
     // In no working set while nobody maps them, and in the shared pages of who does.
-    let tmpfs = files::tmpfs_used();
+    let tmpfs = crate::ram::written();
     let (anon, shared) = (all.private as u64, (all.shared as u64).max(tmpfs));
     // What does not fit is in the swap.
     let most = crate::limits::num("memory").filter(|m| *m > 0);
-    let current = (anon + shared).min(most.map_or(u64::MAX, |m| m as u64));
+    // The OOM killer, which looks at every page, also knows of what is not resident.
+    let oom = crate::status::oom_stats();
+    let told = shared.max(tmpfs + oom.hidden as u64);
+    let current = (anon + told).min(most.map_or(u64::MAX, |m| m as u64));
     let (left, faults) = crate::tree::left_memory();
-    let seen = crate::status::oom_stats().peak as u64;
+    let seen = oom.peak as u64;
     CgroupMemory {
         current,
         peak: current.max(seen).max(left).max(all.peak as u64),

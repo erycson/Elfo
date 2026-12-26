@@ -40,6 +40,15 @@ All notable changes to this project are written here. The format follows
   start and each end read the files of every running container once for each pair of them. 24
   that start together took over 100 s and take 2.4; with `-m` and more memory touched than it
   allows, over 150 s became 3.6.
+- The memory of a container counts everything its programs touched, as on Linux. Shared anonymous
+  memory, `tmpfs` and `/dev/shm` add up where only the larger of them counted, and so do two shared
+  regions of different processes; shared pages that Windows took out of memory are found again;
+  `memory.peak` has all that a process ended by a signal used, and swap is counted with
+  `--memory-swap -1` too. What a mapping only makes room for in a file in memory no longer counts.
+- The OOM killer picks as Linux does, by all the memory a process touched and its page tables, and
+  while the one that went over the limit still has it. It used to go by what was resident, could
+  pick a helper after the process that had used the memory gave it back, and counted the console of
+  Windows as a process of the container.
 
 ## [0.2.4] - 2026-12-25
 

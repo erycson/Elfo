@@ -29,7 +29,7 @@ const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
 /// Part of the name of what containers share, changed with the layout of what is in there: the
 /// containers of two versions of Elfo that run at the same time do not see each other's.
-pub const LAYOUT: u32 = 11;
+pub const LAYOUT: u32 = 12;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -1003,8 +1003,9 @@ pub fn sound_root() -> *mut u64 {
 #[derive(Clone, Copy)]
 pub struct Vector {
     ptr: u64,
-    len: u64,
-    cap: u64,
+    // The heap is smaller than what 32 bits count.
+    len: u32,
+    cap: u32,
 }
 
 impl Vector {
@@ -1083,9 +1084,9 @@ impl Vector {
 
     /// Makes the next `more` pushes fit.
     pub fn room<T>(&mut self, more: usize) -> Option<()> {
-        let need = self.len + more as u64;
-        if need > self.cap {
-            self.grow_to::<T>(need.max(self.cap * 2).max(Self::first::<T>()))?;
+        let need = u64::from(self.len) + more as u64;
+        if need > u64::from(self.cap) {
+            self.grow_to::<T>(need.max(u64::from(self.cap) * 2).max(Self::first::<T>()))?;
         }
         Some(())
     }
@@ -1102,11 +1103,11 @@ impl Vector {
                 kept += 1;
             }
         }
-        self.len = kept as u64;
+        self.len = kept as u32;
     }
 
     fn grow<T>(&mut self) -> Option<()> {
-        self.grow_to::<T>((self.cap * 2).max(Self::first::<T>()))
+        self.grow_to::<T>((u64::from(self.cap) * 2).max(Self::first::<T>()))
     }
 
     /// The first capacity: what fits the smallest block. Most files have one segment, which one
@@ -1126,7 +1127,7 @@ impl Vector {
         }
         // The block goes back only once nothing points to it, for whoever is killed in between.
         let (old, had) = (self.ptr, self.cap);
-        (self.ptr, self.cap) = (new, cap);
+        (self.ptr, self.cap) = (new, cap as u32);
         release(old, had as usize * size_of::<T>());
         Some(())
     }
@@ -1142,7 +1143,7 @@ impl Vector {
     pub fn cut<T: Copy>(&mut self, range: std::ops::Range<usize>) {
         // SAFETY: the vector is of `T`, as the caller fills it.
         unsafe { self.slice::<T>() }.copy_within(range.end.., range.start);
-        self.len -= range.len() as u64;
+        self.len -= range.len() as u32;
     }
 
     /// Puts `more` at position `i`, all together.
@@ -1154,7 +1155,7 @@ impl Vector {
             std::ptr::copy(p, p.add(more.len()), self.len() - i);
             std::ptr::copy_nonoverlapping(more.as_ptr(), p, more.len());
         }
-        self.len += more.len() as u64;
+        self.len += more.len() as u32;
         Some(())
     }
 

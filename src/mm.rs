@@ -621,8 +621,11 @@ fn mount_view(st: &mut State, addr: u64, v: View, saved: &Saved) -> Result<(), i
         }
     };
     section::fill(addr, &v.sec, v.sec_off, v.visible, initial)?;
-    if !v.private && matches!(&*v.origin, Origin::Ram(node) if node.cached()) {
-        crate::charge::cached(addr, v.len);
+    if let Origin::Ram(node) = &*v.origin
+        && !v.private
+    {
+        let file = if node.cached() { 0 } else { node.address() };
+        crate::charge::mapped(addr, v.len, file, v.off, (v.sec.handle(), v.sec_off));
     }
     let len = v.len;
     if matches!(*v.origin, Origin::Image { .. }) && v.visible < len {

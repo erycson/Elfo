@@ -1253,6 +1253,7 @@ pub fn exit(code: u64) -> ! {
 
 /// Death by signal. The root process exits with 128+signal, as a shell would show.
 pub fn die_by_signal(signal: u32) -> ! {
+    crate::charge::sync();
     // SIGKILL of the first process takes the container down with nothing tidied: the volume cache is
     // left for recovery, and the new file that was still only in RAM is lost. In the others what was
     // written survives the process, as in the Linux page cache.

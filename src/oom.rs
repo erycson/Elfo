@@ -13,7 +13,8 @@
 //! * `--memory-reservation` is a hard working set minimum and `mem_swappiness` the memory priority
 //!   of the pages. Block I/O weights are shared out by the processes themselves (`blkio`).
 
-use crate::charge::{Account, ENDS, EVENTS, Event, FREE, VIEWS};
+use crate::charge::{Account, ENDS, EVENTS, Event, FREE, VIEWS, WHO};
+use crate::ram::Known;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -36,11 +37,12 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_WRITECOPY,
-    PAGE_WRITECOPY, VirtualQueryEx,
+    PAGE_READONLY, PAGE_WRITECOPY, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetMappedFileNameW, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX2, PSAPI_WORKING_SET_EX_INFORMATION,
+    K32GetMappedFileNameW, K32GetProcessImageFileNameW, K32GetProcessMemoryInfo,
+    K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
@@ -86,6 +88,9 @@ const MAX_ABOVE_MIN: usize = 64 * PAGE;
 
 /// Page faults between two looks that tell a process that needs memory from one at rest.
 const HUNGRY: u32 = 16;
+
+/// What a process has besides the loader's memory before its end is worth a look at every page.
+const SMALL: usize = 4 << 20;
 
 /// Time given to what a kill freed when Windows refused memory, before another one.
 const AFTER_A_KILL: Duration = Duration::from_millis(100);
@@ -192,11 +197,73 @@ struct Process {
     ack: HANDLE,
     read: u64,
     answered: u64,
-    /// `(faults, private, shared)` of the last look at every page.
-    scanned: Option<(u32, usize, usize)>,
+    /// The last look at every page, and the count of faults then.
+    scanned: Option<(u32, Touched)>,
+    /// The files in memory it had mapped then, as they were.
+    files: BTreeMap<u64, Known>,
+    /// What it was last told it may take, and one more.
+    room: u64,
     /// The first process, whose program has ended: see `Account::leaving`.
     leaving: bool,
     suspended: bool,
+}
+
+impl Process {
+    fn new(handle: HANDLE) -> Process {
+        Process {
+            handle,
+            private: 0,
+            shared: 0,
+            commit: 0,
+            shared_commit: 0,
+            faults: 0,
+            new_faults: 0,
+            refused: 0,
+            cap: 0,
+            lowest: 0,
+            floor: MIN_WS,
+            trimmed: false,
+            seen: BTreeMap::new(),
+            account: 0,
+            ack: std::ptr::null_mut(),
+            read: 0,
+            answered: 0,
+            scanned: None,
+            files: BTreeMap::new(),
+            room: 0,
+            leaving: false,
+            suspended: false,
+        }
+    }
+
+    fn known_pages(&self) -> usize {
+        bytes_of(&self.seen) / PAGE
+    }
+
+    /// Bytes of the tables that map what it touched: a page for each 512 of them, for each 512 of
+    /// those, and so on, in the four levels of x86-64.
+    fn page_tables(&self) -> usize {
+        let mut tables = 1;
+        for level in [9, 18, 27] {
+            let mut last = None;
+            for group in self.seen.keys().map(|g| g >> (level - 6)) {
+                tables += usize::from(last != Some(group));
+                last = Some(group);
+            }
+        }
+        tables * PAGE
+    }
+}
+
+/// Whether it is the host of a console, which Windows starts in the Job of who has one.
+fn is_console(h: HANDLE) -> bool {
+    let mut path = [0u16; 1024];
+    // SAFETY: a buffer of the length passed.
+    let n = unsafe { K32GetProcessImageFileNameW(h, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..n as usize]).to_lowercase();
+    ["\\conhost.exe", "\\openconsole.exe"]
+        .iter()
+        .any(|name| path.ends_with(name))
 }
 
 impl Drop for Process {
@@ -296,13 +363,16 @@ pub struct Report {
     pub ooms: u64,
     /// Looks at which memory had to go to swap for the limit to hold.
     pub reclaims: u64,
+    /// Bytes besides what is resident and private and what was written to files in memory: shared,
+    /// or out of the working sets.
+    pub hidden: usize,
 }
 
 impl Report {
     fn text(&self) -> String {
         format!(
-            "{} {} {} {} {} {}",
-            self.kills, self.swap, self.swap_peak, self.peak, self.ooms, self.reclaims
+            "{} {} {} {} {} {} {}",
+            self.kills, self.swap, self.swap_peak, self.peak, self.ooms, self.reclaims, self.hidden
         )
     }
 
@@ -318,12 +388,13 @@ impl Report {
             peak: next() as usize,
             ooms: next(),
             reclaims: next(),
+            hidden: next() as usize,
         }
     }
 
     /// Worth telling now: a kill, or a change of a MiB.
     fn far_from(&self, said: &Report) -> bool {
-        let coarse = |r: &Report| (r.kills, r.ooms, r.swap >> 20, r.peak >> 20);
+        let coarse = |r: &Report| (r.kills, r.ooms, r.swap >> 20, r.peak >> 20, r.hidden >> 20);
         coarse(self) != coarse(said)
     }
 }
@@ -392,25 +463,64 @@ fn written(h: HANDLE, base: usize, size: usize, seen: &mut BTreeMap<usize, u64>)
     }
 }
 
-/// `(private, shared)` bytes of memory that was touched, resident or paged out: what a cgroup
-/// charges. The pages of files are not: Linux takes them back instead of killing for them. Those
-/// are the images, the files of the host and, among what the container has in memory, the files
-/// of its root (`section::CACHE` and the ranges in `cached`); what a private mapping of one of them
-/// changed is the process's.
-fn touched(
-    h: HANDLE,
-    seen: &mut BTreeMap<usize, u64>,
-    cached: impl Fn() -> Vec<(u64, u64)>,
-) -> (usize, usize) {
-    let among = |all: &[(u64, u64)], base: usize| {
+/// Bits of pages, by groups of 64.
+type Pages = BTreeMap<usize, u64>;
+
+fn bytes_of(pages: &Pages) -> usize {
+    pages
+        .values()
+        .map(|g| g.count_ones() as usize)
+        .sum::<usize>()
+        * PAGE
+}
+
+fn add_pages(to: &mut Pages, from: &Pages) {
+    for (&group, bits) in from {
+        *to.entry(group).or_default() |= bits;
+    }
+}
+
+/// Memory of one process that was touched, resident or paged out: what a cgroup charges.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Touched {
+    private: usize,
+    /// What `fork` left in common, and shared memory nothing is known of: where it is, which is the same
+    /// in all the processes that have it.
+    common: Pages,
+    /// Of files in memory that are not cache: the pages of each file.
+    files: BTreeMap<u64, Pages>,
+}
+
+impl Touched {
+    fn shared(&self) -> usize {
+        bytes_of(&self.common) + self.files.values().map(bytes_of).sum::<usize>()
+    }
+}
+
+/// A process, and its private and shared bytes.
+type Charge = (u32, usize, usize);
+
+/// What a process has mapped, to share, of a file in memory (`charge::View`): where, how many bytes,
+/// the file (0: cache), where in it, and the same place in a section of the process.
+type View = [u64; 6];
+
+/// What was touched of process `h`. The pages of files are not in it: Linux takes them back
+/// instead of killing for them. Those are the images, the files of the host and, among what the
+/// container has in memory, the files of its root (`section::CACHE` and some of `mapped`); what a
+/// private mapping of one of them changed is the process's. Nor are the views through which the
+/// loader writes to the other files in memory (`section::FILES`): the process tells of what it
+/// wrote.
+fn touched(h: HANDLE, seen: &mut Pages, mapped: impl Fn() -> Vec<View>) -> Touched {
+    let among = |all: &[View], base: usize| {
         all.iter()
-            .any(|&(a, n)| (a..a + n).contains(&(base as u64)))
+            .find(|v| (v[0]..v[0] + v[1]).contains(&(base as u64)))
+            .copied()
     };
-    let known = cached();
-    // The views counted: where, and the bytes of each kind.
+    let known = mapped();
+    // The views counted: where they are, and the private bytes.
     let mut views = Vec::new();
     const BATCH: usize = 4096;
-    let (mut private, mut shared) = (0usize, 0usize);
+    let mut all = Touched::default();
     // What is no longer committed drops out of the set.
     let mut old = std::mem::take(seen);
     let mut at = 0usize;
@@ -428,9 +538,14 @@ fn touched(
         if m.State != MEM_COMMIT {
             continue;
         }
-        if m.Type == MEM_MAPPED
-            && (crate::section::CACHE.contains(&(base as u64)) || among(&known, base))
-        {
+        let of_loader = [crate::section::CACHE, crate::section::FILES];
+        if m.Type == MEM_MAPPED && of_loader.iter().any(|r| r.contains(&(base as u64))) {
+            continue;
+        }
+        let view = (m.Type == MEM_MAPPED)
+            .then(|| among(&known, base))
+            .flatten();
+        if view.is_some_and(|v| v[2] == 0) {
             continue;
         }
         let copies = [PAGE_WRITECOPY, PAGE_EXECUTE_WRITECOPY];
@@ -440,18 +555,24 @@ fn touched(
             continue;
         }
         // A mapped section without a file is shared anonymous memory (tmpfs, /dev/shm).
-        let anonymous = m.Type == MEM_MAPPED && {
-            let mut name = [0u16; 512];
-            // SAFETY: buffer of the length passed.
-            unsafe { K32GetMappedFileNameW(h, m.BaseAddress, name.as_mut_ptr(), 512) == 0 }
-        };
+        let anonymous = view.is_some()
+            || m.Type == MEM_MAPPED && {
+                let mut name = [0u16; 512];
+                // SAFETY: buffer of the length passed.
+                unsafe { K32GetMappedFileNameW(h, m.BaseAddress, name.as_mut_ptr(), 512) == 0 }
+            };
         if m.Type != MEM_PRIVATE && !anonymous {
             continue;
         }
         if m.Type == MEM_PRIVATE {
             written(h, base, m.RegionSize, &mut old);
         }
-        let before = (private, shared);
+        let before = all.private;
+        // Of the file, or of the addresses.
+        let mut shared = Pages::new();
+        let from = view.map_or(0, |v| {
+            (v[3] as usize / PAGE).wrapping_sub(v[0] as usize / PAGE)
+        });
         let mut next = base;
         while next < at {
             pages.clear();
@@ -485,28 +606,90 @@ fn touched(
                 }
                 *seen.entry(group).or_default() |= bit;
                 if !private_view && (anonymous || common) {
-                    shared += PAGE;
+                    let page = page.wrapping_add(from);
+                    *shared.entry(page / 64).or_default() |= 1 << (page % 64);
                 } else {
-                    private += PAGE;
+                    all.private += PAGE;
                 }
             }
         }
-        if m.Type == MEM_MAPPED && before != (private, shared) {
-            views.push((base, m.RegionSize, private - before.0, shared - before.1));
+        match view {
+            Some(v) => add_pages(all.files.entry(v[2]).or_default(), &shared),
+            None => add_pages(&mut all.common, &shared),
+        }
+        if m.Type == MEM_MAPPED && view.is_none() {
+            views.push((base, m.RegionSize, all.private - before));
         }
     }
     // The program runs meanwhile: it may have mapped a file, and touched it, since `known`.
     if !views.is_empty() {
-        let now = cached();
-        for (base, size, own, common) in views {
-            if among(&now, base) {
-                private -= own;
-                shared -= common;
+        let now = mapped();
+        for (base, size, own) in views {
+            if among(&now, base).is_some_and(|v| v[2] == 0) {
+                all.private -= own;
+                mark(&mut all.common, base as u64, size as u64, false);
                 mark(seen, base as u64, size as u64, false);
             }
         }
     }
-    (private, shared)
+    all
+}
+
+/// Of shared memory Windows only tells the pages in the working set: one that was trimmed looks like
+/// one never touched. What is in them tells: the pages of view `v` of `process` that are not in
+/// `seen` and hold something are added to it, and to `all`. Read through a view of this process, so
+/// that what is read is not put in the memory of that one.
+fn read_unseen(process: HANDLE, v: &View, all: &mut Touched, seen: &mut Pages) {
+    const WINDOW: u64 = 1 << 20;
+    let [addr, len, file, off, section, at] = *v;
+    let there = |seen: &Pages, page: usize| {
+        seen.get(&(page / 64))
+            .is_some_and(|g| g >> (page % 64) & 1 != 0)
+    };
+    if file == 0 {
+        return;
+    }
+    let mut pages = Vec::new();
+    let of_file = all.files.entry(file).or_default();
+    for i in 0..len as usize / PAGE {
+        let own = addr as usize / PAGE + i;
+        if !there(seen, own) && !there(of_file, off as usize / PAGE + i) {
+            pages.push(i);
+        }
+    }
+    let Some(section) = (!pages.is_empty())
+        .then(|| crate::section::Section::of(process, section))
+        .flatten()
+    else {
+        return;
+    };
+    let place = |i: usize| at + (i * PAGE) as u64;
+    for some in pages.chunk_by(|&a, &b| place(a) / WINDOW == place(b) / WINDOW) {
+        let (start, end) = (place(some[0]), place(some[some.len() - 1] + 1));
+        let Ok(view) = crate::section::map(&section, start, end - start, PAGE_READONLY, None)
+        else {
+            continue;
+        };
+        // What was asked of last: until where, and whether there is memory.
+        let (mut until, mut committed) = (0, false);
+        for &i in some {
+            let here = (view.user + place(i) - start) as usize;
+            if here >= until {
+                // SAFETY: plain data, filled by the call.
+                let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: valid output of the size passed.
+                unsafe { VirtualQuery(here as *const c_void, &mut m, size_of_val(&m)) };
+                (until, committed) = (m.BaseAddress as usize + m.RegionSize, m.State == MEM_COMMIT);
+            }
+            // SAFETY: a committed page of the view, which others may write meanwhile.
+            let word = |w: usize| unsafe { (here as *const u64).add(w).read_volatile() };
+            if committed && (0..PAGE / 8).any(|w| word(w) != 0) {
+                mark(seen, addr + (i * PAGE) as u64, PAGE as u64, true);
+                mark(of_file, off + (i * PAGE) as u64, PAGE as u64, true);
+            }
+        }
+        crate::section::unmap(view.base);
+    }
 }
 
 /// Marks (or forgets) the pages of `[addr, addr + len)` as touched.
@@ -543,34 +726,59 @@ fn read_u64(h: HANDLE, at: usize) -> Option<u64> {
     (ok != 0).then_some(v)
 }
 
-/// The files of the container's root the process has mapped to share: `(address, bytes)`.
-fn views(process: HANDLE, account: usize) -> Vec<(u64, u64)> {
+/// The files in memory the process has mapped to share.
+fn views(process: HANDLE, account: usize) -> Vec<View> {
     if account == 0 {
         return Vec::new();
     }
     let n = read_u64(process, account + offset_of!(Account, views)).unwrap_or(0) as usize;
-    let mut all = vec![(0u64, 0u64); n.min(VIEWS)];
-    // SAFETY: pairs of integers, as `Event` is, into an array of the size passed.
+    let mut all = vec![[0u64; 6]; n.min(VIEWS)];
+    // SAFETY: integers, as `charge::View` is, into an array of the size passed.
     let ok = unsafe {
         ReadProcessMemory(
             process,
-            (account + offset_of!(Account, cached)) as *const c_void,
+            (account + offset_of!(Account, mapped)) as *const c_void,
             all.as_mut_ptr().cast(),
             size_of_val(&all[..]),
             std::ptr::null_mut(),
         )
     };
-    all.retain(|v| ok != 0 && v.0 != 0);
+    all.retain(|v| ok != 0 && v[0] != 0);
     all
 }
 
-/// What the process last said the `tmpfs` mounts hold, and when.
-fn tmpfs(p: &Process) -> Option<(usize, u64)> {
+/// What the process last said was written to files in memory, and when.
+fn said_of_files(p: &Process) -> Option<(usize, u64)> {
     let read = |field| read_u64(p.handle, p.account + field);
-    let at = read(offset_of!(Account, tmpfs_at)).filter(|&at| at != 0)?;
-    let bytes = read(offset_of!(Account, tmpfs))? as usize;
+    let at = read(offset_of!(Account, files_at)).filter(|&at| at != 0)?;
+    let bytes = read(offset_of!(Account, files))? as usize;
     // Not one changed in between.
-    (read(offset_of!(Account, tmpfs_at)) == Some(at)).then_some((bytes, at))
+    (read(offset_of!(Account, files_at)) == Some(at)).then_some((bytes, at))
+}
+
+/// Of the pages of a file that were touched, the bytes in those no system call wrote to.
+fn only_touched(h: HANDLE, file: u64, known: &Known, pages: &Pages) -> usize {
+    let mut only = pages.clone();
+    if known.written != 0 {
+        for (at, len) in
+            crate::ram::written_in(file, |from, to, bytes| read_into(h, from, to, bytes))
+        {
+            mark(&mut only, at, len, false);
+        }
+    }
+    bytes_of(&only)
+}
+
+fn read_into(h: HANDLE, from: u64, to: *mut c_void, bytes: usize) -> bool {
+    // SAFETY: the caller has `bytes` at `to`; an address that is not readable fails the call.
+    unsafe { ReadProcessMemory(h, from as *const c_void, to, bytes, std::ptr::null_mut()) != 0 }
+}
+
+/// The file in memory at `at`, `None` when it is gone.
+fn known_file(h: HANDLE, at: u64) -> Option<Known> {
+    let mut known = Known::default();
+    let ok = read_into(h, at, (&raw mut known).cast(), size_of::<Known>());
+    (ok && known.ino != 0).then_some(known)
 }
 
 fn write_u64(h: HANDLE, at: usize, v: u64) {
@@ -607,7 +815,7 @@ fn account(pid: u32, h: HANDLE, known: usize, folder: Option<&std::path::Path>) 
 fn drain(
     pid: u32,
     p: &mut Process,
-    bounded: bool,
+    limited: bool,
     folder: Option<&std::path::Path>,
     known: &mut usize,
     why: &mut u64,
@@ -637,7 +845,7 @@ fn drain(
         write_u64(
             p.handle,
             p.account + offset_of!(Account, on),
-            u64::from(bounded),
+            u64::from(limited),
         );
     }
     let seq = read_u64(p.handle, p.account + offset_of!(Account, seq))?;
@@ -679,7 +887,7 @@ fn drain(
         i += count as u64;
     }
     p.read = seq;
-    p.trimmed |= bounded;
+    p.trimmed |= limited;
     p.scanned = None;
     Some(urgent)
 }
@@ -748,13 +956,52 @@ struct Monitor {
     reported: Report,
     /// Looks in a row at which nothing moved: the pause grows while they pile up.
     calm: u32,
-    /// The bytes of the `tmpfs` mounts, and when a process said so.
-    tmpfs: (usize, u64),
+    /// What was written to files in memory, and when a process said so.
+    written: (usize, u64),
+    /// Pages of files in memory that programs touched, and how many bytes of them no system call wrote.
+    /// They last as the file does, whoever has it mapped.
+    files: BTreeMap<u64, (Known, Pages, usize)>,
+    /// What each process may take before the container reaches its bound.
+    room: usize,
+    /// The next look is at every page: somebody waits to give back memory.
+    whole: bool,
+    /// What the last look at every page said, and the processes and the most there could be then.
+    looked: Option<((usize, usize), Vec<Charge>, usize)>,
+    /// Processes of Windows in the Job (the console's), which are no part of the container.
+    strangers: Vec<u32>,
     /// What the processes held and recorded at the last look.
     last: (usize, u64, usize),
 }
 
 impl Monitor {
+    fn new(job: HANDLE, port: HANDLE, group: Cgroup, id: u32, folder: Option<PathBuf>) -> Monitor {
+        Monitor {
+            job,
+            rescued: None,
+            port,
+            group,
+            processes: BTreeMap::new(),
+            folder,
+            known: 0,
+            id,
+            stamp: None,
+            rebalance: true,
+            scan_after: Instant::now(),
+            peak_after: Instant::now(),
+            now: Report::default(),
+            held: 0,
+            reported: Report::default(),
+            calm: 0,
+            written: (0, 0),
+            files: BTreeMap::new(),
+            room: 0,
+            whole: false,
+            looked: None,
+            strangers: Vec::new(),
+            last: (0, 0, 0),
+        }
+    }
+
     /// Follows the processes of the Job.
     fn look(&mut self) {
         let now = members(self.job);
@@ -767,9 +1014,9 @@ impl Monitor {
             }
             stays
         });
-        self.now.peak = peak;
+        self.strangers.retain(|pid| now.contains(pid));
         for pid in now {
-            if self.processes.contains_key(&pid) {
+            if self.processes.contains_key(&pid) || self.strangers.contains(&pid) {
                 continue;
             }
             let access = PROCESS_QUERY_INFORMATION
@@ -792,32 +1039,14 @@ impl Monitor {
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            if is_console(handle) {
+                self.strangers.push(pid);
+                // SAFETY: opened above.
+                unsafe { CloseHandle(handle) };
+                continue;
+            }
             self.priorities(handle);
-            self.processes.insert(
-                pid,
-                Process {
-                    handle,
-                    private: 0,
-                    shared: 0,
-                    commit: 0,
-                    shared_commit: 0,
-                    faults: 0,
-                    new_faults: 0,
-                    refused: 0,
-                    cap: 0,
-                    lowest: 0,
-                    floor: MIN_WS,
-                    trimmed: false,
-                    seen: BTreeMap::new(),
-                    account: 0,
-                    ack: std::ptr::null_mut(),
-                    read: 0,
-                    answered: 0,
-                    scanned: None,
-                    leaving: false,
-                    suspended: false,
-                },
-            );
+            self.processes.insert(pid, Process::new(handle));
             self.rebalance = true;
         }
         for p in self.processes.values_mut() {
@@ -834,7 +1063,12 @@ impl Monitor {
         }
         let private: usize = self.processes.values().map(|p| p.private).sum();
         let shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
-        self.now.peak = peak.max(private + shared);
+        // While the limit is shared out again they have a little more than it.
+        let most = match self.group.memory {
+            0 => usize::MAX,
+            limit => limit,
+        };
+        self.now.peak = self.now.peak.max(peak.max(private + shared).min(most));
     }
 
     fn priorities(&self, h: HANDLE) {
@@ -952,22 +1186,26 @@ impl Monitor {
 
     /// Takes in what the processes recorded.
     fn hear(&mut self) {
-        let bounded = self.group.total.is_some();
+        let limited = self.group.memory != 0;
         let mut losing = Vec::new();
         for (&pid, p) in &mut self.processes {
             let folder = self.folder.as_deref();
             let mut why = 0;
             let read = p.read;
-            if drain(pid, p, bounded, folder, &mut self.known, &mut why) == Some(true) {
+            if drain(pid, p, limited, folder, &mut self.known, &mut why) == Some(true) {
                 self.scan_after = Instant::now();
             }
             if p.read != read
-                && let Some(said) = tmpfs(p).filter(|said| said.1 > self.tmpfs.1)
+                && let Some(said) = said_of_files(p).filter(|said| said.1 > self.written.1)
             {
-                self.tmpfs = said;
+                self.written = said;
             }
             if why != 0 {
-                losing.push((pid, why == ENDS));
+                let who = match (why >> WHO) as u32 {
+                    0 => pid,
+                    other => other,
+                };
+                losing.push((who, why & ENDS != 0));
             }
         }
         for (pid, ends) in losing {
@@ -975,50 +1213,58 @@ impl Monitor {
         }
     }
 
-    /// Process `pid` waits before it gives memory back. What it had counts for `memory.peak` also
-    /// where its part of the limit kept it out of the working set: Linux swaps nothing out below
-    /// the limit.
+    /// Process `pid` waits before memory is given back: its own, or all it has. What it had counts
+    /// for `memory.peak` also where nothing resident tells of it: its part of the limit kept
+    /// it out of the working set, or it adds to the shared memory of others.
     fn highest(&mut self, pid: u32, ends: bool) {
         // A program that frees in a loop is not looked at more than a tenth of the time.
         if !ends && Instant::now() < self.peak_after {
             return;
         }
-        let Some(p) = self.processes.get(&pid).filter(|p| p.lowest != 0) else {
+        let Some(p) = self.processes.get(&pid) else {
             return;
         };
         let Some(c) = counters(p.handle) else {
             return;
         };
-        let others = |f: fn(&Process) -> usize| {
-            let all = self.processes.iter().filter(|q| *q.0 != pid);
-            all.map(|q| f(q.1)).collect::<Vec<_>>()
-        };
-        let had = |p: &Process| p.private.max(p.scanned.map_or(0, |s| s.1));
-        let private: usize = others(had).iter().sum();
-        let shared = others(|p| p.shared).into_iter().max().unwrap_or(0);
-        let limit = self.group.memory;
-        let most = private + c.PrivateUsage + shared.max(c.SharedCommitUsage as usize);
-        if c.PeakWorkingSetSize + p.lowest / 8 < p.lowest || most.min(limit) <= self.now.peak {
+        let resident = p.lowest == 0 || c.PeakWorkingSetSize + p.lowest / 8 < p.lowest;
+        // Another program's worth of the loader is not worth a look.
+        let small = p.private + p.shared.saturating_sub(self.least_shared()) < SMALL;
+        if resident && (small && self.written.0 < SMALL) {
             return;
         }
-        let start = Instant::now();
-        let (handle, account) = (p.handle, p.account);
-        let Some(p) = self.processes.get_mut(&pid) else {
-            return;
-        };
-        let (own, common) = touched(handle, &mut p.seen, || views(handle, account));
-        let resident = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
-        let used = private + own.max(c.PrivateWorkingSetSize) + shared.max(common).max(resident);
-        self.peak_after = Instant::now() + 9 * start.elapsed();
-        if used.min(limit) > self.now.peak {
-            self.now.peak = used.min(limit);
-            // Said before the process goes on, and whoever waits for its end reads it.
-            self.report();
+        let most = self.at_most() + c.PrivateUsage.saturating_sub(p.private);
+        if most.min(self.group.memory) > self.now.peak + (1 << 20) {
+            self.whole = true;
         }
+    }
+
+    /// The shared memory all the processes have, which is the loader's.
+    fn least_shared(&self) -> usize {
+        self.processes.values().map(|p| p.shared).min().unwrap_or(0)
+    }
+
+    /// No less than what the container has resident, with what was written to files in memory.
+    fn at_most(&self) -> usize {
+        let least = self.least_shared();
+        let each = self
+            .processes
+            .values()
+            .map(|p| p.private + p.shared - least);
+        least + each.sum::<usize>() + self.written.0
     }
 
     /// Lets go on the processes whose records are accounted.
     fn answer(&mut self) {
+        for p in self.processes.values_mut().filter(|p| p.account != 0) {
+            let room = self.room as u64 + 1;
+            // Each eighth of a MiB, but always when there is none.
+            if room == p.room || room > 1 && room.abs_diff(p.room) < 128 << 10 {
+                continue;
+            }
+            write_u64(p.handle, p.account + offset_of!(Account, room), room);
+            p.room = room;
+        }
         for p in self.processes.values_mut().filter(|p| p.read > p.answered) {
             write_u64(p.handle, p.account + offset_of!(Account, done), p.read);
             p.answered = p.read;
@@ -1029,10 +1275,9 @@ impl Monitor {
         }
     }
 
-    /// Resident plus swapped bytes of each process: `(pid, private, shared)`. `None` when
-    /// it is too soon to look again. What is resident is enough while the committed memory cannot pass
-    /// `bound`.
-    fn charged(&mut self, bound: usize) -> Option<Vec<(u32, usize, usize)>> {
+    /// Resident plus swapped bytes of each process, and those that all share. `None` when it is too soon to look again. What is resident is enough while nothing
+    /// says that there is more than `bound`.
+    fn charged(&mut self, bound: usize) -> Option<(Vec<Charge>, usize)> {
         let most_shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
         let committed: usize = self.processes.values().map(|p| p.commit).sum();
         for p in self.processes.values_mut() {
@@ -1049,46 +1294,130 @@ impl Monitor {
             .processes
             .values()
             .map(|p| p.shared_commit)
-            .max()
-            .unwrap_or(0);
+            .sum::<usize>();
         let ceiling = committed.saturating_add(shared_commit.max(most_shared));
-        if ceiling <= bound.min(self.group.memory) || (ceiling <= bound && !trimmed) {
+        let low = bound.min(self.group.memory);
+        let most = self.at_most();
+        let rests = most <= low && (ceiling + self.written.0 <= low || !trimmed);
+        let mut whole = std::mem::take(&mut self.whole);
+        // Resident pages of several files, or of one and of what was written to it, are told apart
+        // by a look at each. What it says holds while nothing changes.
+        let resident = |p: &Process| if p.leaving { 0 } else { p.private };
+        let known = self.processes.values().map(resident).sum::<usize>()
+            + most_shared.max(self.written.0 + self.touched_only());
+        if !whole && rests && known + (1 << 20) < most {
+            let now = (self.processes.len(), most);
+            match &self.looked {
+                Some((last, all, shared))
+                    if last.0 == now.0 && last.1.abs_diff(now.1) < 1 << 20 =>
+                {
+                    return Some((all.clone(), *shared));
+                }
+                _ => whole = Instant::now() >= self.peak_after,
+            }
+        }
+        if !whole && rests {
             let resident = |(&pid, p): (&u32, &Process)| match p.leaving {
                 true => (pid, 0, 0),
                 false => (pid, p.private, p.shared),
             };
-            return Some(self.processes.iter().map(resident).collect());
+            // What was written to files in memory is also in the shared pages of who has them
+            // mapped, and here nothing tells those pages from the others.
+            let files = self.written.0 + self.touched_only();
+            let all = self.processes.iter().map(resident).collect();
+            return Some((all, most_shared.max(files)));
         }
         if Instant::now() < self.scan_after {
+            self.whole = whole;
             return None;
         }
         let start = Instant::now();
-        let all: Vec<_> = self
-            .processes
-            .iter_mut()
-            .map(|(&pid, p)| {
-                if p.leaving {
-                    return (pid, 0, 0);
+        for p in self.processes.values_mut().filter(|p| !p.leaving) {
+            let (process, account) = (p.handle, p.account);
+            // No fault since the last look: nothing new was touched.
+            let there = |(&file, known): (&u64, &Known)| {
+                known_file(process, file)
+                    .is_some_and(|k| (k.ino, k.cuts) == (known.ino, known.cuts))
+            };
+            let before = p.scanned.as_ref().map(|s| s.0);
+            if before == Some(p.faults) && p.files.iter().all(there) {
+                continue;
+            }
+            let mut now = BTreeMap::new();
+            for [at, len, file, ..] in views(process, account) {
+                if file == 0 || now.contains_key(&file) && p.files.get(&file) == now.get(&file) {
+                    continue;
                 }
-                if !p.trimmed {
-                    return (pid, p.private, p.shared);
-                }
-                let (private, shared) = match p.scanned {
-                    // No fault since the last look: nothing new was touched.
-                    Some((faults, private, shared)) if faults == p.faults => (private, shared),
-                    _ => {
-                        let (process, account) = (p.handle, p.account);
-                        touched(process, &mut p.seen, || views(process, account))
-                    }
+                let Some(known) = known_file(process, file) else {
+                    continue;
                 };
-                p.scanned = Some((p.faults, private, shared));
-                // Resident shared pages may be of files, which do not count.
-                (pid, private.max(p.private), shared)
-            })
-            .collect();
+                now.insert(file, known);
+                // It lost bytes: which ones, only a new look tells.
+                let cut = |k: &Known| (k.ino, k.cuts) != (known.ino, known.cuts);
+                if p.files.get(&file).is_some_and(cut) {
+                    mark(&mut p.seen, at, len, false);
+                }
+            }
+            p.files = now;
+            let known = p.known_pages();
+            let mut new = touched(process, &mut p.seen, || views(process, account));
+            // Each page took a fault. If there were more, Windows may have taken some out of the
+            // working set before this look.
+            let faults = p.faults.wrapping_sub(before.unwrap_or(0)) as usize;
+            if p.trimmed && p.known_pages().saturating_sub(known) < faults {
+                for v in views(process, account) {
+                    read_unseen(process, &v, &mut new, &mut p.seen);
+                }
+            }
+            p.scanned = Some((p.faults, new));
+        }
+        let mut common = Pages::new();
+        let mut all = Vec::new();
+        for (&pid, p) in &self.processes {
+            let Some((_, t)) = p.scanned.as_ref().filter(|_| !p.leaving) else {
+                all.push((pid, 0, 0));
+                continue;
+            };
+            add_pages(&mut common, &t.common);
+            for (file, pages) in &t.files {
+                let Some(known) = p.files.get(file) else {
+                    continue;
+                };
+                let (last, there, _) = self.files.entry(*file).or_default();
+                if (last.ino, last.cuts) != (known.ino, known.cuts) {
+                    there.clear();
+                }
+                *last = *known;
+                add_pages(there, pages);
+            }
+            // Resident shared pages may be of files, which do not count.
+            all.push((pid, t.private.max(p.private), t.shared()));
+        }
+        // A file is there for as long as it has a name or somebody uses it.
+        if let Some(any) = self.processes.values().find(|p| p.account != 0) {
+            self.files.retain(|&file, (last, pages, more)| {
+                let Some(now) = known_file(any.handle, file) else {
+                    return false;
+                };
+                let same = (now.ino, now.cuts) == (last.ino, last.cuts);
+                *last = now;
+                *more = only_touched(any.handle, file, &now, pages);
+                same
+            });
+        }
         // A large container is not looked at more than half of the time.
-        self.scan_after = Instant::now() + start.elapsed();
-        Some(all)
+        let took = start.elapsed();
+        self.scan_after = Instant::now() + took;
+        self.peak_after = Instant::now() + 9 * took;
+        let shared = bytes_of(&common) + self.written.0 + self.touched_only();
+        self.looked = Some(((self.processes.len(), most), all.clone(), shared));
+        Some((all, shared))
+    }
+
+    /// Bytes of the files in memory that were touched where they are mapped, and that no system
+    /// call wrote.
+    fn touched_only(&self) -> usize {
+        self.files.values().map(|f| f.2).sum()
     }
 
     fn adj_of(&self, pid: u32) -> i64 {
@@ -1101,24 +1430,30 @@ impl Monitor {
 
     /// The OOM killer: over the bound, the process of highest badness is killed (or suspended).
     fn check(&mut self, killed: &mut impl FnMut()) {
-        let Some(bound) = self.group.total else {
+        if self.group.memory == 0 {
             self.resume();
             return;
-        };
-        let tmpfs = self.tmpfs.0;
+        }
+        let bound = self.group.total.unwrap_or(usize::MAX);
         // Not a time to look. What is resident says nothing of the sum, since the limit bounds it:
         // taken for the sum, it would let those that wait go on.
-        let Some(all) = self.charged(bound.saturating_sub(tmpfs)) else {
+        let Some((all, shared)) = self.charged(bound) else {
             return;
         };
         let private: usize = all.iter().map(|p| p.1).sum();
-        // What is mapped of the tmpfs files is already in the shared pages.
-        let shared = all.iter().map(|p| p.2).max().unwrap_or(0).max(tmpfs);
-        let used = private + shared;
-        let swap = used.saturating_sub(self.group.memory).min(bound);
+        let there = private + shared;
+        // What those that wait are about to write.
+        let asks = |p: &Process| read_u64(p.handle, p.account + offset_of!(Account, asks));
+        let asked = self.processes.values().filter(|p| p.account != 0);
+        let used = there + asked.filter_map(asks).sum::<u64>() as usize;
+        self.room = bound.saturating_sub(used) / self.processes.len().max(1);
+        let swap = there.saturating_sub(self.group.memory).min(bound);
         self.now.reclaims += u64::from(swap > self.now.swap);
         self.now.swap = swap;
-        self.now.peak = self.now.peak.max(used.min(self.group.memory));
+        let resident = self.processes.values().map(|p| p.private).sum::<usize>();
+        let current = there.min(self.group.memory);
+        self.now.hidden = there.saturating_sub(resident + self.written.0);
+        self.now.peak = self.now.peak.max(current);
         self.now.swap_peak = self.now.swap_peak.max(swap);
         if used <= bound {
             self.held = 0;
@@ -1128,20 +1463,7 @@ impl Monitor {
         if used <= self.held {
             return;
         }
-        // Linux's badness: the pages of the process plus its adjustment in thousandths of the
-        // limit. -1000 is never killed.
-        let victim = all
-            .iter()
-            .filter(|p| !self.processes[&p.0].suspended && !self.processes[&p.0].leaving)
-            .filter_map(|p| {
-                let adj = self.adj_of(p.0);
-                (adj > -1000).then(|| {
-                    let badness = (p.1 + p.2) as i128 + i128::from(adj) * bound as i128 / 1000;
-                    (badness, p.0)
-                })
-            })
-            .max();
-        let Some((_, pid)) = victim else {
+        let Some((pid, v)) = self.victim(&all, bound) else {
             return;
         };
         self.now.ooms += 1;
@@ -1151,12 +1473,33 @@ impl Monitor {
             p.suspended = unsafe { NtSuspendProcess(p.handle) } >= 0;
             return;
         }
-        let held = all
-            .iter()
-            .find(|p| p.0 == pid)
-            .map_or(used, |v| used - v.1.min(used));
-        self.held = held;
+        // Files in memory outlive who wrote them. On Linux the container is at its bound then, and
+        // has what the victim leaves to grow in before the next kill. It passed the bound a little
+        // here: without those files it has that room above what it has now.
+        self.held = match used - self.written.0.min(used) <= bound {
+            true => used,
+            false => used - v.min(used),
+        };
         self.kill(pid, killed);
+    }
+
+    /// Whom Linux would kill (`oom_badness`), and the bytes it has: the most of its memory, resident or
+    /// swapped, with its page tables and its adjustment in thousandths of the bound. -1000 is
+    /// never killed.
+    fn victim(&self, all: &[Charge], bound: usize) -> Option<(u32, usize)> {
+        all.iter()
+            .filter(|p| !self.processes[&p.0].suspended && !self.processes[&p.0].leaving)
+            .filter_map(|&(pid, private, shared)| {
+                let adj = self.adj_of(pid);
+                (adj > -1000).then(|| {
+                    let has = private + shared;
+                    let badness = (has + self.processes[&pid].page_tables()) as i128
+                        + i128::from(adj) * bound as i128 / 1000;
+                    (badness, pid, has)
+                })
+            })
+            .max()
+            .map(|(_, pid, has)| (pid, has))
     }
 
     /// SIGKILL to one process.
@@ -1171,7 +1514,7 @@ impl Monitor {
                 p.commit >> 10,
                 p.shared_commit >> 10,
                 p.trimmed,
-                p.scanned,
+                p.scanned.as_ref().map(|s| (s.1.private, s.1.shared())),
                 p.account,
                 views(p.handle, p.account).len()
             );
@@ -1364,26 +1707,7 @@ pub fn wait(
             size_of_val(&link) as u32,
         )
     };
-    let mut m = Monitor {
-        job,
-        rescued: None,
-        port,
-        group,
-        processes: BTreeMap::new(),
-        folder,
-        known: 0,
-        id,
-        stamp: None,
-        rebalance: true,
-        scan_after: Instant::now(),
-        peak_after: Instant::now(),
-        now: Report::default(),
-        held: 0,
-        reported: Report::default(),
-        calm: 0,
-        tmpfs: (0, 0),
-        last: (0, 0, 0),
-    };
+    let mut m = Monitor::new(job, port, group, id, folder);
     // SAFETY: an unnamed timer, closed below.
     let timer = unsafe {
         CreateWaitableTimerExW(
@@ -1528,51 +1852,22 @@ mod tests {
             .try_clone_to_owned()
             .expect("copy the handle");
         let pid = child.id();
-        let process = Process {
-            handle: handle.into_raw_handle(),
-            private: 40 << 20,
-            shared: 0,
-            commit: 120 << 20,
-            shared_commit: 0,
-            faults: 0,
-            new_faults: 0,
-            refused: 0,
-            cap: 50 << 20,
-            lowest: 0,
-            floor: MIN_WS,
-            trimmed: true,
-            seen: BTreeMap::new(),
-            account: 0,
-            ack: std::ptr::null_mut(),
-            read: 0,
-            answered: 0,
-            scanned: Some((0, 60 << 20, 0)),
-            leaving: false,
-            suspended: false,
+        let own = |bytes: usize| Touched {
+            private: bytes,
+            ..Touched::default()
         };
+        let mut process = Process::new(handle.into_raw_handle());
+        process.private = 40 << 20;
+        process.commit = 120 << 20;
+        process.cap = 50 << 20;
+        process.trimmed = true;
+        process.scanned = Some((0, own(60 << 20)));
         let limits = ["memory", "memswap"].map(|k| (k.to_string(), (50 << 20).to_string()));
         let mut kv: BTreeMap<String, String> = limits.into();
         kv.insert("oom_kill_disable".to_string(), "true".to_string());
-        let mut m = Monitor {
-            job: std::ptr::null_mut(),
-            rescued: None,
-            port: std::ptr::null_mut(),
-            group: Cgroup::parse(&kv),
-            processes: BTreeMap::from([(pid, process)]),
-            folder: None,
-            known: 0,
-            id: 0,
-            stamp: None,
-            rebalance: false,
-            scan_after: Instant::now(),
-            peak_after: Instant::now(),
-            now: Report::default(),
-            held: 0,
-            reported: Report::default(),
-            calm: 0,
-            tmpfs: (0, 0),
-            last: (0, 0, 0),
-        };
+        let none = std::ptr::null_mut();
+        let mut m = Monitor::new(none, none, Cgroup::parse(&kv), 0, None);
+        m.processes.insert(pid, process);
         let mut killed = || panic!("the OOM killer is disabled");
         m.check(&mut killed);
         assert!(m.processes[&pid].suspended, "over the limit it waits");
@@ -1580,7 +1875,7 @@ mod tests {
         m.check(&mut killed);
         assert!(m.processes[&pid].suspended, "it was not looked at again");
         m.scan_after = Instant::now();
-        m.processes.get_mut(&pid).expect("listed").scanned = Some((0, 30 << 20, 0));
+        m.processes.get_mut(&pid).expect("listed").scanned = Some((0, own(30 << 20)));
         m.check(&mut killed);
         // The resident memory is what counts then: 40 MB.
         assert!(!m.processes[&pid].suspended, "there is room again");
@@ -1631,10 +1926,51 @@ mod tests {
         let looked = std::cell::Cell::new(false);
         touched(me, &mut seen, || match looked.replace(true) {
             false => Vec::new(),
-            true => vec![(view, SIZE as u64)],
+            true => vec![[view, SIZE as u64, 0, 0, 0, 0]],
         });
         assert_eq!(there(&seen), 0);
         crate::section::unmap(view);
+    }
+
+    /// As Linux counts them: a last level table for each 2 MiB touched, and what leads to it.
+    #[test]
+    fn page_tables_follow_what_is_touched() {
+        let mut p = Process::new(std::ptr::null_mut());
+        assert_eq!(p.page_tables(), PAGE);
+        mark(&mut p.seen, 0x7000_0000_0000, 4 << 20, true);
+        assert_eq!(p.page_tables(), (1 + 2 + 1 + 1) * PAGE);
+        mark(&mut p.seen, 0x10_0000, 1, true);
+        assert_eq!(p.page_tables(), (1 + 3 + 2 + 2) * PAGE);
+    }
+
+    #[test]
+    fn the_victim_is_the_one_of_linux() {
+        const M: usize = 1 << 20;
+        let folder = std::env::temp_dir().join(format!("elfo-victim-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let none = std::ptr::null_mut();
+        let mut m = Monitor::new(none, none, group(&[]), 0, Some(folder.clone()));
+        let all = [(1, 10 * M, M), (2, 60 * M, M), (3, 5 * M, 40 * M)];
+        for (pid, ..) in all {
+            m.processes.insert(pid, Process::new(none));
+        }
+        let adj = |pid: u32, v: i64| {
+            std::fs::write(folder.join(format!("elfo-adj-{pid}")), v.to_string()).expect("write");
+        };
+        let chosen = || m.victim(&all, 100 * M).map(|v| v.0);
+        // The one of most memory, whoever made it grow last.
+        assert_eq!(chosen(), Some(2));
+        // Thousandths of the bound: 61 - 20 is less than 45.
+        adj(2, -200);
+        assert_eq!(chosen(), Some(3));
+        adj(1, 400);
+        assert_eq!(chosen(), Some(1));
+        adj(1, -1000);
+        adj(3, -1000);
+        assert_eq!(chosen(), Some(2));
+        adj(2, -1000);
+        assert_eq!(chosen(), None);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -1695,6 +2031,7 @@ mod tests {
             peak: 4,
             ooms: 5,
             reclaims: 6,
+            hidden: 7,
         };
         assert_eq!(Report::parse(&r.text()), r);
         assert_eq!(Report::parse(""), Report::default());

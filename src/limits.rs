@@ -554,7 +554,7 @@ pub fn publish_to_oom_killer() {
         return;
     }
     let memory = num("memory").is_some_and(|m| m > 0);
-    crate::charge::enable(memory && num("memswap") != Some(-1));
+    crate::charge::enable(memory);
     if memory && crate::charge::publish() {
         say_where_the_account_is();
     }
@@ -564,7 +564,7 @@ pub fn publish_to_oom_killer() {
 /// The OOM killer adds up what this container uses. `update` may have set the limit since this
 /// process started, which then says where its record is.
 pub fn oom_killer_counts() -> bool {
-    if num("memory").is_none_or(|m| m <= 0) || num("memswap") == Some(-1) {
+    if num("memory").is_none_or(|m| m <= 0) {
         return false;
     }
     if !crate::charge::on() {

@@ -43,7 +43,7 @@ Job 使用以下限制：`JOB_OBJECT_LIMIT_PROCESS_MEMORY`、`JOB_OBJECT_LIMIT_A
 `run <image>` 从 manifest 中设置它们（`mem_limit`、`pids_limit`、CPU 相关键和 `deploy.resources.limits`），`update` 可以在容器运行时修改。
 
 !!! note "内存限制作用于整个容器"
-    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness（大小和 `oom_score_adj`）最高的进程，该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。程序映射但没有触碰的内存（线程栈、分配器的 arena）与 Linux 一样不计入：Job 的按进程提交上限从不低于默认的一半物理内存。容器写入自己根文件系统的文件即使被映射也不计入：它们相当于磁盘上的文件，Linux 会丢弃其页面，而不会为此杀死进程。`tmpfs` 或 `/dev/shm` 中的内容则与 Linux 一样计入。没有显式限制时，只有它生效。
+    显式设置的限制（`-m`、`mem_limit`、`update`、`ELFO_LIMIT_MEMORY`）是覆盖容器所有进程的 cgroup。Windows 内核用硬性工作集上限把它们的物理内存压在限制之内，因此永远不会超出；放不下的部分换出到页面文件，最多为 `--memory-swap` 给出的 swap（未指定时与限制相同，`-1` 表示不设上限）。超过内存加 swap 后，OOM killer 杀死 badness 最高的进程（与 Linux 的算法相同：该进程触碰过的内存，无论驻留还是已换出，包括共享内存，加上页表，再按 `oom_score_adj` 调整），该进程以 137 退出，置位 `OOMKilled` 并发出 `oom` 事件；使用 `--oom-kill-disable` 时则挂起它，直到 `update` 给出更多内存。程序映射但没有触碰的内存（线程栈、分配器的 arena）与 Linux 一样不计入：Job 的按进程提交上限从不低于默认的一半物理内存。容器写入自己根文件系统的文件即使被映射也不计入：它们相当于磁盘上的文件，Linux 会丢弃其页面，而不会为此杀死进程。`tmpfs` 或 `/dev/shm` 中的内容则与 Linux 一样计入。没有显式限制时，只有它生效。
 
 ### 卷与文件代理
 
@@ -90,6 +90,6 @@ Dockerfile 的 `RUN` 步骤使用 `ELFO_SANDBOX=0` 运行 `elfo run`。Docker �
 - AppContainer、卷权限和代理限制了 guest 能够访问主机上的哪些内容：卷之外的文件，以及按容器网络划分的网络访问。
 - guest 和加载器共享同一个 Windows 进程。guest 可以运行任意原生代码，因此 guest 的受限程度仅取决于其外围的 AppContainer 令牌。这里没有虚拟机边界。重写每个 `syscall` 是为了让 Linux 程序能够运行，并不是一道屏障：恶意的 guest 可以在自己的内存中找到 Windows 的函数并调用它们。
 - Windows 内核漏洞或 AppContainer 本身的弱点超出了 Elfo 的控制范围。
-- 物理内存由 Windows 内核限制；内存加 swap 的总量由加载器测量，因此在 OOM killer 介入之前，总量可能短暂超出上限。内存用量变化时，它每 1 到 4 ms 查看一次；没有任何变化时，间隔最长放宽到 40 ms。进程在退出、执行 `execve`、释放大段内存或有大量数据写入其内存之后，也会唤醒它并等待它处理。当 Windows 自身拒绝提供程序已映射的内存时，OOM killer 会先腾出空间，然后重新申请该页：它会结束已达到单进程提交上限的进程；若整机内存耗尽，则结束 badness 最高的进程。`memory.peak` 来自这些查看：对于被信号结束的进程，或 swap 不受限（`--memory-swap -1`）时，只计入当时驻留的内存。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
+- 物理内存由 Windows 内核限制；内存加 swap 的总量由加载器测量，因此在 OOM killer 介入之前，总量可能短暂超出上限。内存用量变化时，它每 1 到 4 ms 查看一次；没有任何变化时，间隔最长放宽到 40 ms。进程在退出、执行 `execve`、释放大段内存或有大量数据写入其内存之后，也会唤醒它并等待它处理。当 Windows 自身拒绝提供程序已映射的内存时，OOM killer 会先腾出空间，然后重新申请该页：它会结束已达到单进程提交上限的进程；若整机内存耗尽，则结束 badness 最高的进程。`memory.current`、`memory.peak` 和 `memory.swap.current` 对程序触碰过的每一页计一次，无论是否驻留；swap 不受限（`--memory-swap -1`）时以及进程被信号结束时也是如此。有三种情况因 Windows 不提供信息而未计入。只存放过零的共享匿名内存页，在被移出内存时会被 Windows 丢弃，因此在再次触碰之前不计入（每页 4 KB；用零填满远大于限制的共享内存的程序，看起来只比限制多用一点）。进程在两次查看之间触碰又归还的内存，如果每块小于 1 MB，可能不计入峰值，每块差额不到 1 MB。其他进程写入 `tmpfs` 或 `/dev/shm` 文件的内容以 4 MB 为步长上报，因此每个写入进程可能使 swap 的数值滞后最多 4 MB。那里的稀疏文件每个写入位置按 32 KB 计（`ELFO_GROWS` 步长的 1/64），而 Linux 按 4 KB 计。在 guest 自己进程内执行的限制（ulimits、I/O 速率）无法阻挡恶意代码。
 - 不要把 Elfo 当作像虚拟机那样用来隔离恶意代码的沙盒。把它用于你原本会在普通容器中运行的代码，并且对 `run` 保持 `ELFO_SANDBOX` 为默认值。
 - `exec` 仅适用于正在运行的容器。`cp`、`diff`、`export` 和 `commit` 也适用于已停止的容器:可写层保存在容器记录中,`start` 会把它还原。

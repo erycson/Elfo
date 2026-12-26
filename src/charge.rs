@@ -58,6 +58,8 @@ pub const FREE: u64 = 1 << 63;
 /// memory back, or ends the process.
 pub const LOSES: u64 = 1;
 pub const ENDS: u64 = 2;
+/// Shifts the pid of the process that ends, when it is another one (`about_to_kill`).
+pub const WHO: u32 = 8;
 /// Frees from this size on are waited for, and written data every `LARGE_WRITE`.
 const LARGE: u64 = 1 << 20;
 const LARGE_WRITE: u64 = 8 << 20;
@@ -77,8 +79,36 @@ impl Event {
     }
 }
 
-/// Mappings of files the killer is told of. What does not fit is charged.
-pub const VIEWS: usize = 2048;
+/// Views of files in memory the killer is told of. What does not fit is charged by its pages.
+pub const VIEWS: usize = 4096;
+
+/// A view of a file in memory the program shares.
+#[repr(C)]
+pub struct View {
+    /// 0 = free.
+    pub addr: AtomicU64,
+    pub len: AtomicU64,
+    /// Where the common memory has the file (`ram::Known`), 0 for one that is cache on Linux.
+    pub file: AtomicU64,
+    /// Where in the file the view begins.
+    pub off: AtomicU64,
+    /// The handle of its section in this process, and where in the section.
+    pub section: AtomicU64,
+    pub at: AtomicU64,
+}
+
+impl View {
+    const fn none() -> View {
+        View {
+            addr: AtomicU64::new(0),
+            len: AtomicU64::new(0),
+            file: AtomicU64::new(0),
+            off: AtomicU64::new(0),
+            section: AtomicU64::new(0),
+            at: AtomicU64::new(0),
+        }
+    }
+}
 
 /// Read, and `done` written, by the parent through the address the process gives it.
 #[repr(C)]
@@ -98,15 +128,19 @@ pub struct Account {
     /// Not zero in the first process of the container once its program has ended: what is left
     /// is the loader putting things away, which no limit of the program is to kill.
     pub leaving: AtomicU64,
-    /// What the `tmpfs` mounts of the container held when this process last said so, and when
-    /// that was (`now`): of all that said it, the last one counts.
-    pub tmpfs: AtomicU64,
-    pub tmpfs_at: AtomicU64,
+    /// What was written to files in memory (`ram::written`) when this process last said so, and
+    /// when that was (`now`): of all that said it, the last one counts.
+    pub files: AtomicU64,
+    pub files_at: AtomicU64,
+    /// Bytes this process is about to add to them, while it waits to be heard.
+    pub asks: AtomicU64,
+    /// What this process may take before the container reaches its bound, as the killer last knew,
+    /// and one more: 0 is not known.
+    pub room: AtomicU64,
     pub events: [Event; EVENTS],
-    /// Entries of `cached` that were ever used.
+    /// Entries of `mapped` that were ever used.
     pub views: AtomicU64,
-    /// Where the program mapped files that are cache on Linux (`addr` 0 = free).
-    pub cached: [Event; VIEWS],
+    pub mapped: [View; VIEWS],
 }
 
 pub static ACCOUNT: Account = Account {
@@ -117,11 +151,13 @@ pub static ACCOUNT: Account = Account {
     ack: AtomicU64::new(0),
     refused: AtomicU64::new(0),
     leaving: AtomicU64::new(0),
-    tmpfs: AtomicU64::new(0),
-    tmpfs_at: AtomicU64::new(0),
+    files: AtomicU64::new(0),
+    files_at: AtomicU64::new(0),
+    asks: AtomicU64::new(0),
+    room: AtomicU64::new(0),
     events: [const { Event::none() }; EVENTS],
     views: AtomicU64::new(0),
-    cached: [const { Event::none() }; VIEWS],
+    mapped: [const { View::none() }; VIEWS],
 };
 
 /// One writer at a time. Not a `Mutex`: a forked child starts it again.
@@ -140,6 +176,7 @@ pub fn enable(on: bool) {
     BUSY.store(false, SeqCst);
     PENDING.store(0, SeqCst);
     LAST[1].store(0, SeqCst);
+    ACCOUNT.asks.store(0, SeqCst);
 }
 
 /// Makes the events to wait with, once in each process the killer is told about. True when the
@@ -164,18 +201,23 @@ pub fn leaving() {
     ACCOUNT.leaving.store(1, SeqCst);
 }
 
-/// The program has `[addr, addr + len)` mapped, to share, from a file that is cache on Linux: no
-/// process is killed for its pages. Only called with the lock of the mappings held.
-pub fn cached(addr: u64, len: u64) {
+/// The program has `[addr, addr + len)` mapped, to share, from `off` on of the file in memory at
+/// `file` (0: it is cache on Linux, and no process is killed for its pages), which is what
+/// `section` has from its second value on. Only called with the lock of the mappings held.
+pub fn mapped(addr: u64, len: u64, file: u64, off: u64, section: (u64, u64)) {
     let used = ACCOUNT.views.load(SeqCst) as usize;
-    let free = ACCOUNT.cached[..used]
+    let free = ACCOUNT.mapped[..used]
         .iter()
         .position(|v| v.addr.load(SeqCst) == 0)
         .unwrap_or(used);
-    let Some(v) = ACCOUNT.cached.get(free) else {
+    let Some(v) = ACCOUNT.mapped.get(free) else {
         return;
     };
     v.len.store(len, SeqCst);
+    v.file.store(file, SeqCst);
+    v.off.store(off, SeqCst);
+    v.section.store(section.0, SeqCst);
+    v.at.store(section.1, SeqCst);
     v.addr.store(addr, SeqCst);
     if free == used {
         ACCOUNT.views.store(used as u64 + 1, SeqCst);
@@ -183,9 +225,9 @@ pub fn cached(addr: u64, len: u64) {
 }
 
 /// The view at `addr` is gone, if it was one of those. Before anything else is mapped there.
-pub fn no_longer_cached(addr: u64) {
+pub fn no_longer_mapped(addr: u64) {
     let used = ACCOUNT.views.load(SeqCst) as usize;
-    for v in &ACCOUNT.cached[..used] {
+    for v in &ACCOUNT.mapped[..used] {
         if v.addr.load(SeqCst) == addr {
             v.addr.store(0, SeqCst);
         }
@@ -260,11 +302,18 @@ pub fn freeing(addr: u64, len: u64) {
     }
     LAST[1].store(0, SeqCst);
     // Only what the killer has not seen is lost: not a large reservation, nor a thread stack
-    // that was hardly used.
-    if len >= LARGE && unseen(addr, len) >= LARGE {
+    // that was hardly used. What was written to files and not said yet is part of the peak too.
+    let enough = room().clamp(1, LARGE);
+    if len >= LARGE && (crate::files::unsaid() >= enough || unseen(addr, len) >= enough) {
+        crate::files::tell_files(true);
         heard(LOSES);
     }
     push(addr, len | FREE);
+}
+
+/// What this process may take before the container reaches its bound.
+pub fn room() -> u64 {
+    ACCOUNT.room.load(SeqCst).wrapping_sub(1)
 }
 
 /// Bytes of the committed `[addr, addr + len)` written since the killer last looked, up to
@@ -321,8 +370,15 @@ fn unseen(addr: u64, len: u64) -> u64 {
 
 /// Waits for everything up to now to be accounted: what follows loses all the memory.
 pub fn sync() {
-    crate::files::tell_tmpfs(true);
+    crate::files::tell_files(true);
     heard(ENDS);
+}
+
+/// Process `pid` ends without a word: the killer looks at it first.
+pub fn about_to_kill(pid: u32) {
+    if on() {
+        wait(push(u64::from(pid) << WHO | ENDS, 0));
+    }
 }
 
 /// A clock that all processes share, never 0.
@@ -333,16 +389,20 @@ pub fn now() -> u64 {
     v.max(1) as u64
 }
 
-/// The `tmpfs` mounts held `bytes` at `at`. Those pages are in no working set while nobody maps
-/// them, so the killer only knows of them from here. A writer has to wait (`heard`) now and then:
-/// it could otherwise fill the memory, and end, before the killer had its turn.
-pub fn tmpfs(bytes: u64, at: u64, heard: bool) {
-    ACCOUNT.tmpfs_at.store(0, SeqCst);
-    ACCOUNT.tmpfs.store(bytes, SeqCst);
-    ACCOUNT.tmpfs_at.store(at, SeqCst);
-    let seq = push(0, 0);
+/// Files in memory held `bytes` at `at`, and this process adds `more` once it was heard. Those
+/// pages are in no working set while nobody maps them, so the killer only knows of them from here.
+/// A writer has to wait (`heard`) now and then: it could otherwise fill the memory, and end or give
+/// back what it has, before the killer had its turn.
+pub fn files(bytes: u64, at: u64, more: u64, heard: bool) {
+    ACCOUNT.files_at.store(0, SeqCst);
+    ACCOUNT.files.store(bytes, SeqCst);
+    ACCOUNT.files_at.store(at, SeqCst);
     if heard {
-        wait(seq);
+        ACCOUNT.asks.store(more, SeqCst);
+        wait(push(0, 0));
+        ACCOUNT.asks.store(0, SeqCst);
+    } else {
+        push(0, 0);
     }
 }
 

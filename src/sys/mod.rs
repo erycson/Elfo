@@ -452,7 +452,7 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     if r > 0 {
         charge_read(nr, a, r as u64);
     }
-    crate::files::tell_tmpfs(false);
+    crate::files::tell_files(false);
     crate::iocount::count(nr, &a, r);
     // A file that shrinks takes its views with it (what grows is mapped on the access fault).
     const O_TRUNC: u64 = 0o1000;

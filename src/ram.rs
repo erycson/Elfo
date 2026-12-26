@@ -46,9 +46,10 @@ use crate::section::{self, GRAN, Section};
 use crate::sys::errno::{ENOMEM, EPERM};
 use common::Vector;
 use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 
 /// Default growth step.
 const STEP_DEFAULT: u64 = 2 << 20;
@@ -91,6 +92,10 @@ struct Seg {
     id: u64,
     /// Bytes committed from the start of the segment.
     with: u64,
+    /// Where a write put data: a bit for each [`part`] of the segment, and the end of the last page. What
+    /// a mapping alone commits has no memory until it is touched.
+    dirty: u64,
+    top: u64,
     /// `(pid, handle)`: the section handles that keep the section alive while the file exists; only
     /// whoever releases the segment closes them. The [`holder`] of each container that reaches the
     /// file has one, and the processes take theirs from it when they open it (see [`lazy`]); in
@@ -98,10 +103,92 @@ struct Seg {
     copies: Vector,
 }
 
+/// What a bit of `Seg::dirty` stands for in a segment of `step`: whole pages.
+fn part(step: u64) -> u64 {
+    (step / 64).max(PAGE)
+}
+
+impl Seg {
+    const HOLE: Seg = Seg {
+        id: 0,
+        with: 0,
+        dirty: 0,
+        top: 0,
+        copies: Vector::EMPTY,
+    };
+
+    /// Bytes of memory the writes took, in a segment of `step`.
+    fn written(&self, step: u64) -> u64 {
+        (u64::from(self.dirty.count_ones()) * part(step)).min(self.top)
+    }
+
+    fn write(&mut self, step: u64, from: u64, to: u64) {
+        let (a, b) = (from / part(step), to.div_ceil(part(step)));
+        self.dirty |= (u64::MAX >> (64 - (b - a))) << a;
+        self.top = self.top.max(to.next_multiple_of(PAGE));
+    }
+
+    /// `[from, to)` has no memory any more, for as much of it as a bit tells.
+    fn forget(&mut self, step: u64, from: u64, to: u64) {
+        let (a, b) = (from.div_ceil(part(step)), to / part(step));
+        // What follows the last byte written is not there either.
+        let b = if to >= self.top { 64 } else { b };
+        if a < b {
+            self.dirty &= !((u64::MAX >> (64 - (b - a))) << a);
+        }
+        if to >= self.top {
+            self.top = self.top.min(from.next_multiple_of(PAGE));
+        }
+    }
+}
+
+/// What the OOM killer, which is outside, reads of a file it knows the address of.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// Never that of another file; 0 once it is gone.
+    pub ino: u64,
+    /// Times it lost bytes: what was seen touched may not be there.
+    pub cuts: u64,
+    /// Bytes of memory the writes to it took.
+    pub written: u64,
+}
+
+/// The stretches of the file at `no` where writes put data, `(offset, bytes)`, for the OOM killer:
+/// `read` copies memory of a process that has the file.
+pub fn written_in(no: u64, read: impl Fn(u64, *mut c_void, usize) -> bool) -> Vec<(u64, u64)> {
+    let get = |field, to: *mut c_void, bytes| read(no + field as u64, to, bytes);
+    let (mut step, mut segs) = (0u64, Vector::EMPTY);
+    if !get(offset_of!(Node, step), (&raw mut step).cast(), 8)
+        || !get(
+            offset_of!(Node, segs),
+            (&raw mut segs).cast(),
+            size_of::<Vector>(),
+        )
+    {
+        return Vec::new();
+    }
+    let mut all = vec![Seg::HOLE; segs.len()];
+    let bytes = size_of_val(&all[..]);
+    if all.is_empty() || !read(segs.home(), all.as_mut_ptr().cast(), bytes) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, s) in all.iter().enumerate() {
+        for bit in (0..64).filter(|bit| s.dirty >> bit & 1 != 0) {
+            let at = bit * part(step);
+            let bytes = part(step).min(s.top.saturating_sub(at));
+            out.push((i as u64 * step + at, bytes));
+        }
+    }
+    out
+}
+
 /// The file, in the common memory.
 #[repr(C)]
 struct Node {
-    ino: u64,
+    /// First, for the killer to find it.
+    known: Known,
     attr: Attr,
     step: u64,
     /// File size, as the guest sees it (`fstat`, `lseek`).
@@ -462,11 +549,7 @@ fn release_seg(s: &mut Seg) {
         }
     }
     s.copies.release::<(u32, u32)>();
-    *s = Seg {
-        id: 0,
-        with: 0,
-        copies: Vector::EMPTY,
-    };
+    *s = Seg::HOLE;
 }
 
 /// Another process also has the file: one of its segments cannot be swapped or released, or the
@@ -481,6 +564,7 @@ fn zero(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, a: u64, b: u64) -> R
     let with = (unsafe { n.segs.slice::<Seg>() })[i].with;
     let (a, b) = (a.min(with), b.min(with));
     if a < b {
+        n.lose(i, a, b);
         let v = local(n, l, i)?.view;
         // SAFETY: [a, b) is committed in the segment's view.
         unsafe { std::ptr::write_bytes((v + a) as *mut u8, 0, (b - a) as usize) };
@@ -499,6 +583,7 @@ fn release_node(n: &mut Node, no: u64) {
     n.owners.release::<u32>();
     n.target.release::<u8>();
     n.homes.release::<u32>();
+    n.known.ino = 0;
     common::release(no, size_of::<Node>());
 }
 
@@ -768,10 +853,11 @@ fn local<'a>(n: &mut Node, l: &'a mut Vec<Option<Local>>, i: usize) -> Result<&'
         } else {
             section::duplicate_local(own_copy(copies).ok_or(-ENOMEM)?)?
         };
-        let base = match n.seals & CACHED {
-            0 => section::map(&sec, 0, n.step, PAGE_READWRITE, None)?.base,
-            _ => section::map_cache(&sec, n.step)?,
+        let place = match n.is_cache() {
+            true => section::CACHE,
+            false => section::FILES,
         };
+        let base = section::map_in(place, &sec, n.step)?;
         l[i] = Some(Local {
             id: s.id,
             sec: Arc::new(sec),
@@ -817,11 +903,7 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
     // SAFETY: vector of Seg; `i` exists.
     let mut old = unsafe { n.segs.slice::<Seg>() }[i];
     // SAFETY: same.
-    (unsafe { n.segs.slice::<Seg>() })[i] = Seg {
-        id: 0,
-        with: 0,
-        copies: Vector::EMPTY,
-    };
+    (unsafe { n.segs.slice::<Seg>() })[i] = Seg::HOLE;
     if let Err(e) = create_seg(n, i) {
         // SAFETY: same; the segment stays as it was.
         (unsafe { n.segs.slice::<Seg>() })[i] = old;
@@ -833,6 +915,11 @@ fn redo_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) -
     unsafe {
         std::ptr::copy_nonoverlapping(stale.view as *const u8, new as *mut u8, stay as usize);
     }
+    // SAFETY: same.
+    let now = &mut unsafe { n.segs.slice::<Seg>() }[i];
+    (now.dirty, now.top) = (old.dirty, old.top);
+    let step = n.step;
+    n.lose(i, stay, step);
     release_seg(&mut old);
     Ok(())
 }
@@ -867,6 +954,72 @@ fn cut_segment(n: &mut Node, l: &mut Vec<Option<Local>>, i: usize, stay: u64) ->
         zero(n, l, i, stay, with)?;
     }
     Ok(())
+}
+
+impl Node {
+    /// A write put data in `[a, b)` of segment `i`.
+    fn gain(&mut self, i: usize, a: u64, b: u64) {
+        // SAFETY: vector of Seg; `i` exists.
+        let s = &mut unsafe { self.segs.slice::<Seg>() }[i];
+        let before = s.written(self.step);
+        s.write(self.step, a, b);
+        let more = s.written(self.step) - before;
+        if more != 0 {
+            self.known.written += more;
+            if !self.is_cache() {
+                crate::files::took(more);
+            }
+        }
+    }
+
+    /// `[a, b)` of segment `i` has no memory any more.
+    fn lose(&mut self, i: usize, a: u64, b: u64) {
+        // SAFETY: vector of Seg; `i` exists.
+        let s = &mut unsafe { self.segs.slice::<Seg>() }[i];
+        let before = s.written(self.step);
+        s.forget(self.step, a, b);
+        let less = before - s.written(self.step);
+        self.known.written -= less;
+        self.known.cuts += 1;
+        if !self.is_cache() {
+            crate::files::gave_back(less);
+        }
+    }
+
+    /// Its pages are cache on Linux: of a file of the container's root, or of a server.
+    fn is_cache(&self) -> bool {
+        self.seals & CACHED != 0 || self.remote != 0
+    }
+
+    /// Whether the container of root process `root` reaches this file of the bus.
+    fn is_of(&self, root: u32) -> bool {
+        // SAFETY: the vectors are of u32.
+        let (homes, owners) = unsafe { (self.homes.slice::<u32>(), self.owners.slice::<u32>()) };
+        homes.contains(&root)
+            || !owners.is_empty() && {
+                let mine = crate::tree::pids();
+                owners.iter().any(|p| mine.contains(p))
+            }
+    }
+}
+
+/// Bytes of memory the writes to the files of the container took: `tmpfs` mounts, `/dev/shm`,
+/// memfd. What only a mapping touched is not in it, and the OOM killer finds it.
+pub fn written() -> u64 {
+    let (_t, _b) = (common::lock(), common::bus_lock());
+    let root = crate::tree::root();
+    let mut sum = 0;
+    for base in common::bases() {
+        // SAFETY: the nodes vector is of u64, of live nodes.
+        for &no in unsafe { all(base).slice::<u64>() }.iter() {
+            // SAFETY: a live node, with the locks held.
+            let n = unsafe { &*(no as *const Node) };
+            if n.known.written != 0 && !n.is_cache() && (!common::in_bus(no) || n.is_of(root)) {
+                sum += n.known.written;
+            }
+        }
+    }
+    sum
 }
 
 impl RamNode {
@@ -1076,7 +1229,7 @@ impl RamNode {
         // SAFETY: new block, zeroed (empty vectors).
         unsafe {
             let n = &mut *(no as *mut Node);
-            n.ino = ino;
+            n.known.ino = ino;
             n.attr = Attr::new(mode);
             n.step = step;
             // Only a memfd that asks accepts seals.
@@ -1105,7 +1258,7 @@ impl RamNode {
     fn peek(no: u64) -> (u64, u32) {
         // SAFETY: the node is in the namespace.
         let n = unsafe { &*(follow(no) as *const Node) };
-        (n.ino, n.attr.mode)
+        (n.known.ino, n.attr.mode)
     }
 
     /// The file at address `no`, which the namespace holds. With the lock held.
@@ -1114,7 +1267,7 @@ impl RamNode {
         // SAFETY: the node is in the namespace.
         let (ino, origin) = unsafe {
             let n = &*(no as *const Node);
-            (n.ino, n.origin)
+            (n.known.ino, n.origin)
         };
         let mut map = nodes();
         let mut open = map.get(&no).and_then(Weak::upgrade);
@@ -1192,7 +1345,7 @@ impl RamNode {
         }
         // SAFETY: node from the list; its owners are u32.
         let node = unsafe { &*(no as *const Node) };
-        if node.ino != ino {
+        if node.known.ino != ino {
             return false;
         }
         let pids = crate::tree::pids();
@@ -1286,7 +1439,7 @@ impl RamNode {
     }
 
     pub fn cached(&self) -> bool {
-        self.with(|n, _| n.seals & CACHED != 0)
+        self.with(|n, _| n.is_cache())
     }
 
     /// Do the seals forbid mapping the file as shared and writable?
@@ -1354,16 +1507,6 @@ impl RamNode {
             crate::nfs::client::revalidate(self);
         }
         self.local_size()
-    }
-
-    /// Bytes of memory the content takes.
-    pub fn memory(&self) -> u64 {
-        self.with(|n, _| {
-            // SAFETY: vector of Seg.
-            let segs = unsafe { n.segs.slice::<Seg>() };
-            let own = segs.iter().filter(|s| s.id != 0).map(|s| s.with).sum();
-            if n.image != 0 { n.len } else { own }
-        })
     }
 
     /// Copies up to `buf.len()` bytes from `off`, limited to the file size.
@@ -1441,12 +1584,7 @@ impl RamNode {
             return Err(-ENOMEM);
         }
         while n.segs.len() <= i as usize {
-            let empty = Seg {
-                id: 0,
-                with: 0,
-                copies: Vector::EMPTY,
-            };
-            n.segs.push(empty).ok_or(-ENOMEM)?;
+            n.segs.push(Seg::HOLE).ok_or(-ENOMEM)?;
         }
         Ok(())
     }
@@ -1542,6 +1680,7 @@ impl RamNode {
             unsafe {
                 std::ptr::copy(src.as_ptr(), (v + inside) as *mut u8, src.len());
             }
+            n.gain(i, inside, inside + take);
         }
         common::add_growth(n.segs.home(), end.saturating_sub(n.len));
         n.len = n.len.max(end);
@@ -1576,6 +1715,7 @@ impl RamNode {
                     }
                     let begin = i as u64 * n.step;
                     if begin >= new_len && !shared(n) {
+                        n.lose(i, 0, n.step);
                         // SAFETY: same.
                         release_seg(&mut unsafe { n.segs.slice::<Seg>() }[i]);
                         if let Some(x) = l.get_mut(i) {
@@ -1594,7 +1734,6 @@ impl RamNode {
                 }
             }
             common::add_growth(self.no(), new_len.saturating_sub(n.len));
-            crate::files::gave_back(n.len.saturating_sub(new_len));
             n.len = new_len;
             Ok(())
         })
@@ -1625,6 +1764,7 @@ impl RamNode {
                     continue;
                 }
                 if off <= begin && end >= (begin + no.step).min(len) && !shared(no) {
+                    no.lose(i, 0, no.step);
                     // SAFETY: same.
                     release_seg(&mut unsafe { no.segs.slice::<Seg>() }[i]);
                     if let Some(x) = l.get_mut(i) {
@@ -1994,6 +2134,40 @@ mod tests {
                 n.with(|no, _| unsafe { no.segs.slice::<Seg>() }.iter().all(|s| s.id == 0)),
                 "without a map, everything is loose"
             );
+        }
+    }
+
+    /// What a cgroup charges for a file in memory: the pages written, wherever they are, and not
+    /// those that are only there to be mapped.
+    #[test]
+    fn what_was_written_is_counted() {
+        let _t = lock();
+        for step in STEPS {
+            let n = RamNode::with_step(step);
+            let known = || n.with(|no, _| no.known);
+            n.set_len(4 << 20).unwrap();
+            assert_eq!(known().written, 0, "step={step}");
+            n.write_at(0, &default(5000, 1)).unwrap();
+            assert_eq!(known().written, 2 * PAGE, "step={step}");
+            n.write_at(0, &default(700 << 10, 1)).unwrap();
+            assert_eq!(known().written, 700 << 10, "step={step}");
+            // Again in the same place: nothing more.
+            n.write_at(100 << 10, &default(200 << 10, 2)).unwrap();
+            assert_eq!(known().written, 700 << 10, "step={step}");
+            // SAFETY: the memory of this process, into what the caller owns.
+            let read = |from: u64, to: *mut c_void, bytes: usize| unsafe {
+                std::ptr::copy_nonoverlapping(from as *const u8, to.cast(), bytes);
+                true
+            };
+            let all = written_in(n.address(), read);
+            assert_eq!(all.iter().map(|w| w.1).sum::<u64>(), 700 << 10);
+            assert!(all.iter().all(|w| w.0 + w.1 <= 700 << 10));
+            let cuts = known().cuts;
+            n.set_len(256 << 10).unwrap();
+            assert_eq!(known().written, 256 << 10, "step={step}");
+            assert!(known().cuts > cuts);
+            n.set_len(0).unwrap();
+            assert_eq!(known().written, 0, "step={step}");
         }
     }
 }
