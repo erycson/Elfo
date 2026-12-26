@@ -272,7 +272,8 @@ impl Drop for SctpSpace {
     }
 }
 
-fn sctp() -> bool {
+/// Whether this thread is asking about SCTP ports (see `sctp_space`).
+pub fn sctp() -> bool {
     SCTP.get()
 }
 
@@ -347,44 +348,6 @@ fn in_namespace(guest: u16, udp: bool) -> Option<u16> {
     listening(local_entries(n), key).or_else(|| listening(entries(n), key))
 }
 
-/// Whether another container of this network namespace holds guest port `guest`: Linux refuses
-/// it to a second socket, on the loopback or on any address. The host ports behind them differ,
-/// so Windows would not. An entry stays after its socket closes: only one still bound counts.
-pub fn held_elsewhere(guest: u16, udp: bool) -> bool {
-    if HOST.load(Relaxed) || detached() {
-        return false;
-    }
-    let theirs: Vec<u16> = {
-        let guard = NETWORK.lock().expect("ports");
-        let Some(n) = guard.as_ref() else {
-            return false;
-        };
-        let key = table_key(n.service, guest, udp);
-        [local_entries(n), entries(n)]
-            .into_iter()
-            .filter_map(|table| listening(table, key))
-            .collect()
-    };
-    // What this container had there itself, Windows answers for.
-    let own = real_known(guest, udp);
-    theirs
-        .into_iter()
-        .filter(|&real| own != Some(real))
-        .any(|real| bound(real, udp))
-}
-
-/// Whether a socket has the host port `real`, on a loopback address or on every address.
-fn bound(real: u16, udp: bool) -> bool {
-    ["0.0.0.0", "127.0.0.1", "::1"].into_iter().any(|ip| {
-        let tried = if udp {
-            std::net::UdpSocket::bind((ip, real)).map(drop)
-        } else {
-            std::net::TcpListener::bind((ip, real)).map(drop)
-        };
-        tried.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
-    })
-}
-
 /// The container and guest port that listen on the host port `real`.
 fn served_by(real: u16, udp: bool) -> Option<(u32, u16)> {
     let guard = NETWORK.lock().expect("ports");
@@ -404,6 +367,16 @@ pub fn namespace_name(what: &str) -> String {
     match NETWORK.lock().expect("ports").as_ref() {
         Some(n) => format!("{what}-{:016x}-{}", n.project, n.service),
         None => format!("{what}-tree-{}", tree::root()),
+    }
+}
+
+/// Where the `bind`s of this namespace are recorded. A detached container was left alone in
+/// the old one.
+pub fn bind_namespace() -> String {
+    if detached() {
+        format!("alone-{}", tree::root())
+    } else {
+        namespace_name("ip")
     }
 }
 
@@ -766,10 +739,25 @@ static BACK: Mutex<Option<HashMap<(u16, bool), u16>>> = Mutex::new(None);
 /// Every process of the container sees it.
 pub fn detach() {
     // No listener is on guest port 0: its place in the container's table says this.
-    cell(0, false).store(1, Relaxed);
+    if cell(0, false).swap(1, Relaxed) == 0 {
+        // Each lets go of the published ports it holds.
+        for pid in tree::pids() {
+            tree::wake(pid);
+        }
+    }
 }
 
-fn detached() -> bool {
+/// Whether the host port `real` is one the joined container publishes.
+pub fn publishes(real: u16, udp: bool) -> bool {
+    !HOST.load(Relaxed)
+        && PUBLISHED
+            .lock()
+            .expect("ports")
+            .iter()
+            .any(|p| p.host == real && p.udp == udp && !p.sctp)
+}
+
+pub fn detached() -> bool {
     tree::port_table().is_some() && cell(0, false).load(Relaxed) != 0
 }
 
@@ -881,7 +869,8 @@ pub fn published_sctp(guest: u16) -> Option<Port> {
 
 /// The publication of TCP or UDP guest port `guest`.
 fn published(guest: u16, udp: bool) -> Option<Port> {
-    if sctp() {
+    // The host ports of a namespace that was left are its owner's again.
+    if sctp() || detached() {
         return None;
     }
     PUBLISHED

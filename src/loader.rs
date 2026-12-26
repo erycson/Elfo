@@ -264,6 +264,9 @@ pub const VAR_HOSTNAME: &str = "ELFO_HOSTNAME";
 /// The id of the container whose network this one has (set by the parent process).
 pub const VAR_NETNS_OWNER: &str = "ELFO_NETNS_OWNER";
 
+/// What the container's networks say of its ports (`resources::Rules`, set by the parent).
+pub const VAR_NETWORK_RULES: &str = "ELFO_NETWORK_RULES";
+
 /// Runs an image (step 7): the rootfs layer lives in RAM and the volumes point to the
 /// host. `extra` replaces the manifest's `cmd`. Only returns on error.
 pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallible, String> {
@@ -284,10 +287,8 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
         shared.extend(files::etc::shared_files(&owner)?);
     }
     files::share_volumes(&shared, &m.nfs)?;
-    let container = crate::status::current_id().and_then(|id| crate::status::field(id, "name"));
-    let rules = container
-        .as_deref()
-        .map(|c| crate::resources::network_rules(&crate::netns::owner(c)))
+    let rules = std::env::var(VAR_NETWORK_RULES)
+        .map(|t| crate::resources::Rules::from_field(&t))
         .unwrap_or_default();
     let mut ports = m.ports.clone();
     // A port published by the joined container leads to whoever listens on it in the namespace.

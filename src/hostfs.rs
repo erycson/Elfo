@@ -308,9 +308,9 @@ pub fn release_child_channel(new: Option<(usize, usize)>) {
 
 /// A published socket made by the broker outside the AppContainer (see
 /// [`crate::files::socket::socket_outside`]): a socket handle of this process.
-pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> io::Result<usize> {
+pub fn socket_outside(at: &[u8], udp: bool, v6only: bool, shared: bool) -> io::Result<usize> {
     let mut m = Msg::new(OP_SOCKET);
-    m.u8(u8::from(udp) | u8::from(v6only) << 1);
+    m.u8(u8::from(udp) | u8::from(v6only) << 1 | u8::from(shared) << 2);
     for &b in at {
         m.u8(b);
     }
@@ -1985,7 +1985,8 @@ impl Broker {
                 {
                     return Err(denied());
                 }
-                let s = crate::files::socket::socket_outside(at, udp, flags & 2 != 0)?;
+                let s =
+                    crate::files::socket::socket_outside(at, udp, flags & 2 != 0, flags & 4 != 0)?;
                 let h = duplicate_for(s as HANDLE, target);
                 // SAFETY: the guest has its own handle now; this one is ours to close.
                 unsafe { windows_sys::Win32::Networking::WinSock::closesocket(s) };

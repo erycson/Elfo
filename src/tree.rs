@@ -667,6 +667,9 @@ fn listen() {
                 // Orphans given to a subreaper ring the same bell. Not in `receive`, which
                 // `wait` calls holding the list of children.
                 crate::process::adopt_given();
+                if crate::ports::detached() {
+                    crate::files::leave_published();
+                }
                 again = if threads::unheeded() { 1 } else { INFINITE };
             }
         });

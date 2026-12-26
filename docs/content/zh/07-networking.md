@@ -34,7 +34,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 | `none` | 只有 `lo`：loopback 和未指定地址可用；其他一律以 `ENETUNREACH` 失败 |
 | `internal` 网络 | 相同的封闭行为，仅具有 `privateNetworkClientServer` capability |
 
-当服务的所有网络都是 internal 时，该服务被视为 `internal`。服务引用了未声明的网络会报错。
+所有网络都是 internal 的容器不发布任何端口。当服务的所有网络都是 internal 时，该服务被视为 `internal`。服务引用了未声明的网络会报错。
 
 ## 地址与网络
 
@@ -47,7 +47,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字及其队列，先关闭的 TCP 连接会在 `TIME_WAIT` 中保留 60 秒，因此 `netstat` 和 `ss`（busybox 与 iproute2）可用，`-p` 会给出持有各套接字的容器进程。使用 `network_mode: host` 时还会列出 Windows 的 TCP 和 UDP 套接字。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 - 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
-- `--network container:x`（与 `--net`、API 的 `HostConfig.NetworkMode` 以及 Compose 的 `network_mode: container:x` 或 `service:x` 相同）加入 `x` 的网络命名空间：两者共享主机名、网络接口、`localhost` 和端口，`/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 是相同的文件，一方写入的内容另一方可见。其中一个容器监听的端口，对其他容器而言已被占用（`EADDRINUSE`）。当 `x` 停止或重新启动时，加入它的容器与 Docker 一样只剩回环接口，直到自身重新启动。`inspect` 显示 `container:<x 的 id>`。容器启动时 `x` 必须在运行，`-p`、`-P`、`--expose`、`--hostname`、`--dns`、`--add-host`、`--mac-address`、`--link`、`--ip` 和 `--network-alias` 会以 Docker 的消息被拒绝。加入的容器中程序监听的端口，可通过 `x` 为该端口发布的端口访问。
+- `--network container:x`（与 `--net`、API 的 `HostConfig.NetworkMode` 以及 Compose 的 `network_mode: container:x` 或 `service:x` 相同）加入 `x` 的网络命名空间：两者共享主机名、网络接口、`localhost` 和端口，`/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 是相同的文件，一方写入的内容另一方可见。其中一个容器监听的端口，对其他容器而言已被占用（`EADDRINUSE`），规则与 Linux 相同：同一用户、且全部设置了 `SO_REUSEPORT` 的套接字可以共用该端口，设置了 `SO_REUSEADDR` 的 UDP 套接字也可以。当 `x` 停止或重新启动时，加入它的容器与 Docker 一样只剩回环接口，直到自身重新启动，并释放它正在监听的已发布端口。`inspect` 显示 `container:<x 的 id>`。容器启动时 `x` 必须在运行，`-p`、`-P`、`--expose`、`--hostname`、`--dns`、`--add-host`、`--mac-address`、`--link`、`--ip` 和 `--network-alias` 会以 Docker 的消息被拒绝。加入的容器中程序监听的端口，可通过 `x` 为该端口发布的端口访问。
 - `ping` 和 `ping6` 可用，支持数据报 ICMP 套接字和原始套接字（需要 `NET_RAW`，可用 `--cap-drop` 去除）。容器和网关由加载器应答；其他目标通过 Windows 的 ICMP 函数询问，无需管理员权限。应答中的生存时间来自 Windows（IPv6 下 Windows 不提供，记为 64），原始套接字只发送回显请求。
 
 到某个容器地址的连接会被路由到它实际监听的宿主机端口。映射保存在名为 `Local\elfo-net-<hash>` 的共享内存段中。无人监听的端口会拒绝连接，子网中未使用的地址不可达（`EHOSTUNREACH`），没有共同网络的容器互相访问不到。

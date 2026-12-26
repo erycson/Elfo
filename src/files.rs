@@ -3032,6 +3032,23 @@ pub fn only_stdio(from: [u64; 3]) {
     }
 }
 
+/// This container's network was left alone (`ports::detach`): the host ports it publishes are
+/// for whoever starts in it next.
+pub fn leave_published() {
+    let sockets: Vec<Arc<socket::Socket>> = with(|t| {
+        t.fds
+            .iter()
+            .filter_map(|e| match e {
+                Some(Fd::Socket(s)) => Some(Arc::clone(s)),
+                _ => None,
+            })
+            .collect()
+    });
+    for s in sockets {
+        s.leave_published();
+    }
+}
+
 /// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
     let gone = with(|t| {

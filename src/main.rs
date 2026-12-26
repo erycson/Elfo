@@ -602,8 +602,15 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             containers::read(&owner).remove("id")
         });
     // The manifest limits apply through the Job Object.
+    let network_rules = status::current_id()
+        .and_then(|id| status::get(id, "name"))
+        .map(|n| resources::network_rules(&netns::owner(&n)).field());
     // SAFETY: there is still only one thread, before any loader work.
     unsafe {
+        match network_rules {
+            Some(rules) => env::set_var(loader::VAR_NETWORK_RULES, rules),
+            None => env::remove_var(loader::VAR_NETWORK_RULES),
+        }
         match netns_owner {
             Some(id) => env::set_var(loader::VAR_NETNS_OWNER, id),
             None => env::remove_var(loader::VAR_NETNS_OWNER),

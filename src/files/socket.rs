@@ -7,6 +7,7 @@
 
 mod accepting;
 mod beside;
+pub mod binds;
 pub mod closing;
 pub mod icmp;
 mod multihoming;
@@ -461,6 +462,8 @@ pub struct Socket {
     /// one, and the interface its connection goes through (0 = not connected).
     held: AtomicUsize,
     interface: AtomicU32,
+    /// Others may take the host port too (`binds::Bind::host_shareable`).
+    shareable: AtomicBool,
     /// Abstract name: file opened without sharing while the socket exists.
     ownership: Mutex<Option<std::fs::File>>,
     /// AF_UNIX: what ties this end to the other for `SCM_RIGHTS` (0 = nothing).
@@ -569,7 +572,12 @@ fn raw(family: i32, kind: i32) -> Result<ws::SOCKET, i64> {
 
 /// The published socket of a container in an AppContainer, made by the parent outside it:
 /// bound to `at` (a host `sockaddr`) and, for TCP, listening.
-pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> std::io::Result<ws::SOCKET> {
+pub fn socket_outside(
+    at: &[u8],
+    udp: bool,
+    v6only: bool,
+    shared: bool,
+) -> std::io::Result<ws::SOCKET> {
     start();
     let last = || {
         // SAFETY: no preconditions.
@@ -589,6 +597,10 @@ pub fn socket_outside(at: &[u8], udp: bool, v6only: bool) -> std::io::Result<ws:
             ws::IPV6_V6ONLY,
             &u32::from(v6only).to_le_bytes(),
         );
+    }
+    // Another socket of the container already has the port, which Linux lets this one take too.
+    if shared {
+        option_host(s, ws::SOL_SOCKET, ws::SO_REUSEADDR, &1u32.to_le_bytes());
     }
     // SAFETY: `at` is a sockaddr of the given size; `s` is open.
     let ok = unsafe {
@@ -1180,6 +1192,7 @@ impl Socket {
             backlog: AtomicU32::new(0),
             closed_first: AtomicBool::new(false),
             interface: AtomicU32::new(0),
+            shareable: AtomicBool::new(false),
             ownership: Mutex::new(None),
             channel: AtomicU64::new(0),
             side: AtomicU32::new(0),
@@ -1406,6 +1419,79 @@ impl Socket {
         matches!(self.domain, AF_INET | AF_INET6) && matches!(self.kind, SOCK_STREAM | SOCK_DGRAM)
     }
 
+    /// Gives back the published host port this socket holds: a listener goes on, for the
+    /// container's own connections, on a port of the system's choosing.
+    pub fn leave_published(&self) {
+        if !self.map_ports() {
+            return;
+        }
+        // Whoever starts in the namespace that was left finds every port free.
+        binds::forget_one(&crate::ports::namespace_name("ip"), self.ino);
+        let outer = self.outer.swap(0, Ordering::AcqRel);
+        if outer != 0 {
+            // SAFETY: it belonged to this socket alone.
+            unsafe { ws::closesocket(outer as ws::SOCKET) };
+        }
+        *lock(&self.outer_at) = None;
+        let udp = self.kind == SOCK_DGRAM;
+        let Ok(mut h) = self.name_host() else { return };
+        let real = port_of(&h);
+        if !crate::ports::publishes(real, udp) {
+            return;
+        }
+        h[2..4].fill(0);
+        // `-p 127.0.0.2:..` binds there; inside, the loopback must still reach it.
+        if let Some((ip, _)) = crate::ports::address_of(&h)
+            && !ip.is_loopback()
+        {
+            if h.len() >= 24 {
+                h[8..24].fill(0);
+            } else {
+                h[4..8].fill(0);
+            }
+        }
+        let _p = crate::threads::port_host();
+        let Ok(new) = raw(family_host(self.domain, self.kind), self.kind as i32) else {
+            return;
+        };
+        for (level, name, value) in lock(&self.connection.options).iter() {
+            option_host(new, *level, *name, value);
+        }
+        // SAFETY: a sockaddr of the given size, on a socket just made.
+        let ok = unsafe {
+            ws::bind(new, h.as_ptr().cast(), h.len() as i32) == 0
+                && (!self.listening.load(Ordering::Relaxed)
+                    || ws::listen(new, self.backlog.load(Ordering::Relaxed).max(1) as i32) == 0)
+        };
+        if !ok {
+            // SAFETY: ours.
+            unsafe { ws::closesocket(new) };
+            return;
+        }
+        let guest = crate::ports::from_real(real, udp);
+        self.connection.adopt(new);
+        if let Ok(n) = self.name_host() {
+            crate::ports::register(guest, port_of(&n), udp, false);
+        }
+    }
+
+    /// This socket's `bind` of `port` on `ip`, as the other sockets compare it.
+    fn claim(&self, port: u16, ip: IpAddr) -> binds::Bind {
+        binds::Bind {
+            port,
+            udp: self.kind == SOCK_DGRAM,
+            sctp: crate::ports::sctp(),
+            ip,
+            v6only: self.domain == AF_INET6
+                && self
+                    .getsockopt(41, 26)
+                    .is_ok_and(|v| v.first().is_some_and(|&b| b != 0)),
+            reuse_address: self.stored_on(1, 2),
+            reuse_port: self.stored_on(1, 15),
+            uid: crate::cred::euid(),
+        }
+    }
+
     fn link_host(&self, h: &[u8]) -> Result<(), i64> {
         // SAFETY: sockaddr of the given size.
         let r = unsafe { ws::bind(self.s(), h.as_ptr().cast(), h.len() as i32) };
@@ -1513,7 +1599,8 @@ impl Socket {
         };
         let v6only =
             at[0] == 23 && option(ws::IPPROTO_IPV6, ws::IPV6_V6ONLY).is_some_and(|v| v[0] != 0);
-        let o = crate::hostfs::socket_outside(at, self.kind == SOCK_DGRAM, v6only)
+        let shared = self.shareable.load(Ordering::Relaxed);
+        let o = crate::hostfs::socket_outside(at, self.kind == SOCK_DGRAM, v6only, shared)
             .map_err(|e| translate(e.raw_os_error().unwrap_or(0)))?;
         for (level, name) in [
             (ws::IPPROTO_TCP, ws::TCP_NODELAY),
@@ -1786,9 +1873,14 @@ impl Socket {
                     }
                 }
             }
-            if map && crate::ports::held_elsewhere(guest, udp) {
-                return Err(-EADDRINUSE);
-            }
+            // What the other sockets on the port mean, before the host is asked.
+            let asked = map.then(|| crate::ports::address_of(&to_host(end, self.domain).ok()?));
+            let asked = asked.flatten().map(|(ip, _)| self.claim(guest, ip));
+            let namespace = crate::ports::bind_namespace();
+            let others = match &asked {
+                Some(claim) if self.hold() => binds::take(&namespace, self.ino, claim, true)?,
+                _ => binds::Beside::default(),
+            };
             if map && private {
                 h[2..4].copy_from_slice(&crate::ports::to_bind_private(guest, udp).to_be_bytes());
             } else if map {
@@ -1809,7 +1901,20 @@ impl Socket {
                     }
                 }
             }
-            self.link_host(&h)?;
+            if let Some(real) = others.real {
+                h[2..4].copy_from_slice(&real.to_be_bytes());
+            } else if others.apart {
+                h[2..4].fill(0);
+                outer = None;
+            }
+            if asked.is_some_and(|c| c.host_shareable()) {
+                self.shareable.store(true, Ordering::Relaxed);
+                self.host_option(ws::SOL_SOCKET, ws::SO_REUSEADDR, &1u32.to_le_bytes())?;
+            }
+            if let Err(e) = self.link_host(&h) {
+                binds::forget_one(&namespace, self.ino);
+                return Err(e);
+            }
             if map {
                 let n = self.name_host()?;
                 if let Some((at, port)) = outer {
@@ -1820,7 +1925,20 @@ impl Socket {
                         *lock(&self.outer_at) = Some(at);
                     }
                 }
-                crate::ports::register(guest, u16::from_be_bytes([n[2], n[3]]), udp, private);
+                let real = u16::from_be_bytes([n[2], n[3]]);
+                // One that another container reaches keeps the name it is reached by.
+                crate::ports::register(guest, real, udp, private && !others.public);
+                binds::at(&namespace, self.ino, real, !private);
+            } else if self.map_ports() {
+                // A port the system picked is as taken as any other.
+                let real = port_of(&self.name_host()?);
+                let port = crate::ports::from_real(real, udp);
+                if let Some((ip, _)) = crate::ports::address_of(&to_host(end, self.domain)?)
+                    && self.hold()
+                {
+                    binds::take(&namespace, self.ino, &self.claim(port, ip), false)?;
+                    binds::at(&namespace, self.ino, real, !private);
+                }
             }
             if let Some(ip) = shown {
                 let port = crate::ports::from_real(self.port(), udp);
@@ -2118,6 +2236,9 @@ impl Socket {
         let _space = self.port_space();
         if self.kind == SOCK_DGRAM {
             return Err(-EOPNOTSUPP);
+        }
+        if self.map_ports() && self.protocol != sctp::IPPROTO_SCTP {
+            binds::listen(&crate::ports::bind_namespace(), self.ino)?;
         }
         // SAFETY: open socket.
         if unsafe { ws::listen(self.s(), queue.max(1)) } != 0 {
@@ -3259,6 +3380,17 @@ impl Socket {
         }
         if so_stored(level, name) {
             lock(&self.stored).insert((level, name), value.to_vec());
+            if matches!((level, name), (1, 2 | 15))
+                && self.map_ports()
+                && self.held.load(Ordering::Relaxed) != 0
+            {
+                binds::options(
+                    &crate::ports::bind_namespace(),
+                    self.ino,
+                    self.stored_on(1, 2),
+                    self.stored_on(1, 15),
+                );
+            }
             // SO_PASSCRED: the end is what asks, whoever else has it open.
             if (level, name) == (1, 16)
                 && let Some((c, side)) = self.channel()

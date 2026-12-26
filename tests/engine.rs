@@ -3416,3 +3416,235 @@ fn exec_beside_a_first_process_without_a_standard_input() {
     assert!(text(&got).contains("healthy"), "{}", describe(&got));
     ok(&["rm", "-f", "elfonc-x"]);
 }
+
+/// `elfo` with `ELFO_SANDBOX` as given ("" leaves it unset).
+fn elfo_boxed(home: &Path, sandbox: &str, args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_elfo"));
+    command
+        .args(args)
+        .env("ELFO_HOME", home)
+        .env_remove("ELFO_SANDBOX")
+        .stdin(Stdio::null());
+    if !sandbox.is_empty() {
+        command.env("ELFO_SANDBOX", sandbox);
+    }
+    command.output_in_time().expect("run the loader")
+}
+
+/// The image `ru`: busybox and the `reuse` fixture.
+fn reuse_image(home: &Path, ctx: &Path) -> bool {
+    let busybox = fixture("alpine/busybox");
+    if !busybox.is_file() {
+        return false;
+    }
+    std::fs::copy(&busybox, ctx.join("busybox")).expect("copy");
+    std::fs::copy(fixture("musl/reuse"), ctx.join("reuse")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY busybox /bin/busybox\nCOPY reuse /bin/reuse\n",
+    )
+    .expect("write");
+    let o = elfo(home, &["build", "-t", "ru", ctx.to_str().expect("utf8")]);
+    assert!(o.status.success(), "{}", describe(&o));
+    true
+}
+
+/// `EADDRINUSE` where Linux gives it and only there, in one container and in two of a network;
+/// a joined container left alone gives the published ports back.
+#[test]
+fn ports_taken_as_linux_takes_them() {
+    let (home, ctx) = (folder("home-reuse"), folder("ctx-reuse"));
+    if !reuse_image(&home, &ctx) {
+        return;
+    }
+    for sandbox in ["", "0"] {
+        let run = |args: &[&str]| elfo_boxed(&home, sandbox, args);
+        let ok = |args: &[&str]| {
+            let o = run(args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        let rules = ok(&["run", "--rm", "ru", "/bin/reuse", "rules"]);
+        assert_eq!(rules, "rules ok\n");
+
+        let (port, shared) = (free_port(), free_port());
+        let (publish, publish_shared) = (format!("{port}:7000"), format!("{shared}:7300"));
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            "elfonc-t",
+            "-p",
+            &publish,
+            "-p",
+            &publish_shared,
+            "ru",
+            "/bin/reuse",
+            "hold",
+            "tcp",
+            "0.0.0.0",
+            "7300",
+            "p",
+            "90",
+            "first",
+        ]);
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            "elfonc-j",
+            "--network",
+            "container:elfonc-t",
+            "ru",
+            "/bin/reuse",
+            "hold",
+            "tcp",
+            "0.0.0.0",
+            "7000",
+            "-",
+            "90",
+            "joined",
+        ]);
+        assert_eq!(fetched(port), "joined\n");
+        assert_eq!(fetched(shared), "first\n");
+        for (address, options, answer) in [
+            ("0.0.0.0", "p", "ok\n"),
+            ("0.0.0.0", "-", "EADDRINUSE\n"),
+            ("0.0.0.0", "a", "EADDRINUSE\n"),
+            ("0.0.0.0", "pu", "EADDRINUSE\n"),
+            ("127.0.0.1", "-", "EADDRINUSE\n"),
+        ] {
+            let o = run(&[
+                "exec",
+                "elfonc-j",
+                "/bin/reuse",
+                "try",
+                "tcp",
+                address,
+                "7300",
+                options,
+            ]);
+            assert_eq!(text(&o), answer, "{address} {options}: {}", describe(&o));
+        }
+        // A second listener with SO_REUSEPORT, in the other container: the port is served.
+        ok(&[
+            "exec",
+            "-d",
+            "elfonc-j",
+            "/bin/reuse",
+            "hold",
+            "tcp",
+            "0.0.0.0",
+            "7300",
+            "p",
+            "60",
+            "second",
+        ]);
+        assert!(["first\n", "second\n"].contains(&fetched(shared).as_str()));
+
+        // The published port the joined container served is the restarted target's to serve.
+        ok(&["restart", "-t", "1", "elfonc-t"]);
+        assert_eq!(fetched(shared), "first\n", "{sandbox}");
+        ok(&[
+            "exec",
+            "-d",
+            "elfonc-t",
+            "/bin/reuse",
+            "hold",
+            "tcp",
+            "0.0.0.0",
+            "7000",
+            "-",
+            "60",
+            "target",
+        ]);
+        assert_eq!(fetched(port), "target\n", "{sandbox}");
+        // The joined one still serves itself on its own loopback.
+        let inside = ok(&[
+            "exec",
+            "elfonc-j",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            &get("127.0.0.1", 7000),
+        ]);
+        assert_eq!(inside, "joined\n");
+        ok(&["rm", "-f", "elfonc-t", "elfonc-j"]);
+    }
+}
+
+/// What the networks of a container say of its published ports, with and without the sandbox:
+/// the address they are bound to, and none on an internal network.
+#[test]
+fn network_rules_of_a_plain_run() {
+    let (home, ctx) = (folder("home-rules"), folder("ctx-rules"));
+    if !reuse_image(&home, &ctx) {
+        return;
+    }
+    // An address of the machine besides the loopback, if it has one.
+    let lan = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("10.255.255.255:1").and_then(|()| s.local_addr()))
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    let reached = |ip: std::net::IpAddr, port| {
+        let to = std::net::SocketAddr::new(ip, port);
+        std::net::TcpStream::connect_timeout(&to, std::time::Duration::from_secs(5)).is_ok()
+    };
+    for args in [
+        &["network", "create", "--internal", "inside"][..],
+        &[
+            "network",
+            "create",
+            "-o",
+            "com.docker.network.bridge.host_binding_ipv4=127.0.0.1",
+            "local",
+        ],
+    ] {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+    }
+    for sandbox in ["", "0"] {
+        for (network, ip, published) in [
+            ("bridge", "127.0.0.1:", true),
+            ("local", "", true),
+            ("inside", "", false),
+        ] {
+            let port = free_port();
+            let publish = format!("{ip}{port}:7000");
+            let o = elfo_boxed(
+                &home,
+                sandbox,
+                &[
+                    "run",
+                    "-d",
+                    "--name",
+                    "elfonc-r",
+                    "--network",
+                    network,
+                    "-p",
+                    &publish,
+                    "ru",
+                    "/bin/reuse",
+                    "hold",
+                    "tcp",
+                    "0.0.0.0",
+                    "7000",
+                    "-",
+                    "60",
+                    "hi",
+                ],
+            );
+            assert!(o.status.success(), "{}", describe(&o));
+            let logs = until(&home, &["logs", "elfonc-r"], |o| text(o).contains("ok"));
+            assert_eq!(text(&logs), "ok\n");
+            let local = reached([127, 0, 0, 1].into(), port);
+            assert_eq!(local, published, "{network} {sandbox}");
+            if let Some(lan) = lan {
+                assert!(!reached(lan, port), "{network} {sandbox}");
+            }
+            let o = elfo(&home, &["rm", "-f", "elfonc-r"]);
+            assert!(o.status.success(), "{}", describe(&o));
+        }
+    }
+}

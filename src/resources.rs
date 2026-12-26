@@ -1687,9 +1687,31 @@ pub struct Rules {
     pub closed: bool,
     /// `com.docker.network.bridge.host_binding_ipv4`: where ports without an address listen.
     pub host_ip: Option<String>,
-    /// Every network is macvlan or ipvlan: the container has its own address on the wire and
-    /// publishes no ports.
+    /// Every network is internal, or macvlan or ipvlan (the container then has its own address
+    /// on the wire): no port is published.
     pub no_publish: bool,
+}
+
+impl Rules {
+    /// The form the parent process hands the loader, which in the sandbox cannot read the
+    /// records of containers and networks.
+    pub fn field(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            u8::from(self.closed),
+            u8::from(self.no_publish),
+            self.host_ip.as_deref().unwrap_or_default()
+        )
+    }
+
+    pub fn from_field(t: &str) -> Self {
+        let mut f = t.split('|');
+        Rules {
+            closed: f.next() == Some("1"),
+            no_publish: f.next() == Some("1"),
+            host_ip: f.next().filter(|ip| !ip.is_empty()).map(str::to_string),
+        }
+    }
 }
 
 fn option(net: &str, key: &str) -> Option<String> {
@@ -1710,10 +1732,9 @@ pub fn network_rules(name: &str) -> Rules {
         .find_map(|(n, _)| option(n, "com.docker.network.bridge.host_binding_ipv4"));
     let no_publish = !nets.is_empty()
         && nets.iter().all(|(n, _)| {
-            matches!(
-                network_meta(n)["driver"].as_str(),
-                Some("macvlan" | "ipvlan")
-            )
+            let meta = network_meta(n);
+            meta["internal"] == true
+                || matches!(meta["driver"].as_str(), Some("macvlan" | "ipvlan"))
         });
     Rules {
         closed,

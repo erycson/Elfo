@@ -69,6 +69,14 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A port is taken where Linux says so: `127.0.0.1:P` could be bound beside `0.0.0.0:P` in one container, which now
+  gives `EADDRINUSE`, and sockets that share a port with `SO_REUSEPORT`, of the same user, or UDP sockets with
+  `SO_REUSEADDR`, share it in one container and across the containers of one network.
+- A container on an internal network publishes no ports. In the AppContainer, which is the default, what the networks
+  say of published ports was not applied at all: internal networks, `com.docker.network.bridge.host_binding_ipv4`
+  and macvlan and ipvlan.
+- A container that joined the network of another and was left without it lets go of the published ports it listened
+  on, so the other serves them when started again.
 - `run --sig-proxy=false` and `start -a` of a container with a terminal follow Docker's rules for signals, and an `exec`
   whose client is gone goes on.
 - `run` and `create` take their short options joined in any order: `-di` was refused, `-dit` lost the terminal and the
