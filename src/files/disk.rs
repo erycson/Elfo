@@ -265,8 +265,51 @@ pub fn size_and_time(path: &Path) -> Option<(u64, u64)> {
     Some((m.file_size(), m.last_write_time()))
 }
 
+/// The name the kernel gives `path`, when it only needs its prefix: a drive and names that no rule
+/// of Win32 changes.
+fn kernel_name(path: &Path) -> Option<Vec<u16>> {
+    const PREFIX: &[u8] = br"\??\";
+    const DEVICES: [&[u8]; 6] = [b"con", b"prn", b"aux", b"nul", b"com", b"lpt"];
+    let text = path.as_os_str().as_encoded_bytes();
+    let [drive, b':', b'\\', names @ ..] = text else {
+        return None;
+    };
+    let kept = |name: &[u8]| !matches!(name, [] | [.., b'.' | b' ']);
+    let mut last: &[u8] = &[];
+    let plain = names.split(|&c| c == b'\\').all(|name| {
+        last = name;
+        kept(name) && !name.contains(&b'/')
+    });
+    let device = |name: &[u8]| {
+        let first = name.get(..3);
+        first.is_some_and(|f| DEVICES.iter().any(|d| f.eq_ignore_ascii_case(d)))
+    };
+    if !drive.is_ascii_alphabetic() || !plain || device(last) {
+        return None;
+    }
+    let mut name = Vec::with_capacity(PREFIX.len() + text.len());
+    name.extend(PREFIX.iter().map(|&c| u16::from(c)));
+    if text.is_ascii() {
+        name.extend(text.iter().map(|&c| u16::from(c)));
+    } else {
+        name.extend(path.as_os_str().encode_wide());
+    }
+    (size_of_val(&name[..]) <= usize::from(u16::MAX)).then_some(name)
+}
+
 /// Asks about a name without opening it: the status and the answer.
 fn ask_name(path: &Path) -> Option<(NTSTATUS, StatLx)> {
+    let mut name = kernel_name(path).or_else(|| translated(path))?;
+    let bytes = size_of_val(&name[..]) as u16;
+    Some(ask_kernel(&UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    }))
+}
+
+/// The name the kernel gives any path, by the rules of Win32.
+fn translated(path: &Path) -> Option<Vec<u16>> {
     let dos: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut name = UNICODE_STRING {
         Length: 0,
@@ -280,10 +323,19 @@ fn ask_name(path: &Path) -> Option<(NTSTATUS, StatLx)> {
     if made < 0 {
         return None;
     }
+    // SAFETY: the buffer made above, of that length in bytes, read before it is freed, once.
+    unsafe {
+        let text = std::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2).to_vec();
+        RtlFreeUnicodeString(&mut name);
+        Some(text)
+    }
+}
+
+fn ask_kernel(name: &UNICODE_STRING) -> (NTSTATUS, StatLx) {
     let object = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: null_mut(),
-        ObjectName: &name,
+        ObjectName: name,
         Attributes: OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: std::ptr::null(),
         SecurityQualityOfService: std::ptr::null(),
@@ -291,19 +343,17 @@ fn ask_name(path: &Path) -> Option<(NTSTATUS, StatLx)> {
     let mut s = StatLx::default();
     // SAFETY: the structure is only integers.
     let mut io: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
-    // SAFETY: the name and the buffers live across the call; the name is freed once, after it.
+    // SAFETY: the name and the buffers live across the call.
     let status = unsafe {
-        let status = NtQueryInformationByName(
+        NtQueryInformationByName(
             &object,
             &mut io,
             (&raw mut s).cast(),
             size_of::<StatLx>() as u32,
             FILE_STAT_LX_INFORMATION,
-        );
-        RtlFreeUnicodeString(&mut name);
-        status
+        )
     };
-    Some((status, s))
+    (status, s)
 }
 
 /// The status and the attributes of a name, asked without opening it. `None`: the file system does
@@ -802,6 +852,36 @@ pub fn punch_open(f: &File, off: u64, n: u64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_for_the_kernel_is_the_one_windows_makes() {
+        for (path, short) in [
+            (r"C:\a\b.c\d e", true),
+            ("d:\\a\\\u{e9}\\\u{1f600}", true),
+            (r"C:\nul\console\a", true),
+            (r"C:\", false),
+            (r"C:", false),
+            (r"C:a", false),
+            (r"C:\a\", false),
+            (r"C:\a\.\b", false),
+            (r"C:\a\..\b", false),
+            (r"C:\a.\b", false),
+            (r"C:\a ", false),
+            (r"C:\a/b", false),
+            (r"C:\a\NUL", false),
+            (r"C:\a\com1.txt", false),
+            (r"\\server\share\a", false),
+            (r"\\?\C:\a", false),
+            ("a", false),
+        ] {
+            let path = Path::new(path);
+            let made = kernel_name(path);
+            assert_eq!(made.is_some(), short, "{path:?}");
+            if short {
+                assert_eq!(made, translated(path), "{path:?}");
+            }
+        }
+    }
 
     #[test]
     fn the_one_call_stat_says_what_the_open_one_does() {

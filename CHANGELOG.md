@@ -50,6 +50,9 @@ All notable changes to this project are written here. The format follows
 - The processes of a container fork at the same time: only what the child is listed in is changed under the
   lock they share, and no longer the clone made. 8 processes that fork at once went from 265 forks per second to 893,
   and 16 from 252 to 1,149.
+- A name that is not there costs what it did in 0.2.4 again: Elfo looks for what a process killed in the middle of a rename
+  left once per folder, and no longer for each name. A `stat` of one in a named volume went from 47 us to 32, in a folder
+  that is not there either from 102 to 61, and a process that reads the files of a volume from 3,864 files per second to 4,148.
 
 ### Added
 

@@ -539,6 +539,7 @@ impl Journal {
                 }
             }
         }
+        crate::ram::common::journals().fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(journal)
     }
 
@@ -817,6 +818,17 @@ mod tests {
         assert!(recover_missing(&b.join("deep").join("name")));
         assert!(b.is_dir());
         assert_eq!(left(&top), 0);
+        // Also where many names were looked for already, whatever the name.
+        for name in ["b", "other"] {
+            (0..5).for_each(|_| assert!(!recover_missing(&top.join("none"))));
+            drop(Journal::start(ASIDE, [&a, &b], [&aside]).expect("a journal"));
+            step(&b, &aside, false).expect("aside");
+            for _ in 0..2 {
+                recover_missing(&top.join(name));
+            }
+            assert!(b.is_dir(), "{name}");
+            assert_eq!(left(&top), 0, "{name}");
+        }
 
         // Programs look for many names that are not there: it opens nothing.
         let file = a.join("in").join("file");

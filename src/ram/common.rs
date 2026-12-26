@@ -167,6 +167,8 @@ pub struct Bus {
     replaced: [AtomicU64; TURNS],
     /// Odd while names on disk are on their way to another place (see `files::follow`).
     pub swaps: AtomicU64,
+    /// Counts the journals started (see [`journals`]).
+    journals: AtomicU64,
     /// Counts the handles that other processes put in, or closed in, those whose pid falls in each
     /// place (see [`handed`]).
     handed: [AtomicU32; HANDED],
@@ -193,6 +195,7 @@ shared!(Bus {
     turns,
     replaced,
     swaps,
+    journals,
     handed,
     positions,
 });
@@ -830,6 +833,13 @@ pub fn replaced_since(what: u64, seen: u64) -> bool {
     let turn = unsafe { &(*bus()).turns[turn_of(what)] };
     // Who has the turn gives it up only after counting the end.
     turn.load(Ordering::SeqCst) != 0 || replacements(what) != seen
+}
+
+/// How many journals of `renames` the processes started, each counted once it is on disk and
+/// before the first name it tells of changes.
+pub fn journals() -> &'static AtomicU64 {
+    // SAFETY: a field of the bus, only touched atomically.
+    unsafe { &(*bus()).journals }
 }
 
 fn wait_for_lock(h: &Heap, me: u64) {

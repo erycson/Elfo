@@ -1256,13 +1256,18 @@ impl Held {
 /// those are replaced too.
 const TRAILING: &[char] = &['.', ' '];
 
+/// Whether Windows takes the name as it is.
+fn plain(name: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    name.bytes().all(plain) && !name.ends_with('.')
+}
+
 fn name_host(name: &str) -> String {
     // "." and ".." are not names: they come in the targets of relative links.
     if matches!(name, "." | "..") {
         return name.to_string();
     }
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
-    if name.bytes().all(plain) && !name.ends_with('.') {
+    if plain(name) {
         return name.to_string();
     }
     let last = name.char_indices().next_back().map(|(i, _)| i);
@@ -1473,15 +1478,27 @@ pub fn resolve(root: &Path, guest: &str) -> Result<PathBuf, i64> {
     Ok(out)
 }
 
-fn join(mut out: PathBuf, rest: &str) -> Result<PathBuf, i64> {
+fn join(out: PathBuf, rest: &str) -> Result<PathBuf, i64> {
+    // Written as one text: `PathBuf::push` reads all of it again for each name.
+    let mut out = out.into_os_string();
+    out.reserve(rest.len() + 1);
     for comp in rest.split('/') {
         match comp {
             "" | "." => {}
             ".." => return Err(-EACCES),
-            name => out.push(name_host(name)),
+            name => {
+                if !matches!(out.as_encoded_bytes().last(), None | Some(b'\\' | b'/')) {
+                    out.push("\\");
+                }
+                if plain(name) {
+                    out.push(name);
+                } else {
+                    out.push(name_host(name));
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(out.into())
 }
 
 /// Write cache of the volume containing file `guest`, with its host path.

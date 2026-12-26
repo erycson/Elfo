@@ -22,7 +22,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -43,6 +43,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_PATH_NOT_FOUND: i32 = 3;
 const ERROR_ACCESS: i32 = 5;
 const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -603,6 +604,7 @@ unsafe extern "system" {
 
 const FILE_FULL_DIR_INFORMATION: u32 = 2;
 const FILE_ID_FULL_DIR_INFORMATION: u32 = 38;
+const STATUS_NO_SUCH_FILE: i32 = 0xC000_000F_u32 as i32;
 const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const REPARSE_NAME_SURROGATE: u32 = 0x2000_0000;
@@ -1016,21 +1018,115 @@ pub fn recover(at: &Path) -> bool {
 
 /// `path` was not found: whether a journal says that its name, or that of a folder on the way, was
 /// on its way somewhere when the process moving it ended. What it says has been done then.
+/// Asked for every name that is not there: a folder where many are asked for is looked through
+/// once for them all.
 pub fn recover_missing(path: &Path) -> bool {
+    let known = Asked::now();
+    let mut asked = [0; 8];
+    let mut levels = 0;
     let mut p = path;
-    while let Some(at) = renames::journal_of(p) {
-        // Asked for every name that is not there: about the journal alone, without opening it.
-        match crate::files::disk::stat(&at) {
-            Ok(_) => return recover(&at),
-            // The folder is not there either.
-            Err(e) if e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND) => {
-                let Some(up) = p.parent() else { break };
-                p = up;
+    while let Some(folder) = p.parent() {
+        let place = Asked::place(folder);
+        match known.of(place) {
+            Some(true) => break,
+            // The second name in a row that is not there.
+            Some(false) => match journals(folder) {
+                Ok(found) if found.is_empty() => {
+                    known.set(place, true);
+                    break;
+                }
+                Ok(found) => {
+                    return found
+                        .iter()
+                        .fold(false, |done, j| recover(&folder.join(&j.name)) | done);
+                }
+                // The folder is not there either.
+                Err(e) if e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND) => {}
+                Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {}
+                Err(_) => break,
+            },
+            // About the journal of this name alone, without opening anything.
+            None => {
+                let Some(at) = renames::journal_of(p) else {
+                    break;
+                };
+                match crate::files::disk::stat(&at) {
+                    Ok(_) => return recover(&at),
+                    Err(e) if e.raw_os_error() == Some(ERROR_PATH_NOT_FOUND) => {}
+                    Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+                        known.set(place, false);
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
-            Err(_) => break,
         }
+        // Nothing is in a folder that is not there.
+        if let Some(a) = asked.get_mut(levels) {
+            *a = place;
+            levels += 1;
+        }
+        p = folder;
     }
+    asked[..levels].iter().for_each(|&a| known.set(a, true));
     false
+}
+
+/// What this process knows of the journals in the folders it asked about: that there was none for
+/// the name asked for, or none at all. A journal that any process starts makes it all unknown, and
+/// so does time, for those of another store.
+struct Asked(u64);
+
+static ASKED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+impl Asked {
+    /// Before looking, so that a journal started meanwhile is seen the next time.
+    fn now() -> Asked {
+        // SAFETY: a function without arguments.
+        let second =
+            unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } >> 10;
+        let started = crate::ram::common::journals().load(Ordering::SeqCst);
+        Asked(second << 32 ^ started)
+    }
+
+    fn place(folder: &Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::hash::DefaultHasher::new();
+        folder.as_os_str().hash(&mut h);
+        h.finish()
+    }
+
+    fn word(&self, place: u64, all: bool) -> u64 {
+        // An odd multiplier takes no two moments to the same word.
+        (place ^ self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) & !1 | u64::from(all)
+    }
+
+    fn of(&self, place: u64) -> Option<bool> {
+        let now = ASKED[place as usize % ASKED.len()].load(Ordering::Relaxed);
+        [false, true]
+            .into_iter()
+            .find(|&all| self.word(place, all) == now)
+    }
+
+    fn set(&self, place: u64, all: bool) {
+        ASKED[place as usize % ASKED.len()].store(self.word(place, all), Ordering::Relaxed);
+    }
+}
+
+/// The journals in `folder`, asked of the kernel by their name.
+fn journals(folder: &Path) -> io::Result<Vec<Item>> {
+    let list = || {
+        let open = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)?;
+        list_as(
+            &open,
+            FILE_FULL_DIR_INFORMATION,
+            &format!("{}*", renames::JOURNAL),
+        )
+    };
+    direct(reach(folder), list).unwrap_or_else(|| Err(io::ErrorKind::PermissionDenied.into()))
 }
 
 /// `a` and `b` trade names, see [`renames::exchange`]. Done by the broker as well.
@@ -1133,11 +1229,19 @@ fn list_here(p: &Path) -> io::Result<Vec<Item>> {
 /// The entries of a folder open to read, asked of the kernel in large pieces.
 pub fn list_open(folder: &File) -> io::Result<Vec<Item>> {
     // Not every file system numbers its files.
-    list_as(folder, FILE_ID_FULL_DIR_INFORMATION)
-        .or_else(|_| list_as(folder, FILE_FULL_DIR_INFORMATION))
+    list_as(folder, FILE_ID_FULL_DIR_INFORMATION, "*")
+        .or_else(|_| list_as(folder, FILE_FULL_DIR_INFORMATION, "*"))
 }
 
-fn list_as(folder: &File, class: u32) -> io::Result<Vec<Item>> {
+/// Those whose name fits `mask`.
+fn list_as(folder: &File, class: u32, mask: &str) -> io::Result<Vec<Item>> {
+    let mut mask: Vec<u16> = mask.encode_utf16().collect();
+    let bytes = size_of_val(&mask[..]) as u16;
+    let mask = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: mask.as_mut_ptr(),
+    };
     // Next entry, index, 4 times, 2 sizes, attributes, bytes of the name, size of the EAs (the
     // tag, in a reparse point), the number in the class that has it, and the name.
     const ATTRIBUTES: usize = 56;
@@ -1165,11 +1269,11 @@ fn list_as(folder: &File, class: u32) -> io::Result<Vec<Item>> {
                 size as u32,
                 class,
                 0,
-                std::ptr::null(),
+                &mask,
                 std::mem::take(&mut first),
             )
         };
-        if st == STATUS_NO_MORE_FILES {
+        if st == STATUS_NO_MORE_FILES || st == STATUS_NO_SUCH_FILE {
             return Ok(items);
         }
         if st < 0 {
