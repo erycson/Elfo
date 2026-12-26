@@ -434,7 +434,12 @@ pub fn run_image(img: &Image, m: &Manifest, extra: &[String]) -> Result<Infallib
     {
         crate::layer::offer(id);
     }
+    let id = crate::status::current_id();
+    if let Some(id) = id {
+        crate::salvage::tell(id);
+    }
     crate::layer::restore();
+    crate::salvage::arm();
     // After the saved layer: what it did to the folder and to /etc/passwd counts. The folder is
     // made while still root, as the Docker daemon makes it.
     let workdir = make_workdir(&m.workdir)?;

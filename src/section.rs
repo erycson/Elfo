@@ -525,6 +525,14 @@ pub fn keep_image(base: u64, len: u64, h: HANDLE) {
     all.push((base, len, std::sync::Arc::new(Section(h))));
 }
 
+/// The image views: `(address, bytes, handle of the section)`.
+pub fn images() -> Vec<(u64, u64, u64)> {
+    let all = IMAGES.lock().expect("image sections mutex poisoned");
+    all.iter()
+        .map(|(at, len, sec)| (*at, *len, sec.handle()))
+        .collect()
+}
+
 /// Maps the image views again, at the same addresses, to drop their page tables: indexing the
 /// image touched pages all over it, and every fork would copy those tables (1.4 ms each for an
 /// 800 MB image). Called before the guest starts, while no other thread reads the views.

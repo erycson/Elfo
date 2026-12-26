@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, FILETIME, GetLastError, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Memory::PAGE_READONLY;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     WaitForSingleObject,
@@ -42,7 +43,16 @@ pub fn set_tmpfs(paths: &[String]) {
 
 /// Whether `path` is a `tmpfs` mount or is in one.
 pub fn in_tmpfs(path: &str) -> bool {
-    TMPFS.lock().expect("layer mutex poisoned").iter().any(|t| {
+    under(&TMPFS.lock().expect("layer mutex poisoned"), path)
+}
+
+pub fn tmpfs() -> Vec<String> {
+    TMPFS.lock().expect("layer mutex poisoned").clone()
+}
+
+/// Whether `path` is one of `tops` or is in one.
+pub fn under(tops: &[String], path: &str) -> bool {
+    tops.iter().any(|t| {
         path == t
             || path
                 .strip_prefix(t.as_str())
@@ -50,8 +60,13 @@ pub fn in_tmpfs(path: &str) -> bool {
     })
 }
 
+/// Whether `path` is made again at every start, and so is never in the layer.
+pub fn generated(path: &str) -> bool {
+    GENERATED.contains(&path)
+}
+
 fn skipped(path: &str) -> bool {
-    GENERATED.contains(&path) || in_tmpfs(path)
+    generated(path) || in_tmpfs(path)
 }
 
 fn stash(dir: &Path, id: u32, kind: &str, ext: &str) -> PathBuf {
@@ -189,7 +204,7 @@ fn saving() -> MutexGuard<'static, Option<u64>> {
 }
 
 /// Whether anybody will want the layer: a `--rm` container goes with its files.
-fn kept(id: u32) -> bool {
+pub fn kept(id: u32) -> bool {
     // Only the yes lasts: a `restart` may come to want it (`keep`).
     static KEPT: OnceLock<()> = OnceLock::new();
     KEPT.get().is_some()
@@ -228,7 +243,10 @@ pub fn save() -> bool {
 pub fn save_last() {
     if let Some(id) = status::current_id().filter(|&id| kept(id)) {
         let alone = saving();
-        save_as(id);
+        if save_as(id) {
+            // The process above has nothing to add.
+            let _ = std::fs::write(stash(&own_dir(), id, "layer", "saved"), "");
+        }
         std::mem::forget(alone);
     }
 }
@@ -242,6 +260,47 @@ pub fn autosave() {
     let sig = files::changes_signature(&skipped);
     if *last != Some(sig) && save_as(id) {
         *last = Some(sig);
+    }
+}
+
+/// Whether the layer of container `id`, whose loader ended, is to be written by another: it did
+/// not as it went, and somebody will want it.
+pub fn wants_salvage(id: u32) -> bool {
+    let entry = status::read_entry(id);
+    let (Some(name), Some(dir)) = (entry.get("name"), dir_of(id)) else {
+        return false;
+    };
+    !stash(&dir, id, "layer", "saved").exists()
+        && status::record_of(&entry).is_some()
+        && (entry.contains_key(status::RESTARTING) || !goes_away(name))
+}
+
+/// Writes the layer of container `id` from outside it: `list` are its changes and `put` adds the
+/// entry of a path to the archive. An error leaves what was saved before.
+pub fn write_from(
+    id: u32,
+    list: &[(char, String)],
+    mut put: impl FnMut(&str, &mut tar::Stream<BufWriter<File>>) -> io::Result<()>,
+) {
+    let Some(dir) = dir_of(id) else {
+        return;
+    };
+    let part = stash(&dir, id, "layer", "part");
+    let written = File::create(&part).and_then(|file| {
+        let mut layer = tar::Stream::new(BufWriter::with_capacity(PIECE, file));
+        for (_, path) in list.iter().filter(|(k, _)| *k != 'D') {
+            put(path, &mut layer)?;
+        }
+        layer.close()?.flush()
+    });
+    if written.is_err()
+        || std::fs::rename(&part, stash(&dir, id, "layer", "tar")).is_err()
+        || !write_atomic(
+            &stash(&dir, id, "layer", "changes"),
+            changes_text(list).as_bytes(),
+        )
+    {
+        let _ = std::fs::remove_file(&part);
     }
 }
 
@@ -348,6 +407,60 @@ fn started_at(id: u32) -> Option<SystemTime> {
     }
 }
 
+/// What older builds left in the `temp` folder, which is shared by every home of the user. Only a
+/// file of a run whose process id no process has, last written before the machine started or more
+/// than a day ago, and that no record found in any home speaks of.
+fn sweep_old_temp(temp: &Path, recorded: &HashSet<u32>, most: usize) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    let now = SystemTime::now();
+    // SAFETY: no preconditions.
+    let up = Duration::from_millis(unsafe { GetTickCount64() });
+    let age = up.min(Duration::from_secs(24 * 60 * 60));
+    let before = now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut alive = HashMap::new();
+    let old: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str().and_then(owner)?;
+            let data = entry.metadata().ok()?;
+            let written = data.modified().ok().max(data.created().ok())?;
+            (!recorded.contains(&id)
+                && written < before
+                && !*alive.entry(id).or_insert_with(|| started_at(id).is_some()))
+            .then(|| (id, entry.path()))
+        })
+        .take(most)
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    // Looked for only now: a start with nothing old pays nothing for it.
+    let elsewhere = recorded_elsewhere();
+    for (_, path) in old.iter().filter(|(id, _)| !elsewhere.contains(id)) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The runs the registries of other homes know: the default one and those that the runs of the
+/// AppContainer name.
+fn recorded_elsewhere() -> HashSet<u32> {
+    let mut homes = crate::sandbox::homes_of_runs();
+    if let Some(user) = std::env::var_os("USERPROFILE") {
+        homes.push(PathBuf::from(user).join(".elfo"));
+    }
+    homes.sort();
+    homes.dedup();
+    homes
+        .iter()
+        .filter_map(|home| std::fs::read_dir(home.join("run")).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .collect()
+}
+
 /// At the start of a container: the layer files that nothing can still want, here and where older
 /// builds left them. `recorded` are the runs the registry knows.
 pub fn sweep(recorded: &HashSet<u32>) {
@@ -355,7 +468,7 @@ pub fn sweep(recorded: &HashSet<u32>) {
     const MOST: usize = 500;
     sweep_dir(&home_dir(), recorded, MOST);
     if std::env::var_os(VAR_KEEP_TEMP).is_none() {
-        sweep_dir(&std::env::temp_dir(), recorded, MOST);
+        sweep_old_temp(&std::env::temp_dir(), recorded, MOST);
     }
 }
 
@@ -390,6 +503,9 @@ pub fn collect(id: u32) -> bool {
     }
     // One cut short.
     let _ = std::fs::remove_file(stash(&dir, id, "layer", "part"));
+    if done {
+        let _ = std::fs::remove_file(stash(&dir, id, "layer", "saved"));
+    }
     done
 }
 

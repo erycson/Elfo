@@ -167,8 +167,22 @@ pub fn run_child() -> Result<u32, String> {
         gpu: false,
         size: size.0.clone(),
         ctl: crate::status::ctl_dir(),
+        salvage: None,
     };
-    create_and_wait(l)
+    create_and_wait(watched(l, &extra))
+}
+
+/// `l`, with its loader watched so that what it wrote is kept if it is killed (see `salvage`).
+fn watched(mut l: Launch, extra: &[(String, String)]) -> Launch {
+    let id = crate::status::current_id();
+    if let Some(watch) = id.and_then(|id| crate::salvage::Watch::new(Some(id))) {
+        let mut extra = extra.to_vec();
+        extra.push(watch.env());
+        l.environment = environment_block(&extra);
+        l.inherit.extend(watch.handles());
+        l.salvage = Some(watch);
+    }
+    l
 }
 
 /// A container that is to run outside the sandbox (`ELFO_SANDBOX=0`), before the process that runs
@@ -216,6 +230,11 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
     if unsafe { GetConsoleCP() } == 0 {
         command.creation_flags(DETACHED_PROCESS);
     }
+    let mut watch = crate::salvage::Watch::new(id);
+    if let Some(w) = &watch {
+        let (k, v) = w.env();
+        command.env(k, v);
+    }
     let started = crate::status::start_run(id, crate::status::HELD, &mut command);
     // It has the ends that count: with these, the output would never be over.
     drop(command);
@@ -224,8 +243,17 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
         return Ok(crate::status::KILLED);
     };
     let mut child = started.map_err(|e| e.to_string())?;
+    // Without an id of its own here, the process started is the run.
+    let run = id.unwrap_or(child.id());
+    if let Some(w) = watch.as_mut() {
+        w.serve(child.as_raw_handle() as HANDLE, run);
+    }
     let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
     let code = crate::process::guest_exit_code(code as u32);
+    if let Some(w) = watch {
+        w.ended(run, None);
+        crate::layer::collect(run);
+    }
     tee.finish(code);
     Ok(code)
 }
@@ -400,6 +428,12 @@ pub fn run_appcontainer(
         extra.push((VAR_SCANS.to_string(), format!("{},{n:x}", hex(h))));
         inherit.push(h);
     }
+    // What the guest wrote is kept if its loader is killed.
+    let salvage = crate::status::current_id().and_then(|id| crate::salvage::Watch::new(Some(id)));
+    if let Some(watch) = &salvage {
+        extra.push(watch.env());
+        inherit.extend(watch.handles());
+    }
     // Disassembles what the container had to, for the next ones.
     let keeper = store.map(|s| {
         let (to, asked) = std::sync::mpsc::channel();
@@ -418,6 +452,7 @@ pub fn run_appcontainer(
         gpu: compose.is_some_and(|c| c.gpu),
         size: temp.join(crate::tty::SIZE_FILE),
         ctl: temp,
+        salvage,
     };
     let r = create_and_wait(l);
     crate::oci_hooks::ended();
@@ -471,6 +506,7 @@ struct Launch {
     ctl: PathBuf,
     /// Where the size of the terminal is kept.
     size: PathBuf,
+    salvage: Option<crate::salvage::Watch>,
 }
 
 /// `^C` and the closing of the window are for the program in the child, which hears of them too: this
@@ -1087,7 +1123,11 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         };
         broker.serve(req_r, rep_w, Some(dup));
     }
+    let mut salvage = l.salvage;
     let id = crate::status::current_id();
+    if let (Some(watch), Some(id)) = (salvage.as_mut(), id) {
+        watch.serve(pi.hProcess, id);
+    }
     if let Some(id) = id {
         crate::layer::offer(id);
         // The guest's first process: what the containers that share its PID namespace open.
@@ -1130,6 +1170,10 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         }
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
+        // Before the Job ends: what keeps the files of the container is in it.
+        if let (Some(watch), Some(id)) = (salvage, id) {
+            watch.ended(id, Some(job));
+        }
         // As in Docker, the end of the first process ends the others, at once: left running they
         // would also hold the output pipes open.
         TerminateJobObject(job, code);
@@ -1617,6 +1661,21 @@ fn sweep_runs(folder: &Path) {
             let _ = std::fs::remove_dir_all(e.path());
         }
     }
+}
+
+/// The homes that the runs of the AppContainer on this machine say they are of.
+pub fn homes_of_runs() -> Vec<PathBuf> {
+    let Some(folder) = derive_existing().and_then(|sid| profile_folder(sid).ok()) else {
+        return Vec::new();
+    };
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|run| std::fs::read_to_string(run.path().join(HOME_FILE)).ok())
+        // `<home>\run\<id>`.
+        .filter_map(|entry| Some(Path::new(&entry).parent()?.parent()?.to_path_buf()))
+        .collect()
 }
 
 /// The file of a run's folder with the path of its registry entry.

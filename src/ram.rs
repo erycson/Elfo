@@ -33,7 +33,8 @@
 
 pub mod common;
 mod cursor;
-mod holder;
+pub mod foreign;
+pub mod holder;
 mod space;
 
 pub use common::growth;

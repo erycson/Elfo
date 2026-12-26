@@ -44,10 +44,10 @@ pub fn shared_shm_size() -> Option<u64> {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Name {
-    text: u64,
-    len: u64,
-    no: u64,
+pub(super) struct Name {
+    pub(super) text: u64,
+    pub(super) len: u64,
+    pub(super) no: u64,
 }
 shared!(Name { text, len, no });
 
@@ -102,6 +102,11 @@ fn input(no: u64) -> RamEntry {
 pub struct Space(u64);
 
 impl Space {
+    /// Where the list is, for one that reads it from outside (see `ram::foreign`).
+    pub fn at(self) -> u64 {
+        self.0
+    }
+
     pub fn new() -> Space {
         let _t = common::lock();
         Space(common::sure(|| common::allocate_of::<Vector>(0)))

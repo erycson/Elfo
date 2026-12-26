@@ -600,7 +600,8 @@ pub fn list() -> Vec<(u32, Fields)> {
         let Some(id) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        if alive(id) {
+        // One whose layer the process above it is still writing is not over yet.
+        if alive(id) || crate::salvage::watched(id) {
             v.push((id, merged(id)));
         } else {
             settle(id);

@@ -254,6 +254,8 @@ fn namespace() -> Option<&'static str> {
 
 struct Heap {
     base: u64,
+    /// The handle of the section, which stays open.
+    section: u64,
     /// Bytes it may use: [`SIZE`], or less for a test ([`VAR_LIMIT`]).
     limit: u64,
     /// The last of those bytes, which only [`sure`] gets.
@@ -305,6 +307,20 @@ pub fn home_hash() -> u64 {
                 (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3)
             })
     })
+}
+
+/// The bytes of addresses a heap has.
+pub const HEAP_BYTES: u64 = SIZE;
+
+/// The handle of the section of this process's own heap, and its address.
+pub fn own_section() -> (u64, u64) {
+    (heap().section, heap().base)
+}
+
+/// The bytes committed of the heap that is viewed at `view`.
+pub fn committed(view: u64) -> u64 {
+    // SAFETY: the first page of a heap is committed before anybody is told of it.
+    unsafe { (*(view as *const Head)).with }.min(SIZE)
 }
 
 fn bus_heap() -> &'static Heap {
@@ -458,15 +474,15 @@ fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
         }
         ReleaseMutex(mutex);
     }
-    // The view keeps the section alive after the handle closes.
-    // A name lasts while a handle is open: a shared one keeps it.
-    if tag.is_some() {
-        std::mem::forget(section);
-    }
+    // A name lasts while a handle is open, and the process above this one takes the memory of the
+    // container by its handle (see `salvage`): it stays.
+    let handle = section.handle();
+    std::mem::forget(section);
     // What containers share is never cut: it is not only this one's.
     let limit = if tag.is_none() { limit() } else { SIZE };
     Heap {
         base,
+        section: handle,
         limit,
         reserve: RESERVE.min(limit / 8),
         free,
@@ -1241,6 +1257,11 @@ pub struct Vector {
 shared!(Vector { ptr, len, cap });
 
 impl Vector {
+    /// Where the elements are and how many, for one that reads them from outside.
+    pub fn raw(&self) -> (u64, usize) {
+        (self.ptr, self.len as usize)
+    }
+
     pub const EMPTY: Vector = Vector {
         ptr: 0,
         len: 0,

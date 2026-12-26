@@ -83,6 +83,7 @@ mod resolve;
 mod resources;
 mod rewrite;
 mod room;
+mod salvage;
 mod sandbox;
 mod scans;
 mod section;
@@ -127,6 +128,7 @@ fn end_on_a_fault() {
 
 fn main() {
     end_on_a_fault();
+    salvage::take_env();
     cpusets::keep_windows_free();
     api::remember_environment();
     // Also in the process outside the sandbox, which opens files for the one inside and has the

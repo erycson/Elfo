@@ -76,12 +76,13 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
-- A loader killed by force (Task Manager, a crash) lost what its container had written since it was last started,
-  also what was saved while it ran: the next command that finds it dead takes it into the record. `inspect` showed
-  such a container as `created`.
+- A loader killed by force (Task Manager, a crash) lost what its container had written since it was last started:
+  the launcher above it, which holds the files in memory with it, now writes the layer. If the launcher is killed
+  too, what was saved while the container ran is kept. `inspect` showed such a container as `created`.
 - Files of the writable layer (`elfo-layer-*`) stayed in `%TEMP%` for ever. Without the AppContainer they are now in
   `ELFO_HOME\layers`, where a temporary file cleaner does not take them; they go with their run, and every start
-  removes the ones nothing can still want, also those older builds left in `%TEMP%`.
+  removes the ones nothing can still want, also those older builds left in `%TEMP%` (there only the ones of a
+  process that no longer exists, older than the last start of the machine or than a day, that no registry names).
 - `bind` of a port with a connection in `TIME_WAIT` is refused with `EADDRINUSE` unless both have `SO_REUSEADDR` (or
   `SO_REUSEPORT`), and an accepted socket inherits these options from its listener, as on Linux.
 - With `ELFO_SANDBOX=0`, what a container had written was lost when it was started again by `restart`,

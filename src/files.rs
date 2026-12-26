@@ -1484,7 +1484,8 @@ pub fn host_info(path: &Path) -> io::Result<(u32, Option<String>)> {
 type Baseline = (std::collections::BTreeSet<String>, (i64, i64));
 static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
 
-fn shown(c: &str) -> bool {
+/// Whether `docker diff` speaks of the name.
+pub fn shown(c: &str) -> bool {
     !(c == "/" || c == "/dev" || c == "/proc" || c.starts_with("/dev/") || c.starts_with("/proc/"))
 }
 
@@ -1498,31 +1499,58 @@ pub fn mark_baseline() {
     }));
 }
 
+/// When `mark_baseline` was.
+pub fn baseline_since() -> Option<(i64, i64)> {
+    BASELINE
+        .lock()
+        .expect("baseline mutex poisoned")
+        .as_ref()
+        .map(|b| b.1)
+}
+
+/// Where the list of the names in RAM is (see `ram::foreign`).
+pub fn names_at() -> u64 {
+    with(|t| t.ram.at())
+}
+
 /// `docker diff`: `A` added, `C` changed, `D` deleted, against what the image brought.
 pub fn changes() -> Vec<(char, String)> {
     let Some((base, since)) = BASELINE.lock().expect("baseline mutex poisoned").clone() else {
         return Vec::new();
     };
-    let mut out: Vec<(char, String)> = Vec::new();
-    let mut now = std::collections::BTreeSet::new();
+    let mut now = Vec::new();
     with(|t| {
         for c in t.ram.paths("/") {
             if !shown(&c) {
                 continue;
             }
             let Some(e) = t.ram.get(&c) else { continue };
-            now.insert(c.clone());
-            if !base.contains(&c) {
-                out.push(('A', c));
-            } else {
-                let no = e.no();
-                let st = no.meta.stat(no.size());
-                if (st.mtime.seg, st.mtime.nano) > since || (st.ctime.seg, st.ctime.nano) > since {
-                    out.push(('C', c));
-                }
-            }
+            let no = e.no();
+            let st = no.meta.stat(no.size());
+            let changed = (st.mtime.seg, st.mtime.nano).max((st.ctime.seg, st.ctime.nano));
+            now.push((c, changed));
         }
     });
+    diff(&base, since, now.into_iter())
+}
+
+/// The list of `changes`: `base` are the names there were at `since`, `now` those there are and
+/// when each last changed.
+pub fn diff(
+    base: &std::collections::BTreeSet<String>,
+    since: (i64, i64),
+    names: impl Iterator<Item = (String, (i64, i64))>,
+) -> Vec<(char, String)> {
+    let mut out: Vec<(char, String)> = Vec::new();
+    let mut now = std::collections::BTreeSet::new();
+    for (c, changed) in names {
+        now.insert(c.clone());
+        if !base.contains(&c) {
+            out.push(('A', c));
+        } else if changed > since {
+            out.push(('C', c));
+        }
+    }
     for c in base.iter().filter(|c| !now.contains(*c)) {
         out.push(('D', c.clone()));
     }

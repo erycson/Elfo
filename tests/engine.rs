@@ -4164,14 +4164,93 @@ fn a_killed_loader_keeps_the_last_save() {
     }
 }
 
+/// The loader is killed by force the moment after it wrote: the process above it, which holds the
+/// files in memory with it, writes the layer. New, changed and deleted files, links, holes and what
+/// is larger than a segment come back as they were.
+#[test]
+fn what_a_killed_loader_just_wrote_is_kept() {
+    let (home, ctx) = (folder("home-salvage"), folder("ctx-salvage"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let guest = "B=/bin/busybox; \
+        if [ ! -e /big ]; then \
+            $B dd if=/dev/urandom of=/big bs=1024 count=5000 2>/dev/null; \
+            $B dd of=/holes bs=1 seek=3000000 count=1 if=/dev/urandom 2>/dev/null; \
+            $B mkdir /d; $B ln -s /big /d/l; $B rm /bin/sh; \
+        fi; \
+        echo x >>/marks; \
+        echo $($B cat /d/l /holes | $B md5sum) $([ -e /bin/sh ] || echo gone) $($B wc -l </marks); \
+        exec $B sleep 60";
+    for sandbox in ["", "0", "1"] {
+        let ok = |args: &[&str]| {
+            let o = elfo_boxed(&home, sandbox, args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        ok(&[
+            "run",
+            "-d",
+            "--name",
+            "elfonc-s",
+            "bb",
+            "/bin/busybox",
+            "sh",
+            "-c",
+            guest,
+        ]);
+        let first = until(&home, &["logs", "elfonc-s"], |o| text(o).contains('\n'));
+        let first = text(&first);
+        assert!(first.ends_with(" gone 1\n"), "sandbox {sandbox}: {first}");
+        // The process that runs the guest, not the one above it.
+        let id = ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-s"]);
+        let entry = std::fs::read_to_string(home.join("run").join(id.trim())).expect("registry");
+        let loader = ["root=", "held="]
+            .iter()
+            .find_map(|key| entry.lines().find_map(|l| l.strip_prefix(key)))
+            // Outside a sandbox the run of a detached container is the loader itself.
+            .unwrap_or(id.trim());
+        assert_eq!(
+            loader == id.trim(),
+            sandbox == "0",
+            "sandbox {sandbox}: {entry}"
+        );
+        let killed = Command::new("taskkill")
+            .args(["/F", "/PID", loader])
+            .stdin(Stdio::null())
+            .output_in_time()
+            .expect("taskkill");
+        assert!(killed.status.success(), "{}", describe(&killed));
+        until(
+            &home,
+            &["inspect", "-f", "{{.State.Status}}", "elfonc-s"],
+            |o| text(o).starts_with("exited"),
+        );
+        ok(&["start", "elfonc-s"]);
+        let logs = until(&home, &["logs", "elfonc-s"], |o| {
+            text(o).lines().count() >= 2
+        });
+        let again = first.replace(" gone 1\n", " gone 2\n");
+        assert_eq!(text(&logs), format!("{first}{again}"), "sandbox {sandbox}");
+        ok(&["rm", "-f", "elfonc-s"]);
+        let left: Vec<_> = std::fs::read_dir(home.join("layers"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "sandbox {sandbox}: {left:?}");
+    }
+}
+
 /// What nothing can still want is swept at a start: in the home and, from older builds, in
 /// `%TEMP%` (here one of the test).
 #[test]
 fn a_start_sweeps_orphaned_layer_files() {
     let (home, ctx, temp) = (
-        folder("home-sweep"),
-        folder("ctx-sweep"),
-        folder("temp-sweep"),
+        folder("home-orphans"),
+        folder("ctx-orphans"),
+        folder("temp-orphans"),
     );
     if !image(&home, &ctx) {
         return;
@@ -4183,16 +4262,28 @@ fn a_start_sweeps_orphaned_layer_files() {
         temp.join("elfo-layer-4294967293.tar"),
         home.join("layers").join("elfo-restore-4294967293.changes"),
     ];
+    // In `%TEMP%`, which other homes use too: kept while it is new, while its process is there, and
+    // while a registry of the default home has its run.
+    let user = temp.join("user");
+    std::fs::create_dir_all(user.join(".elfo").join("run")).expect("folder");
+    std::fs::write(user.join(".elfo").join("run").join("4294967285"), b"").expect("write");
+    let fresh = temp.join("elfo-layer-4294967281.tar");
+    let elsewhere = temp.join("elfo-layer-4294967285.tar");
     // This process was there before the file: it may be of a container it runs.
-    let kept = temp.join(format!("elfo-layer-{}.tar", std::process::id()));
-    for path in gone.iter().chain([&kept]) {
+    let ours = temp.join(format!("elfo-layer-{}.tar", std::process::id()));
+    let days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for path in gone.iter().chain([&fresh, &elsewhere, &ours]) {
         std::fs::write(path, b"x").expect("write");
+        if path != &fresh {
+            age(path, days_ago);
+        }
     }
     let o = Command::new(env!("CARGO_BIN_EXE_elfo"))
         .args(["run", "--rm", "bb", "true"])
         .env("ELFO_HOME", &home)
         .env("TEMP", &temp)
         .env("TMP", &temp)
+        .env("USERPROFILE", &user)
         .env_remove("ELFO_KEEP_TEMP")
         .stdin(Stdio::null())
         .output_in_time()
@@ -4201,5 +4292,18 @@ fn a_start_sweeps_orphaned_layer_files() {
     for path in &gone {
         assert!(!path.exists(), "{}", path.display());
     }
-    assert!(kept.exists());
+    for path in [&fresh, &elsewhere, &ours] {
+        assert!(path.exists(), "{}", path.display());
+    }
+}
+
+/// Makes the file as old as `at`: when it was made and last written.
+fn age(path: &Path, at: std::time::SystemTime) {
+    use std::os::windows::fs::FileTimesExt;
+    let times = std::fs::FileTimes::new().set_modified(at).set_created(at);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_times(times))
+        .expect("set the times");
 }
