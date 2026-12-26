@@ -1687,7 +1687,8 @@ fn cdi_hooks_run_as_runc_runs_them() {
                 "path": script.to_string_lossy().replace('\\', "/"),
                 "args": ["hook", stage],
                 "env": [format!("FAIL={fail}"), format!("SLEEP={sleep}")],
-                "timeout": 5,
+                // Only for the one that is to run past it: the others take what the machine gives.
+                "timeout": if sleep == "none" { 120 } else { 5 },
             })
         };
         // A path of the container, resolved inside it.
@@ -1715,8 +1716,12 @@ fn cdi_hooks_run_as_runc_runs_them() {
         (found.join(" "), text)
     };
     let device = "--device=elfo.test/dev=a";
-    let show = "echo left-by-the-container > /from-run; \
-                /bin/busybox sleep 1; /bin/busybox cat /seen /win /hook.log; \
+    // `poststart` runs beside the program, which waits for it, and only then for what it ran
+    // from to go: it is not there before the hook either.
+    let show = "echo left-by-the-container > /from-run; i=0; \
+                while [ $i -lt 600 ] && { ! /bin/busybox grep -q poststart /hook.log || \
+                [ -e /.elfo-hooks ]; }; \
+                do /bin/busybox sleep 0.1; i=$((i + 1)); done; /bin/busybox cat /seen /win /hook.log; \
                 /bin/busybox readlink /linked; /bin/busybox ls /.elfo-hooks";
     spec("none", "none");
     let o = elfo(&home, &["run", "--rm", device, "bb", "sh", "-c", show]);
