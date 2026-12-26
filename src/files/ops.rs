@@ -176,7 +176,7 @@ fn walk(
     } else {
         names(base)
     };
-    let judged = !crate::cred::root();
+    let judged = !crate::cred::searches_all();
     let mut links = 0;
     // How much of the way was seen to have no link in memory; None when it became another way.
     let mut plain = None;
@@ -855,7 +855,7 @@ pub fn mkdir(dirfd: u64, path: &str, mode: u32) -> Result<(), i64> {
                 if mode != 0o755 {
                     disk::change_mode(&p, mode).map_err(|e| io_errno(&e))?;
                 }
-                if !crate::cred::root() {
+                if !crate::cred::makes_roots() {
                     disk::change_owner(&p, crate::cred::fsuid(), crate::cred::fsgid())
                         .map_err(|e| io_errno(&e))?;
                 }
@@ -1516,7 +1516,7 @@ pub fn symlink(target: &str, dirfd: u64, path: &str) -> Result<(), i64> {
                 let creation = permissions::Creation::start();
                 disk::create_link(&p, target, &limit).map_err(|e| io_errno(&e))?;
                 creation.named();
-                if !crate::cred::root() {
+                if !crate::cred::makes_roots() {
                     disk::change_owner(&p, crate::cred::fsuid(), crate::cred::fsgid())
                         .map_err(|e| io_errno(&e))?;
                 }
@@ -1553,6 +1553,16 @@ pub enum Change {
     Mode(u32),
     Owner(u32, u32),
     Times(Option<Time>, Option<Time>),
+}
+
+impl Change {
+    /// The owner and the group it gives, -1 where it leaves the one there is.
+    fn new_owner(self) -> Option<(u32, u32)> {
+        match self {
+            Change::Owner(u, g) => Some((u, g)),
+            _ => None,
+        }
+    }
 }
 
 fn change_meta(m: &Meta, change: Change) {
@@ -1601,14 +1611,7 @@ fn change_guest(g: &str, change: Change) -> Result<(), i64> {
 
 fn change_guest_without_warning(g: &str, change: Change) -> Result<(), i64> {
     not_virtual(g)?;
-    crate::cred::change(
-        g,
-        if let Change::Owner(u, grp) = change {
-            Some((u, grp))
-        } else {
-            None
-        },
-    )?;
+    crate::cred::change(g, change.new_owner())?;
     if super::dev_stat(g).is_some() {
         return Ok(());
     }
@@ -1728,13 +1731,7 @@ impl super::Held {
     fn change(&self, change: Change) -> Result<Option<String>, i64> {
         match &self.what {
             super::Regular::Ram(node, _) => {
-                if !crate::cred::root() {
-                    let new_owner = match change {
-                        Change::Owner(u, g) => Some((u, g)),
-                        _ => None,
-                    };
-                    crate::cred::change_held(&node.meta.stat(0), new_owner)?;
-                }
+                crate::cred::change_held(&node.meta.stat(0), change.new_owner())?;
                 change_node(node, change)?;
             }
             super::Regular::Disk(f) => {
@@ -1762,13 +1759,7 @@ fn change_handle(
         return Err(-EROFS);
     }
     let (stat, id) = disk::read_stat(f).map_err(|e| io_errno(&e))?;
-    if !crate::cred::root() {
-        let new_owner = match change {
-            Change::Owner(u, g) => Some((u, g)),
-            _ => None,
-        };
-        crate::cred::change_held(&stat, new_owner)?;
-    }
+    crate::cred::change_held(&stat, change.new_owner())?;
     // The name only tells which root records the change: the file is known by its identity.
     let path = resolve(root, name)?;
     let new = |v: u32| (v != u32::MAX).then_some(v);
@@ -1962,7 +1953,7 @@ pub fn make_node(dirfd: u64, path: &str, mode: u32) -> Result<(String, u64), i64
                 let f = super::disk::create_new(&p).map_err(|e| io_errno(&e))?;
                 creation.named();
                 ino.set(super::disk::stat_handle(&f).map_or(0, |s| s.ino));
-                let done = if crate::cred::root() {
+                let done = if crate::cred::makes_roots() {
                     super::disk::write_mode(&p, &f, kind | perm)
                 } else {
                     super::disk::write_attributes(

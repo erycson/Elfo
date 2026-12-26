@@ -32,9 +32,29 @@ static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// The `group_add` ones, which every process the container is asked to run (`exec`) also has.
 static ADDED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-/// True for root: no permission checks.
+const CAP_CHOWN: usize = 0;
+const CAP_DAC_OVERRIDE: usize = 1;
+const CAP_DAC_READ_SEARCH: usize = 2;
+const CAP_FOWNER: usize = 3;
+
+/// Whether files are root's to use, with this capability.
+fn can(cap: usize) -> bool {
+    FSUID.load(Relaxed) == 0 && crate::caps::has(cap)
+}
+
+/// True for root, unless it was denied CAP_DAC_OVERRIDE: no permission checks.
 pub fn root() -> bool {
-    FSUID.load(Relaxed) == 0 && crate::caps::has(1)
+    can(CAP_DAC_OVERRIDE)
+}
+
+/// Whether every folder lets the user through.
+pub fn searches_all() -> bool {
+    root() || can(CAP_DAC_READ_SEARCH)
+}
+
+/// Whether what the user makes is root's and of its group, as what nobody recorded an owner of.
+pub fn makes_roots() -> bool {
+    fsuid() == 0 && fsgid() == 0
 }
 
 pub fn euid() -> u32 {
@@ -254,14 +274,27 @@ fn set_identity(uid: u32, gid: u32, mut groups: Vec<u32>) {
 
 /// Can the user do `wants` (R/W/X bits) on an object with this permission?
 pub fn allow(st: &Stat, wants: u32) -> bool {
-    let fsuid = FSUID.load(Relaxed);
-    if fsuid == 0 {
-        // Executing a regular file requires at least one x bit, even for root.
-        return wants & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0;
+    let caps = crate::caps::effective();
+    allows(st, wants, fsuid(), FSGID.load(Relaxed), caps)
+}
+
+/// `generic_permission`: the bits of the owner, of the group or of the others, or a capability of
+/// root.
+fn allows(st: &Stat, wants: u32, uid: u32, gid: u32, caps: u64) -> bool {
+    let has = |cap: usize| uid == 0 && caps >> cap & 1 == 1;
+    let folder = st.mode & S_IFMT == S_IFDIR;
+    // Executing a file requires at least one x bit, even for root.
+    if has(CAP_DAC_OVERRIDE)
+        && (wants & X == 0 || st.mode & S_IFMT != S_IFREG || st.mode & 0o111 != 0)
+    {
+        return true;
     }
-    let class = if st.uid == fsuid {
+    if has(CAP_DAC_READ_SEARCH) && (wants == R || folder && wants & W == 0) {
+        return true;
+    }
+    let class = if st.uid == uid {
         (st.mode >> 6) & 7
-    } else if st.gid == FSGID.load(Relaxed) || GROUPS.lock().expect("groups").contains(&st.gid) {
+    } else if st.gid == gid || GROUPS.lock().expect("groups").contains(&st.gid) {
         (st.mode >> 3) & 7
     } else {
         st.mode & 7
@@ -292,7 +325,7 @@ thread_local! {
 /// A name is looked up in the folder `above`: it and those that lead to it, no higher than `from`,
 /// where the way starts, must let the user through (x).
 pub fn search(from: &str, above: &str) -> Result<(), i64> {
-    if root() {
+    if searches_all() {
         return Ok(());
     }
     files::permissions::settled(|| may_search(from, above))
@@ -364,7 +397,9 @@ fn may_search(from: &str, above: &str) -> Result<(), i64> {
 /// Runs `f` with the access of root to files.
 pub fn as_root<T>(f: impl FnOnce() -> T) -> T {
     let user = FSUID.swap(0, Relaxed);
+    let held = crate::caps::lend(crate::caps::ALL);
     let r = f();
+    crate::caps::lend(held);
     FSUID.store(user, Relaxed);
     // What root was let through says nothing of the user.
     renewed();
@@ -443,10 +478,14 @@ pub fn create(g: &str) -> Result<(), i64> {
 
 /// Removing or renaming: besides w+x on the folder, the sticky bit (`/tmp`) restricts it to the owner.
 pub fn delete(g: &str) -> Result<(), i64> {
-    if root() {
+    let any = can(CAP_FOWNER);
+    if any && root() {
         return Ok(());
     }
     folder(g)?;
+    if any {
+        return Ok(());
+    }
     if let (Ok(p), Ok(a)) = (files::ops::stat_guest(parent(g)), files::ops::stat_guest(g))
         && p.mode & 0o1000 != 0
         && a.uid != fsuid()
@@ -505,7 +544,6 @@ pub fn sticky_open(g: &str) -> Result<(), i64> {
 /// may_linkat: without CAP_FOWNER, a file of someone else takes a new name only if it is a
 /// regular one the user reads and writes, and runs as nobody else.
 pub fn hard_link(s: &Stat) -> Result<(), i64> {
-    const CAP_FOWNER: usize = 3;
     let gives = s.mode & 0o4000 != 0 || s.mode & 0o2010 == 0o2010;
     if s.uid == fsuid()
         || (s.mode & S_IFMT == S_IFREG && !gives && allow(s, R | W))
@@ -516,10 +554,19 @@ pub fn hard_link(s: &Stat) -> Result<(), i64> {
     Err(-EPERM)
 }
 
+/// Whether the change is root's to make, whoever owns the file: to give it to another
+/// (CAP_CHOWN), or of its mode and times (CAP_FOWNER).
+fn changes_all(new_owner: Option<(u32, u32)>) -> bool {
+    can(match new_owner {
+        Some(_) => CAP_CHOWN,
+        None => CAP_FOWNER,
+    })
+}
+
 /// chmod/chown/utime: chmod and utime require being the owner; changing the owner requires root; changing the group
 /// requires being the owner and belonging to the new group.
 pub fn change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
-    if root() {
+    if changes_all(new_owner) {
         return Ok(());
     }
     files::permissions::settled(|| may_change(g, new_owner))
@@ -535,6 +582,9 @@ fn may_change(g: &str, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
 /// The same rule for a file already at hand: only its owner changes it, and gives it only to a
 /// group of theirs.
 pub fn change_held(s: &Stat, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
+    if changes_all(new_owner) {
+        return Ok(());
+    }
     if s.uid != fsuid() {
         return Err(-EPERM);
     }
@@ -550,17 +600,14 @@ pub fn change_held(s: &Stat, new_owner: Option<(u32, u32)>) -> Result<(), i64> {
     Ok(())
 }
 
-/// access/faccessat: the real uid and gid apply.
+/// access/faccessat: the real uid and gid apply, with the capabilities of a program that root runs
+/// or, for another user, with none.
 pub fn access(st: &Stat, wants: u32) -> bool {
     let [uid, euid, _, gid, egid, _] = ids();
     if (uid, gid) == (euid, egid) {
         return allow(st, wants);
     }
-    let (su, sg) = (FSUID.swap(uid, Relaxed), FSGID.swap(gid, Relaxed));
-    let r = allow(st, wants);
-    FSUID.store(su, Relaxed);
-    FSGID.store(sg, Relaxed);
-    r
+    allows(st, wants, uid, gid, crate::caps::permitted())
 }
 
 /// setuid/setgid and their variants; `gid` selects the family. -1 keeps the value.

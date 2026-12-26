@@ -2495,7 +2495,7 @@ fn open_disk_once(path: &Path, flags: u64, perm: u32, taken: &mut bool) -> io::R
         }
         match made {
             Ok(f) => {
-                let _ = if crate::cred::root() {
+                let _ = if crate::cred::makes_roots() {
                     disk::write_mode(path, &f, S_IFREG | perm)
                 } else {
                     disk::write_attributes(

@@ -126,6 +126,11 @@ pub fn has(cap: usize) -> bool {
     EFFECTIVE.load(Relaxed) >> cap & 1 == 1
 }
 
+/// Puts `set` in the place of the effective set, which it returns.
+pub fn lend(set: u64) -> u64 {
+    EFFECTIVE.swap(set, Relaxed)
+}
+
 pub fn effective() -> u64 {
     EFFECTIVE.load(Relaxed)
 }

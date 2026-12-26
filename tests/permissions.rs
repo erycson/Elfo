@@ -220,6 +220,74 @@ fn a_container_hides_closed_folders_from_its_user() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What `generic_permission`, `may_delete` and `setattr_prepare` of Linux answer to root.
+fn root_bits(caps: &str, group: u32) -> String {
+    let (all, reads, owns) = match caps {
+        "all" => (true, true, true),
+        "no DAC_OVERRIDE" => (false, false, true),
+        "DAC_READ_SEARCH" => (false, true, true),
+        _ => (false, false, false),
+    };
+    let a = |yes| if yes { "ok" } else { "EACCES" };
+    let p = |yes| if yes { "ok" } else { "EPERM" };
+    let (w, r, o) = (a(all), a(reads), p(owns));
+    format!(
+        "{caps}
+ read: theirs={r} shown=ok mine=ok closed={r} shut={r} shut/in={r}
+ write: theirs={w} shown={w} mine=ok closed={w} truncate shown={w}
+ access: theirs={r} closed w={w} shut x={r} shut w={w}
+ names: stat shut/in={r} create shut/new={w} mkdir theirs={w} mkdir mine=ok of 0 make=ok of group {group} unlink sticky={o} exec={w}
+ change: mode={o} owner={o} own mode=ok
+"
+    )
+}
+
+/// `--cap-drop DAC_OVERRIDE`, `--cap-drop ALL` and a program that lets go of its capabilities.
+#[test]
+fn root_without_the_capabilities_obeys_the_permissions() {
+    let root = root_new("rootbits");
+    for dir in ["ctx", "bind"] {
+        std::fs::create_dir_all(root.join(dir)).expect("create the folder");
+    }
+    let ctx = root.join("ctx");
+    std::fs::copy(fixture("musl/rootbits"), ctx.join("rootbits")).expect("copy");
+    std::fs::write(
+        ctx.join("Dockerfile"),
+        "FROM scratch\nCOPY rootbits /\nENTRYPOINT [\"/rootbits\"]\n",
+    )
+    .expect("write");
+    let elfo = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args(args)
+            .env("ELFO_HOME", root.join("home"))
+            .stdin(std::process::Stdio::null())
+            .output_in_time()
+            .expect("run the loader");
+        assert!(out.status.success(), "{args:?}: {}", describe(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    elfo(&["build", "-t", "rootbits:1", ctx.to_str().expect("UTF-8")]);
+    let bind = format!("{}:/bind", root.join("bind").display());
+    let run = ["run", "--rm", "-v", "rootbits:/data", "-v", &bind];
+    let every = ["all", "no DAC_OVERRIDE", "DAC_READ_SEARCH", "none"];
+    let every: String = every.map(|caps| root_bits(caps, 0)).concat();
+    let add = ["--cap-add", "DAC_READ_SEARCH", "rootbits:1"];
+    for base in ["/base", "/data/base", "/bind/base"] {
+        let said = elfo(&[&run[..], &add, &[base]].concat());
+        assert_eq!(said, every, "{base}");
+    }
+    let drop = ["--cap-drop", "ALL", "-u", "0:1001", "rootbits:1"];
+    for base in ["/data/base", "/bind/base"] {
+        let said = elfo(&[&run[..], &drop, &[base, "there"]].concat());
+        assert_eq!(
+            said,
+            root_bits("none", 1001).replacen("none", "there", 1),
+            "{base}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A user goes through a folder of a bind mount until a program of Windows puts a closed one in
 /// its place, however often the open one let them through before.
 fn a_closed_folder_put_there_by_windows_is_seen(root: &std::path::Path) {

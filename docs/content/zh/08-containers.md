@@ -87,7 +87,7 @@ Elfo 没有内核,因此下面每个选项都在 loader 内部模拟,行为与 D
 
 | 选项(Compose 键) | 行为 |
 | --- | --- |
-| `--cap-add`、`--cap-drop`、`--privileged`(`cap_add`、`cap_drop`、`privileged`) | 真实的 capability 集合,起点是 Docker 的默认 bounding 集合。先应用 `--cap-drop`,再应用 `--cap-add`;接受 `ALL`。`capget`、`capset` 和 `prctl` 可用,`/proc/self/status` 显示 `CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`。使用 `--cap-drop ALL` 时,root 与普通用户一样遵守文件权限。未知名称会报错 `Unknown capability to add/drop: "X"`。 |
+| `--cap-add`、`--cap-drop`、`--privileged`(`cap_add`、`cap_drop`、`privileged`) | 真实的 capability 集合,起点是 Docker 的默认 bounding 集合。先应用 `--cap-drop`,再应用 `--cap-add`;接受 `ALL`。`capget`、`capset` 和 `prctl` 可用,`/proc/self/status` 显示 `CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`。没有 `DAC_OVERRIDE`(`--cap-drop DAC_OVERRIDE` 或 `ALL`)时,root 与普通用户一样遵守文件权限;有 `DAC_READ_SEARCH` 时仍可读取所有文件和文件夹。没有 `CHOWN` 和 `FOWNER` 时,它只能修改属于自己的文件。未知名称会报错 `Unknown capability to add/drop: "X"`。 |
 | `--security-opt`(`security_opt`) | `no-new-privileges` 会在 `/proc/self/status` 中设置 `NoNewPrivs`。接受 `seccomp`、`apparmor`、`label`、`systempaths` 和 `writable-cgroups`。其他值报错 `invalid --security-opt`。 |
 | `--group-add`(`group_add`) | 名称在 `/etc/group` 中解析(错误:`Unable to find group X`),数字原样使用。这些组显示在 `/proc/self/status` 的 `Groups:` 中。 |
 | `--sysctl`(`sysctls`) | 只允许 Docker 允许的键(`net.*`、`fs.mqueue.*`、`kernel.msg*`、`kernel.sem`、`kernel.shm*`);其他键报错 `sysctl "X" is not whitelisted`。值显示在 `/proc/sys` 中。除非容器是特权容器,否则写入 `/proc/sys` 会返回 `EROFS`。 |
