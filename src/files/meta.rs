@@ -1,5 +1,6 @@
 //! The guest's `stat` and the attributes of a RAM node.
 
+use crate::shape::shared;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const S_IFMT: u32 = 0o170000;
@@ -20,6 +21,7 @@ pub struct Time {
     pub seg: i64,
     pub nano: i64,
 }
+shared!(Time { seg, nano });
 
 impl Time {
     pub fn now() -> Time {
@@ -83,6 +85,15 @@ pub struct Attr {
     pub mtime: Time,
     pub ctime: Time,
 }
+shared!(Attr {
+    mode,
+    uid,
+    gid,
+    nlink,
+    atime,
+    mtime,
+    ctime
+});
 
 impl Attr {
     /// `mode` with the type (`S_IFREG`, `S_IFDIR`...).

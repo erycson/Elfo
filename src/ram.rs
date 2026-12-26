@@ -43,6 +43,7 @@ pub use space::{RamEntry, Space, on_disk, shared_shm_size};
 use crate::files::{Attr, Meta, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat};
 use crate::mm::PAGE;
 use crate::section::{self, GRAN, Section};
+use crate::shape::{Shared, shapes, shared};
 use crate::sys::errno::{ENOMEM, EPERM};
 use common::Vector;
 use std::collections::BTreeMap;
@@ -102,6 +103,13 @@ struct Seg {
     /// the bus, each process that has the file does.
     copies: Vector,
 }
+shared!(Seg {
+    id,
+    with,
+    dirty,
+    top,
+    copies
+});
 
 /// What a bit of `Seg::dirty` stands for in a segment of `step`: whole pages.
 fn part(step: u64) -> u64 {
@@ -153,6 +161,7 @@ pub struct Known {
     /// Bytes of memory the writes to it took.
     pub written: u64,
 }
+shared!(Known { ino, cuts, written });
 
 /// The stretches of the file at `no` where writes put data, `(offset, bytes)`, for the OOM killer:
 /// `read` copies memory of a process that has the file.
@@ -246,6 +255,26 @@ struct Node {
     listed: u32,
     held: u32,
 }
+shared!(Node {
+    known,
+    attr,
+    step,
+    len,
+    names,
+    owners,
+    segs,
+    target,
+    seals,
+    crossed,
+    image,
+    remote,
+    change,
+    moved,
+    origin,
+    homes,
+    listed,
+    held,
+});
 
 /// A block of the common memory is a power of two, and each file takes one of these.
 const _: () = assert!(size_of::<Node>() <= 256);
@@ -274,13 +303,21 @@ struct Lists {
     /// The positions of the open files: the address of a [`Vector`] (0 = none yet).
     positions: u64,
 }
+shared!(Lists {
+    nodes,
+    held,
+    positions
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Seg, Node, Lists);
 
 fn lists(near: u64) -> &'static mut Lists {
     let p = common::nodes_root(near);
     // SAFETY: header field; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| common::allocate_by(near, size_of::<Lists>()));
+            *p = common::sure(|| common::allocate_of::<Lists>(near));
         }
         &mut *(*p as *mut Lists)
     }
@@ -416,7 +453,7 @@ pub(crate) fn attributes(a: u64) -> ((common::Lock, Option<common::BusLock>), *m
 }
 
 /// Copies the vector `from` into `to`, which is empty and already where it will stay.
-fn copy_vector<T: Copy>(from: &Vector, to: &mut Vector) -> Option<()> {
+fn copy_vector<T: Copy + Shared>(from: &Vector, to: &mut Vector) -> Option<()> {
     *to = Vector::EMPTY;
     to.room::<T>(from.len())?;
     // SAFETY: `from` was filled with `T`.
@@ -609,7 +646,7 @@ fn release_node(n: &mut Node, no: u64) {
     n.target.release::<u8>();
     n.homes.release::<u32>();
     n.known.ino = 0;
-    common::release(no, size_of::<Node>());
+    common::release_of::<Node>(no);
 }
 
 /// Deletes the file if nobody else names it or has it open. With the lock held.
@@ -1082,7 +1119,7 @@ impl RamNode {
         }
         // The image is only mapped in this container.
         self.with(Self::own)?;
-        let new = common::allocate_by(common::bus_base(), size_of::<Node>()).ok_or(-ENOMEM)?;
+        let new = common::allocate_of::<Node>(common::bus_base()).ok_or(-ENOMEM)?;
         // SAFETY: two distinct nodes; the old one is live and the new block is this call's.
         let (n, m) = unsafe {
             std::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, size_of::<Node>());
@@ -1254,7 +1291,7 @@ impl RamNode {
 
     fn create(near: u64, mode: u32, step: u64) -> Result<Arc<RamNode>, i64> {
         let _t = common::lock_at(near);
-        let no = common::allocate_by(near, size_of::<Node>()).ok_or(-ENOMEM)?;
+        let no = common::allocate_of::<Node>(near).ok_or(-ENOMEM)?;
         let ino = new_id();
         // SAFETY: new block, zeroed (empty vectors).
         unsafe {
@@ -1266,7 +1303,7 @@ impl RamNode {
             n.seals = SEAL_SEAL;
         }
         if list(no).is_none() {
-            common::release(no, size_of::<Node>());
+            common::release_of::<Node>(no);
             return Err(-ENOMEM);
         }
         Ok(RamNode::local(no, ino))

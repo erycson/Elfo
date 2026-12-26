@@ -3,6 +3,7 @@
 //! hashing them costs a fraction of disassembling them.
 
 use crate::ram::common::{self, Vector};
+use crate::shape::{shapes, shared};
 
 pub mod stored;
 
@@ -16,6 +17,7 @@ pub struct Found {
     /// [`CARRIER`].
     pub begin: u32,
 }
+shared!(Found { at, begin });
 
 pub const TRAP: u32 = u32::MAX;
 /// In place of [`Found::begin`]: the bytes of a `syscall`, not known to be one.
@@ -34,6 +36,15 @@ struct Entry {
     found: u64,
     count: u64,
 }
+shared!(Entry {
+    hash,
+    len,
+    found,
+    count
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Entry, Found);
 
 /// Identity of a run of code: two independent 64-bit mixes of every byte.
 pub fn hash(code: &[u8]) -> [u64; 2] {
@@ -71,7 +82,7 @@ fn entries() -> &'static mut Vector {
     // it points to is a zeroed (empty) vector that is never released.
     unsafe {
         if *root == 0 {
-            *root = common::sure(|| common::allocate(size_of::<Vector>()));
+            *root = common::sure(|| common::allocate_of::<Vector>(0));
         }
         &mut *(*root as *mut Vector)
     }
@@ -102,7 +113,7 @@ pub fn put(hash: [u64; 2], len: usize, found: &[Found]) {
     }
     let mut at = 0;
     if !found.is_empty() {
-        let Some(block) = common::allocate(size_of_val(found)) else {
+        let Some(block) = common::allocate_row::<Found>(0, found.len()) else {
             return;
         };
         // SAFETY: a block of that size, just allocated.

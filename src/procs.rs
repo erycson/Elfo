@@ -129,8 +129,7 @@ fn suspend(pid: u32, on: bool) {
 /// `docker pause`: each process holds its guest threads, and one that does not is suspended
 /// whole. Returns the latter, for [`thaw_tree`].
 pub fn freeze_tree(id: u32) -> Vec<u32> {
-    // One of another version does not know how to be asked.
-    let held = if crate::status::same_version(id) {
+    let held = if crate::status::answers(id) {
         crate::status::ask_freezer(id, true)
     } else {
         Vec::new()

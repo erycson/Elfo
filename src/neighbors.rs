@@ -3,6 +3,7 @@
 //! views, truncates, and they put them back.
 
 use crate::section;
+use crate::shape::{Name, fixed, shared};
 use crate::trace;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -23,6 +24,9 @@ struct Frame {
     requester: AtomicU32,
     pids: [AtomicU32; SLOTS],
 }
+shared!(Frame { requester, pids });
+// Every version since 0.2.0 has this format, and drops its views when another one truncates.
+fixed!(Frame = 0xcef8_5de6_8dfc_3e2b);
 
 struct Board {
     frame: *const Frame,
@@ -38,8 +42,9 @@ fn board() -> Option<&'static Board> {
     static BOARD: OnceLock<Option<Board>> = OnceLock::new();
     BOARD
         .get_or_init(|| {
+            let name = Name::<Frame>::fixed("neighbors-1");
+            let (section, time) = section::with_name(&name)?;
             let size = size_of::<Frame>() as u64;
-            let (section, time) = section::with_name("Local\\elfo-neighbors-1", size)?;
             let view = section::map(&section, 0, size, PAGE_READWRITE, None).ok()?;
             // The name only exists while a handle is open: this one stays until the process ends.
             std::mem::forget(section);

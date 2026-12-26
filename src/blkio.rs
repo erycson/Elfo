@@ -9,6 +9,7 @@
 //! is only kept up to date.
 
 use crate::section::{self, Section};
+use crate::shape::{Name, fixed, shared};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU32, AtomicU64};
@@ -36,6 +37,24 @@ struct Slot {
     seen: AtomicU64,
 }
 
+/// What the section holds. Never made: the view is used through [`Table`].
+#[repr(C)]
+struct Whole {
+    slots: [Slot; SLOTS],
+    clock: AtomicU64,
+}
+shared!(Slot {
+    owner,
+    weight,
+    time,
+    seen
+});
+shared!(Whole { slots, clock });
+// 0.2.4 has this format. 0.2.3 has no clock: it shares the slots, and when it made the section
+// there is no room for the clock, so that whoever comes later gives no weights until the
+// containers of 0.2.3 have ended.
+fixed!(Whole = 0xf4aa_be29_986a_4fb1);
+
 /// This process's view of the table, and the owner it writes.
 struct Table {
     slots: u64,
@@ -53,11 +72,8 @@ fn table() -> Option<&'static Table> {
                     (h ^ u64::from(c.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3)
                 })
             });
-            let name: Vec<u16> = format!("Local\\elfo-blkio-{home:x}\0")
-                .encode_utf16()
-                .collect();
-            // The clock follows the slots.
-            let size = (SLOTS * size_of::<Slot>() + size_of::<AtomicU64>()) as u64;
+            let name = Name::<Whole>::fixed(&format!("blkio-{home:x}"));
+            let size = size_of::<Whole>() as u64;
             let s: Section = section::create_named(size, &name).ok()?;
             let slots = section::map(&s, 0, size, PAGE_READWRITE, None).ok()?.base;
             section::commit(slots, size).ok()?;
@@ -80,8 +96,8 @@ impl Table {
     }
 
     fn clock(&self) -> &AtomicU64 {
-        // SAFETY: as in `slots`, after the last of them.
-        unsafe { &*((self.slots as *const Slot).add(SLOTS).cast()) }
+        // SAFETY: as in `slots`.
+        unsafe { &(*(self.slots as *const Whole)).clock }
     }
 
     /// The slot of this container, taking a free or long abandoned one the first time.

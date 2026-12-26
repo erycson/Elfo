@@ -31,6 +31,10 @@ All notable changes to this project are written here. The format follows
   read from 45 to 3, a close from 42 to under 1, and a new file from 250 to 85.
 - A volume that a program no longer watches is no longer followed: Windows went on telling of each change to it for
   as long as the program lived, and a new file there took 876 us instead of 326 after a single watch had come and gone.
+- Two versions of Elfo that run at the same time are told apart by the structures they keep in shared
+  memory, worked out when Elfo is compiled, and no longer by a number raised by hand: one that was
+  forgotten made two builds write over each other. What every version shares (file locks, ports,
+  addresses) keeps the format of 0.2.4, and a change to it fails the build.
 
 ### Added
 

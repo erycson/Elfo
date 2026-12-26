@@ -7,6 +7,7 @@ use crate::files::fifo;
 use crate::mem;
 use crate::mm;
 use crate::ram::{RamNode, common};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::*;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,6 +65,22 @@ struct Ent {
     ns: u32,
     _p: u32,
 }
+shared!(Ent {
+    kind,
+    id,
+    key,
+    data,
+    n,
+    mode,
+    dest,
+    creator,
+    last,
+    ctime,
+    atime,
+    dtime,
+    ns,
+    _p
+});
 
 #[repr(C)]
 struct Reg {
@@ -72,6 +89,11 @@ struct Reg {
     next_ns: u32,
     entries: common::Vector,
 }
+shared!(Reg {
+    next,
+    next_ns,
+    entries
+});
 
 /// Host or domain name; `defined == 0` is the default.
 #[repr(C)]
@@ -81,6 +103,7 @@ struct Name {
     len: u32,
     b: [u8; 65],
 }
+shared!(Name { defined, len, b });
 
 /// The IPC namespace of this process; the child inherits it.
 static IPC_NS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -112,6 +135,12 @@ struct Without {
     ncnt: u32,
     zcnt: u32,
 }
+shared!(Without {
+    val,
+    pid,
+    ncnt,
+    zcnt
+});
 
 #[repr(C)]
 struct Queue {
@@ -125,6 +154,16 @@ struct Queue {
     lspid: u32,
     lrpid: u32,
 }
+shared!(Queue {
+    bytes,
+    qbytes,
+    msgs,
+    stime,
+    rtime,
+    ctime,
+    lspid,
+    lrpid
+});
 
 /// Header of a message; the text follows right after.
 #[repr(C)]
@@ -132,6 +171,7 @@ struct Msg {
     kind: i64,
     len: u64,
 }
+shared!(Msg { kind, len });
 
 fn now() -> u64 {
     SystemTime::now()
@@ -148,7 +188,7 @@ fn reg() -> &'static mut Reg {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| common::allocate(size_of::<Reg>()));
+            *p = common::sure(|| common::allocate_of::<Reg>(0));
         }
         &mut *(*p as *mut Reg)
     }
@@ -375,14 +415,14 @@ pub fn semget(key: u64, n: u64, flags: u64) -> i64 {
             if n == 0 || n > SEMMSL {
                 return Err(-EINVAL);
             }
-            let a = common::allocate(n as usize * size_of::<Without>()).ok_or(-ENOMEM)?;
+            let a = common::allocate_row::<Without>(0, n as usize).ok_or(-ENOMEM)?;
             Ok((a, n))
         },
     )
 }
 
 fn bring_down_without(e: Ent) {
-    common::release(e.data, e.n as usize * size_of::<Without>());
+    common::release_row::<Without>(e.data, e.n as usize);
     remove(e.id, WITHOUT);
 }
 
@@ -648,7 +688,7 @@ pub fn msgget(key: u64, flags: u64) -> i64 {
         flags,
         |_| Ok(()),
         || {
-            let a = common::allocate(size_of::<Queue>()).ok_or(-ENOMEM)?;
+            let a = common::allocate_of::<Queue>(0).ok_or(-ENOMEM)?;
             // SAFETY: zeroed, freshly allocated block.
             let f = unsafe { &mut *(a as *mut Queue) };
             f.qbytes = MSGMNB;
@@ -664,10 +704,10 @@ fn bring_down_queue(e: Ent) {
     for &m in unsafe { f.msgs.slice::<u64>() }.iter() {
         // SAFETY: live message block.
         let len = unsafe { (*(m as *const Msg)).len } as usize;
-        common::release(m, size_of::<Msg>() + len);
+        common::release_with::<Msg>(m, len);
     }
     f.msgs.release::<u64>();
-    common::release(e.data, size_of::<Queue>());
+    common::release_of::<Queue>(e.data);
     remove(e.id, MSG);
 }
 
@@ -693,7 +733,7 @@ pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
         if f.bytes + size > f.qbytes {
             return None;
         }
-        let Some(m) = common::allocate(size_of::<Msg>() + size as usize) else {
+        let Some(m) = common::allocate_with::<Msg>(0, size as usize) else {
             return Some(-ENOMEM);
         };
         // SAFETY: freshly allocated block with room for the header and the text.
@@ -703,7 +743,7 @@ pub fn msgsnd(id: u64, msgp: u64, size: u64, flags: u64) -> i64 {
             mem::slice_mut(m + size_of::<Msg>() as u64, size as usize).copy_from_slice(text);
         }
         if f.msgs.push(m).is_none() {
-            common::release(m, size_of::<Msg>() + size as usize);
+            common::release_with::<Msg>(m, size as usize);
             return Some(-ENOMEM);
         }
         f.bytes += size;
@@ -772,7 +812,7 @@ pub fn msgrcv(id: u64, msgp: u64, size: u64, kind: u64, flags: u64) -> i64 {
         f.bytes -= len;
         f.rtime = now();
         f.lrpid = self_pid();
-        common::release(m, size_of::<Msg>() + len as usize);
+        common::release_with::<Msg>(m, len as usize);
         Some(n as i64)
     })
 }
@@ -860,6 +900,28 @@ struct Mq {
     name_len: u32,
     name: [u8; NAME_MQ],
 }
+shared!(Mq {
+    owners,
+    homes,
+    space,
+    removida,
+    maxmsg,
+    msgsize,
+    msgs,
+    warn_pid,
+    warn_root,
+    warn_signal,
+    fired,
+    warn_thread,
+    warn_fd,
+    cookie,
+    waiting,
+    name_len,
+    name,
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Ent, Reg, [Name; 2], Without, Queue, Msg, Mq);
 
 /// The queues this process has open, one entry per descriptor.
 static MQ_LOCAL: Mutex<Vec<u64>> = Mutex::new(Vec::new());
@@ -944,7 +1006,7 @@ fn delete_mq(a: u64) {
     for &b in unsafe { m.msgs.slice::<u64>() }.iter() {
         // SAFETY: live message block.
         let len = unsafe { (*(b as *const Msg)).len } as usize;
-        common::release(b, size_of::<Msg>() + len);
+        common::release_with::<Msg>(b, len);
     }
     m.msgs.release::<u64>();
     m.owners.release::<u32>();
@@ -954,7 +1016,7 @@ fn delete_mq(a: u64) {
     if let Some(i) = unsafe { list.slice::<u64>() }.iter().position(|&x| x == a) {
         list.remove::<u64>(i);
     }
-    common::release(a, size_of::<Mq>());
+    common::release_of::<Mq>(a);
 }
 
 /// The descriptor of a POSIX queue: the queue lives in the bus.
@@ -1003,7 +1065,7 @@ pub fn mq_open(name: &str, oflag: u64, attr: u64) -> Result<QueueMq, i64> {
             return Err(-ENOSPC);
         }
         sweep();
-        let q = common::allocate_by(common::bus_base(), size_of::<Mq>()).ok_or(-ENOMEM)?;
+        let q = common::allocate_of::<Mq>(common::bus_base()).ok_or(-ENOMEM)?;
         let m = mq(q);
         m.space = space();
         let homes = if m.space == 0 {
@@ -1190,8 +1252,7 @@ impl QueueMq {
                 first = false;
                 return None;
             }
-            let Some(b) = common::allocate_by(common::bus_base(), size_of::<Msg>() + len as usize)
-            else {
+            let Some(b) = common::allocate_with::<Msg>(common::bus_base(), len as usize) else {
                 return Some(-ENOMEM);
             };
             // SAFETY: freshly allocated block with room for the header and the text.
@@ -1209,7 +1270,7 @@ impl QueueMq {
                 .unwrap_or(list.len());
             let was_empty = list.is_empty();
             if m.msgs.insert(pos, b).is_none() {
-                common::release(b, size_of::<Msg>() + len as usize);
+                common::release_with::<Msg>(b, len as usize);
                 return Some(-ENOMEM);
             }
             if was_empty && m.waiting == 0 {
@@ -1255,7 +1316,7 @@ impl QueueMq {
                 if prio != 0 {
                     mem::write(prio, 4, p as u64);
                 }
-                common::release(b, size_of::<Msg>() + len as usize);
+                common::release_with::<Msg>(b, len as usize);
                 Some(len as i64)
             }
         });
@@ -1438,7 +1499,7 @@ fn uts_names() -> &'static mut [Name; 2] {
     // SAFETY: field of the container's block; zero means "not created yet".
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| common::allocate(size_of::<[Name; 2]>()));
+            *p = common::sure(|| common::allocate_of::<[Name; 2]>(0));
         }
         &mut *(*p as *mut [Name; 2])
     }

@@ -10,6 +10,7 @@
 //! (FIFOs, inotify) and the addresses of the volumes' heaps.
 
 use crate::section;
+use crate::shape::{Name, Shared, fixed, many, mix, shapes, shared};
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -27,9 +28,11 @@ use windows_sys::Win32::System::Threading::{
 /// Address reserved for the metadata; memory is charged as it is used.
 const SIZE: u64 = 1 << 30;
 const GRAIN: u64 = 1 << 16;
-/// Part of the name of what containers share, changed with the layout of what is in there: the
-/// containers of two versions of Elfo that run at the same time do not see each other's.
-pub const LAYOUT: u32 = 15;
+/// The shape of the memory ([`Head`]) is part of the names of what containers share, so that those
+/// of two versions of Elfo that run at the same time do not see each other's. It follows the
+/// structures by itself; this is only for what is there to MEAN something else (another unit, other
+/// values of a field, another order of the locks) in the same structures: then it goes up.
+const MEANING: u32 = 1;
 /// Block classes: 2^4 to 2^29 bytes.
 const SMALLER: u32 = 4;
 const CLASSES: usize = 26;
@@ -60,6 +63,69 @@ struct Head {
     again: u64,
     /// The rest is only used in the bus.
     bus: Bus,
+}
+shared!(Head {
+    top, with, free, nodes, sysv, members, holders, shm, shm_size, grown, owner, again, bus,
+} MEANING, SIZE, GRAIN, SMALLER, SHARED_AT, VOLUMES_AT, BUS_AT, all_kept());
+
+/// What the modules keep in the memory besides [`Head`]: only these fit in a block or a [`Vector`]
+/// ([`listed`]), and their shapes are part of that of the memory.
+const KEPT: &[&[u64]] = &[
+    shapes!(
+        u8,
+        u32,
+        u64,
+        (u32, u32),
+        (u64, u64),
+        (u32, u32, u64),
+        Vector,
+        Slot,
+        Private
+    ),
+    super::KEPT,
+    super::cursor::KEPT,
+    super::space::KEPT,
+    crate::audio::alsa::KEPT,
+    crate::files::console::KEPT,
+    crate::files::fifo::KEPT,
+    crate::files::inotify::KEPT,
+    crate::files::permissions::KEPT,
+    crate::files::pty::KEPT,
+    crate::files::scm_rights::KEPT,
+    crate::files::wait::KEPT,
+    crate::rewrite::built::KEPT,
+    crate::scans::KEPT,
+    crate::sysv::KEPT,
+];
+
+const fn all_kept() -> u64 {
+    let (mut hash, mut i) = (many(&[]), 0);
+    while i < KEPT.len() {
+        hash = mix(hash, many(KEPT[i]));
+        i += 1;
+    }
+    hash
+}
+
+/// Whether a type of this shape is in [`KEPT`].
+const fn listed(shape: u64) -> bool {
+    let mut i = 0;
+    while i < KEPT.len() {
+        let mut j = 0;
+        while j < KEPT[i].len() {
+            if KEPT[i][j] == shape {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Told in the record of a container, for the commands of other versions.
+pub fn shape() -> u64 {
+    Head::SHAPE
 }
 
 /// What the containers of one store share (zeroed is empty).
@@ -102,6 +168,27 @@ pub struct Bus {
     /// Odd while names on disk are on their way to another place (see `files::follow`).
     pub swaps: AtomicU64,
 }
+shared!(Bus {
+    fifos,
+    watches,
+    recent,
+    passage,
+    permissions,
+    creations,
+    listeners,
+    mqueues,
+    slots,
+    shared_watches,
+    bells,
+    moves,
+    folders,
+    given,
+    changes,
+    cuts,
+    turns,
+    replaced,
+    swaps,
+});
 
 const TURNS: usize = 64;
 
@@ -113,6 +200,11 @@ struct Slot {
     index: u64,
     members: Vector,
 }
+shared!(Slot {
+    key,
+    index,
+    members
+});
 
 const CONTENDED: u64 = 1 << 63;
 /// Tries before sleeping. The lock is held for well under a microsecond at a time, and a thread that
@@ -134,6 +226,16 @@ struct Private {
     built: u64,
     typed: u64,
 }
+shared!(Private {
+    watches,
+    ptys,
+    perm,
+    uts,
+    scans,
+    sound,
+    built,
+    typed
+});
 
 /// Where a shared namespace is mapped: the pointers inside are the same in every container.
 const SHARED_AT: u64 = 0x2100_0000_0000;
@@ -209,13 +311,21 @@ pub fn bus() -> *mut Bus {
     unsafe { &raw mut (*(bus_heap().base as *mut Head)).bus }
 }
 
+#[repr(C)]
+struct Numbers {
+    last: AtomicU64,
+}
+shared!(Numbers { last });
+// 0.2.3 and 0.2.4 count here too. The versions before count from 1 by themselves.
+fixed!(Numbers = 0x0b73_680a_655c_fa35);
+
 /// The last number given to a file in memory, or to a piece of one (0: none yet). Not in the bus:
 /// what the machine names by these numbers (the address of a Unix socket) is not one store's
 /// alone, so all the stores, and versions, count in one place.
 pub fn numbers() -> &'static AtomicU64 {
     static NUMBERS: OnceLock<u64> = OnceLock::new();
     let at = *NUMBERS.get_or_init(|| {
-        let name: Vec<u16> = "Local\\elfo-numbers\0".encode_utf16().collect();
+        let name = Name::<Numbers>::fixed("numbers");
         let section = section::create_named(GRAIN, &name).expect("file numbers");
         let at = section::map(&section, 0, GRAIN, PAGE_READWRITE, None)
             .expect("view of the file numbers")
@@ -226,10 +336,10 @@ pub fn numbers() -> &'static AtomicU64 {
         at
     });
     // SAFETY: a committed view that is never unmapped, only touched atomically.
-    unsafe { &*(at as *const AtomicU64) }
+    unsafe { &(*(at as *const Numbers)).last }
 }
 
-/// An address in the bus, for [`allocate_by`].
+/// An address in the bus, for [`allocate_of`].
 pub fn bus_base() -> u64 {
     bus_heap().base
 }
@@ -305,13 +415,7 @@ fn heap_of(addr: u64) -> &'static Heap {
 
 /// Maps a heap, creating it if this is its first process. Without a `tag`, it is private.
 fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
-    let name = |kind: &str| {
-        tag.map(|n| {
-            format!("Local\\elfo-{kind}{LAYOUT}-{n}\0")
-                .encode_utf16()
-                .collect::<Vec<u16>>()
-        })
-    };
+    let name = |kind: &str| tag.map(|n| Name::<Head>::shaped(kind, n));
     let section = match name("ipc") {
         Some(n) => section::create_named(SIZE, &n),
         None => section::create_reserve(SIZE),
@@ -326,7 +430,8 @@ fn open(tag: Option<&str>, at: Option<u64>) -> Heap {
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
     };
-    let (lock_name, event_name) = (name("lock"), name("free"));
+    let wide = |kind: &str| name(kind).map(|n| n.wide());
+    let (lock_name, event_name) = (wide("lock"), wide("free"));
     let pointer = |n: &Option<Vec<u16>>| n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
     // SAFETY: inheritable mutex and event; the names, if any, end in zero.
     let (mutex, free) = unsafe {
@@ -847,13 +952,38 @@ pub fn sure<T>(mut f: impl FnMut() -> Option<T>) -> T {
     .expect("common memory")
 }
 
-/// Zeroed block of at least `bytes` (aligned to 16). With the lock held.
-pub fn allocate(bytes: usize) -> Option<u64> {
-    allocate_by(0, bytes)
+/// Zeroed block for a `T` (aligned to 16), in the heap that holds `near` (0 is this process's
+/// own). With the lock held.
+pub fn allocate_of<T: Shared>(near: u64) -> Option<u64> {
+    allocate_with::<T>(near, 0)
 }
 
-/// The same, in the heap that holds `near`.
-pub fn allocate_by(near: u64, bytes: usize) -> Option<u64> {
+/// The same with `more` bytes after the `T`.
+pub fn allocate_with<T: Shared>(near: u64, more: usize) -> Option<u64> {
+    const { assert!(listed(T::SHAPE), "not in the KEPT of its module") };
+    allocate(near, size_of::<T>() + more)
+}
+
+/// The same for `n` of them.
+pub fn allocate_row<T: Shared>(near: u64, n: usize) -> Option<u64> {
+    const { assert!(listed(T::SHAPE), "not in the KEPT of its module") };
+    allocate(near, n * size_of::<T>())
+}
+
+/// Returns a block, asked for in the same way. With the lock held.
+pub fn release_of<T: Shared>(addr: u64) {
+    release_with::<T>(addr, 0);
+}
+
+pub fn release_with<T: Shared>(addr: u64, more: usize) {
+    release(addr, size_of::<T>() + more);
+}
+
+pub fn release_row<T: Shared>(addr: u64, n: usize) {
+    release(addr, n * size_of::<T>());
+}
+
+fn allocate(near: u64, bytes: usize) -> Option<u64> {
     let h = heap_of(near);
     let k = class(bytes);
     let i = (k - SMALLER) as usize;
@@ -902,8 +1032,7 @@ pub fn allocate_by(near: u64, bytes: usize) -> Option<u64> {
     }
 }
 
-/// Returns a block of `bytes` (the same request as `allocate`). With the lock held.
-pub fn release(addr: u64, bytes: usize) {
+fn release(addr: u64, bytes: usize) {
     if addr == 0 {
         return;
     }
@@ -932,7 +1061,7 @@ fn private() -> *mut Private {
     static PRIVATE: OnceLock<u64> = OnceLock::new();
     let a = *PRIVATE.get_or_init(|| {
         let _t = lock();
-        sure(|| allocate(size_of::<Private>()))
+        sure(|| allocate_of::<Private>(0))
     });
     a as *mut Private
 }
@@ -1058,6 +1187,7 @@ pub struct Vector {
     len: u32,
     cap: u32,
 }
+shared!(Vector { ptr, len, cap });
 
 impl Vector {
     pub const EMPTY: Vector = Vector {
@@ -1080,7 +1210,7 @@ impl Vector {
 
     /// # Safety
     /// `T` is the type the vector was filled with; the slice is valid until the next change.
-    pub unsafe fn slice<'a, T: Copy>(&self) -> &'a mut [T] {
+    pub unsafe fn slice<'a, T: Copy + Shared>(&self) -> &'a mut [T] {
         if self.len == 0 {
             return &mut [];
         }
@@ -1088,7 +1218,7 @@ impl Vector {
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut T, self.len()) }
     }
 
-    pub fn insert<T: Copy>(&mut self, i: usize, v: T) -> Option<()> {
+    pub fn insert<T: Copy + Shared>(&mut self, i: usize, v: T) -> Option<()> {
         const { assert!(align_of::<T>() <= 16) };
         if self.full() {
             self.grow::<T>()?;
@@ -1103,7 +1233,7 @@ impl Vector {
         Some(())
     }
 
-    pub fn push<T: Copy>(&mut self, v: T) -> Option<()> {
+    pub fn push<T: Copy + Shared>(&mut self, v: T) -> Option<()> {
         self.insert(self.len(), v)
     }
 
@@ -1115,13 +1245,13 @@ impl Vector {
     /// [`Self::push`] for a list of processes (`pid` tells which one an element is of; 0 = none
     /// yet). A process that is killed does not take itself out, so before the list grows whoever
     /// adds to it drops the ones that ended: it stays within twice the most that lived at once.
-    pub fn push_of<T: Copy>(&mut self, v: T, pid: impl Fn(&T) -> u32) -> Option<()> {
+    pub fn push_of<T: Copy + Shared>(&mut self, v: T, pid: impl Fn(&T) -> u32) -> Option<()> {
         self.room_of(pid)?;
         self.push(v)
     }
 
     /// The first half of [`Self::push_of`]: the next push fits.
-    pub fn room_of<T: Copy>(&mut self, pid: impl Fn(&T) -> u32) -> Option<()> {
+    pub fn room_of<T: Copy + Shared>(&mut self, pid: impl Fn(&T) -> u32) -> Option<()> {
         if self.full() {
             let me = std::process::id();
             self.retain(|x: &T| matches!(pid(x), p if p == 0 || p == me || !crate::tree::gone(p)));
@@ -1134,7 +1264,7 @@ impl Vector {
     }
 
     /// Makes the next `more` pushes fit.
-    pub fn room<T>(&mut self, more: usize) -> Option<()> {
+    pub fn room<T: Shared>(&mut self, more: usize) -> Option<()> {
         let need = u64::from(self.len) + more as u64;
         if need > u64::from(self.cap) {
             self.grow_to::<T>(need.max(u64::from(self.cap) * 2).max(Self::first::<T>()))?;
@@ -1143,7 +1273,7 @@ impl Vector {
     }
 
     /// Keeps the elements `keep` picks, in order.
-    pub fn retain<T: Copy>(&mut self, mut keep: impl FnMut(&T) -> bool) {
+    pub fn retain<T: Copy + Shared>(&mut self, mut keep: impl FnMut(&T) -> bool) {
         // SAFETY: the vector is of `T`, as the caller fills it.
         let all = unsafe { self.slice::<T>() };
         let mut kept = 0;
@@ -1158,7 +1288,7 @@ impl Vector {
         self.len = kept as u32;
     }
 
-    fn grow<T>(&mut self) -> Option<()> {
+    fn grow<T: Shared>(&mut self) -> Option<()> {
         self.grow_to::<T>((u64::from(self.cap) * 2).max(Self::first::<T>()))
     }
 
@@ -1171,8 +1301,8 @@ impl Vector {
         }
     }
 
-    fn grow_to<T>(&mut self, cap: u64) -> Option<()> {
-        let new = allocate_by(self.home(), cap as usize * size_of::<T>())?;
+    fn grow_to<T: Shared>(&mut self, cap: u64) -> Option<()> {
+        let new = allocate_row::<T>(self.home(), cap as usize)?;
         // SAFETY: distinct blocks with at least `len` elements.
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr as *const T, new as *mut T, self.len());
@@ -1180,11 +1310,11 @@ impl Vector {
         // The block goes back only once nothing points to it, for whoever is killed in between.
         let (old, had) = (self.ptr, self.cap);
         (self.ptr, self.cap) = (new, cap as u32);
-        release(old, had as usize * size_of::<T>());
+        release_row::<T>(old, had as usize);
         Some(())
     }
 
-    pub fn remove<T: Copy>(&mut self, i: usize) {
+    pub fn remove<T: Copy + Shared>(&mut self, i: usize) {
         let p = self.ptr as *mut T;
         // SAFETY: `i < len`.
         unsafe { std::ptr::copy(p.add(i + 1), p.add(i), self.len() - i - 1) };
@@ -1192,14 +1322,14 @@ impl Vector {
     }
 
     /// Takes the elements of `range` out.
-    pub fn cut<T: Copy>(&mut self, range: std::ops::Range<usize>) {
+    pub fn cut<T: Copy + Shared>(&mut self, range: std::ops::Range<usize>) {
         // SAFETY: the vector is of `T`, as the caller fills it.
         unsafe { self.slice::<T>() }.copy_within(range.end.., range.start);
         self.len -= range.len() as u32;
     }
 
     /// Puts `more` at position `i`, all together.
-    pub fn splice<T: Copy>(&mut self, i: usize, more: &[T]) -> Option<()> {
+    pub fn splice<T: Copy + Shared>(&mut self, i: usize, more: &[T]) -> Option<()> {
         self.room::<T>(more.len())?;
         // SAFETY: there is capacity for `more`; `i <= len`.
         unsafe {
@@ -1212,15 +1342,15 @@ impl Vector {
     }
 
     /// Puts the last element in the place of element `i`.
-    pub fn swap_remove<T: Copy>(&mut self, i: usize) {
+    pub fn swap_remove<T: Copy + Shared>(&mut self, i: usize) {
         // SAFETY: the vector is of `T`, as the caller fills it.
         let all = unsafe { self.slice::<T>() };
         all[i] = all[all.len() - 1];
         self.len -= 1;
     }
 
-    pub fn release<T>(&mut self) {
+    pub fn release<T: Shared>(&mut self) {
         let old = std::mem::replace(self, Vector::EMPTY);
-        release(old.ptr, old.cap as usize * size_of::<T>());
+        release_row::<T>(old.ptr, old.cap as usize);
     }
 }

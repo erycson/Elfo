@@ -16,6 +16,7 @@
 
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common::{self, Vector};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::{EACCES, EPERM};
 use std::ffi::c_void;
 use std::fs::File;
@@ -65,6 +66,13 @@ pub struct Reg {
     /// `TEM_*` bits in the low part; `MAGIC` in the high part (validates the record in the log).
     pub flags: u32,
 }
+shared!(Reg {
+    id,
+    mode,
+    uid,
+    gid,
+    flags
+});
 
 impl Reg {
     fn key(&self) -> u64 {
@@ -112,7 +120,7 @@ fn table() -> &'static mut Vector {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Vector>()));
+            *p = common::sure(|| common::allocate_of::<Vector>(common::bus_base()));
         }
         &mut *(*p as *mut Vector)
     }
@@ -162,6 +170,14 @@ pub struct Creations {
     finished: AtomicU64,
     tickets: AtomicU32,
 }
+shared!(Creations {
+    slots,
+    finished,
+    tickets
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Reg);
 
 fn creations() -> &'static Creations {
     // SAFETY: field of the shared block, mapped for good; only atomics.

@@ -4,6 +4,7 @@
 
 use crate::bell;
 use crate::ram::{RamNode, common};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::*;
 use crate::tree;
 use crate::{signals, threads};
@@ -24,6 +25,11 @@ struct Slot {
     readers: u32,
     writers: u32,
 }
+shared!(Slot {
+    key,
+    readers,
+    writers
+});
 
 #[repr(C)]
 struct Ring {
@@ -35,6 +41,17 @@ struct Ring {
     slots: [Slot; SLOTS],
     data: [u8; CAP],
 }
+shared!(Ring {
+    written,
+    read,
+    openings_l,
+    openings_and,
+    slots,
+    data
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Ring);
 
 fn self_pid() -> u32 {
     std::process::id()
@@ -45,9 +62,7 @@ fn registry() -> &'static mut common::Vector {
     // SAFETY: header field; zero means "not created yet". With the lock held.
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| {
-                common::allocate_by(common::bus_base(), size_of::<common::Vector>())
-            });
+            *p = common::sure(|| common::allocate_of::<common::Vector>(common::bus_base()));
         }
         &mut *(*p as *mut common::Vector)
     }
@@ -66,13 +81,13 @@ fn ring_of(key: u64) -> Result<u64, i64> {
     registry().retain(|&(_, a): &(u64, u64)| {
         let kept = ring(a).slots.iter().any(|s| s.key != 0 && alive(s.key));
         if !kept {
-            common::release(a, size_of::<Ring>());
+            common::release_of::<Ring>(a);
         }
         kept
     });
-    let a = common::allocate_by(common::bus_base(), size_of::<Ring>()).ok_or(-ENOMEM)?;
+    let a = common::allocate_of::<Ring>(common::bus_base()).ok_or(-ENOMEM)?;
     if registry().push((key, a)).is_none() {
-        common::release(a, size_of::<Ring>());
+        common::release_of::<Ring>(a);
         return Err(-ENOMEM);
     }
     Ok(a)
@@ -321,7 +336,7 @@ fn maybe_release(key: u64, a: u64) {
     {
         reg.remove::<(u64, u64)>(i);
     }
-    common::release(a, size_of::<Ring>());
+    common::release_of::<Ring>(a);
 }
 
 impl Drop for Fifo {

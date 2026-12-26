@@ -9,6 +9,8 @@ use std::os::windows::io::AsRawHandle;
 use std::sync::{Arc, Mutex};
 
 mod shared;
+
+pub use shared::KEPT;
 pub use shared::to_child;
 pub(super) use shared::{Shared, share};
 

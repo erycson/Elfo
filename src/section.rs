@@ -2,6 +2,7 @@
 //! of disk files and of pagefile-backed memory (temp FS). Direct NT calls, without the
 //! Win32 layer. NT status is translated to a Linux errno in `errno_of`.
 
+use crate::shape::{Name, Shared};
 use crate::sys::errno::{EACCES, EBADF, EINVAL, EIO, ENOMEM};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -13,8 +14,8 @@ use windows_sys::Wdk::Storage::FileSystem::{NtCreateSection, NtFlushVirtualMemor
 use windows_sys::Wdk::System::Memory::{NtMapViewOfSection, NtUnmapViewOfSection};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle,
-    GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LUID, NTSTATUS,
-    STATUS_NO_MORE_ENTRIES, SetHandleInformation,
+    ERROR_ALREADY_EXISTS, GetHandleInformation, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, LUID, NTSTATUS, STATUS_NO_MORE_ENTRIES, SetHandleInformation,
 };
 use windows_sys::Win32::Security::{
     ACL, ACL_REVISION, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetTokenInformation,
@@ -24,12 +25,13 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
-    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION,
-    MemExtendedParameterAddressRequirements, MemExtendedParameterNumaNode, PAGE_EXECUTE_READWRITE,
-    PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_IMAGE,
-    SEC_RESERVE, SECTION_ALL_ACCESS, SECTION_MAP_READ, VirtualProtect, VirtualQuery, VirtualUnlock,
+    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEM_RESET,
+    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements,
+    MemExtendedParameterNumaNode, OpenFileMappingW, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, SEC_COMMIT, SEC_IMAGE, SEC_RESERVE,
+    SECTION_ALL_ACCESS, SECTION_MAP_READ, VirtualProtect, VirtualQuery, VirtualUnlock,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
@@ -572,11 +574,19 @@ pub fn create_anon(size: u64) -> Result<Section, i64> {
     check(st).map(|()| Section(h))
 }
 
-/// Named pagefile section of `size` bytes, plus the mutex of the same name: memory that all
+/// Named pagefile section of a `T`, plus the mutex of the same name: memory that all
 /// Elfo processes share (the lock table). Starts zeroed and vanishes with the last process.
-pub fn with_name(name: &str, size: u64) -> Option<(Section, HANDLE)> {
-    let wide = |s: String| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
-    let (section, mutex) = (wide(name.to_string()), wide(format!("{name}-m")));
+pub fn with_name<T: Shared>(name: &Name<T>) -> Option<(Section, HANDLE)> {
+    let (h, _) = create_whole(name)?;
+    // SAFETY: a name that ends in zero.
+    let m = unsafe { CreateMutexW(std::ptr::null(), 0, name.with("-m").as_ptr()) };
+    (!m.is_null()).then_some((h, m))
+}
+
+/// Creates or opens the section of a `T` called `name`, and tells whether it was there.
+fn create_whole<T: Shared>(name: &Name<T>) -> Option<(Section, bool)> {
+    let size = size_of::<T>() as u64;
+    let section = name.wide();
     // SAFETY: zero-terminated names; no backing file.
     let h = unsafe {
         CreateFileMappingW(
@@ -588,13 +598,31 @@ pub fn with_name(name: &str, size: u64) -> Option<(Section, HANDLE)> {
             section.as_ptr(),
         )
     };
-    if h.is_null() {
-        return None;
+    // SAFETY: no preconditions.
+    let there = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    (!h.is_null()).then(|| (Section(h), there))
+}
+
+/// The `T` that all who know `name` share, zeroed for the first, and whether it was there. The
+/// name lasts, and the view, until the process ends.
+pub fn share<T: Shared>(name: &Name<T>) -> Option<(*const T, bool)> {
+    let (section, there) = create_whole(name)?;
+    let view = map(&section, 0, size_of::<T>() as u64, PAGE_READWRITE, None).ok()?;
+    std::mem::forget(section);
+    Some((view.base as *const T, there))
+}
+
+/// The same of one that somebody has; its name does not last for it.
+pub fn shared<T: Shared>(name: &Name<T>) -> Option<*const T> {
+    // SAFETY: a name that ends in zero; the view holds the section after the handle is closed.
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.wide().as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let view = map(&Section(h), 0, size_of::<T>() as u64, PAGE_READWRITE, None).ok()?;
+        Some(view.base as *const T)
     }
-    let h = Section(h);
-    // SAFETY: same.
-    let m = unsafe { CreateMutexW(std::ptr::null(), 0, mutex.as_ptr()) };
-    (!m.is_null()).then_some((h, m))
 }
 
 /// Reserve-only pagefile section: `size` bytes of address space, with no memory charged. Pages
@@ -658,8 +686,8 @@ pub fn write_code(sec: &Section, off: u64, parts: [&[u8]; 2]) -> Result<(), i64>
     done
 }
 
-/// Creates or opens the reserve-only section called `name` (UTF-16, ending in zero).
-pub fn create_named(size: u64, name: &[u16]) -> Result<Section, i64> {
+/// Creates or opens the reserve-only section called `name`, that begins with a `T`.
+pub fn create_named<T: Shared>(size: u64, name: &Name<T>) -> Result<Section, i64> {
     // SAFETY: valid pointers; no backing file.
     let h = unsafe {
         CreateFileMappingW(
@@ -668,7 +696,7 @@ pub fn create_named(size: u64, name: &[u16]) -> Result<Section, i64> {
             PAGE_READWRITE | SEC_RESERVE,
             (size >> 32) as u32,
             size as u32,
-            name.as_ptr(),
+            name.wide().as_ptr(),
         )
     };
     if h.is_null() {

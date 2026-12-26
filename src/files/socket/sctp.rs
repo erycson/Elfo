@@ -11,6 +11,8 @@
 
 use super::multihoming::{self, Link};
 use super::{Address, SOCK_SEQPACKET, SOCK_STREAM, Socket, guest_address, lock, port_of};
+use crate::section;
+use crate::shape::{Name, fixed, shared};
 use crate::sys::errno::*;
 use std::cell::Cell;
 use std::io::Write;
@@ -242,36 +244,24 @@ impl Drop for State {
 /// The published SCTP ports of the running containers: no Windows program speaks SCTP, so
 /// there is no listener for them on the machine, only this list, which a container connecting
 /// to the machine reads to reach the one that serves the port.
+#[repr(C)]
 struct Publication {
     /// The listening socket; the entry ends with it. 0 for a free one.
     ino: AtomicU64,
     /// The published port in the low half, the one it really listens on in the high half.
     ports: AtomicU32,
 }
+shared!(Publication { ino, ports });
+// Every version since 0.2.3 has this format, and reaches the ports of the others through it.
+fixed!([Publication; PUBLICATIONS] = 0xf999_82b9_a02c_06d7);
 
 const PUBLICATIONS: usize = 1024;
 
 fn publications() -> Option<&'static [Publication]> {
     static VIEW: OnceLock<usize> = OnceLock::new();
     let view = *VIEW.get_or_init(|| {
-        let name: Vec<u16> = "Local\\elfo-sctp-published\0".encode_utf16().collect();
-        let size = (PUBLICATIONS * std::mem::size_of::<Publication>()) as u32;
-        // SAFETY: a named section of that size; its handle keeps the name while this process
-        // runs, and the view lasts as long.
-        unsafe {
-            let h = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                size,
-                name.as_ptr(),
-            );
-            if h.is_null() {
-                return 0;
-            }
-            MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as usize
-        }
+        let name = Name::<[Publication; PUBLICATIONS]>::fixed("sctp-published");
+        section::share(&name).map_or(0, |(at, _)| at as usize)
     });
     // SAFETY: the view holds that many entries of atomics.
     (view != 0)

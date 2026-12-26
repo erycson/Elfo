@@ -115,6 +115,14 @@ cargo clippy --all-targets -- -D warnings
 - 把 1:1 的操作直接交给 Windows。
 - 每一步都以测试、一次 clippy 检查和一次提交收尾。
 
+### 进程之间共享的内存
+
+两个 Elfo 版本的容器可能同时运行。它们在共享内存中看到的内容在编译 Elfo 时检查（`src\shape.rs`）：
+
+- 凡是放入命名节（named section）或容器内存的结构，都在其后用 `shared!(T { 字段 })` 声明，并加上决定格式的常量（`shared!(T { 字段 } SLOTS, GRAIN)`）。这会给结构一个编号 `SHAPE`，它随字段及其顺序、类型和位置而变化。遗漏字段将无法编译。模块保存在容器内存中的类型还要列入该模块的 `KEPT`。
+- 创建和打开节都使用 `Name`。`Name::shaped` 把编号放入名称，因此结构不同的两个版本各有自己的节，无需手动增加版本号。只有当字段类型不变而含义改变时，才增加结构旁边的 `MEANING`。
+- 协调机器上所有版本的表（文件锁、端口、地址）保持同一个名称：使用 `Name::fixed`，编号由 `fixed!(T = 0x…)` 写定。任何改动都会使编译失败；新格式需要自己的名称，以及与只认识旧格式的版本共存的规则。
+
 ## 提交与发布
 
 提交信息遵循 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/)（`类型(范围): 描述`；`!` 或 `BREAKING CHANGE:` 脚注表示不兼容变更），版本号遵循 [SemVer](https://semver.org/)。版本号以 `0` 开头时，Elfo 处于 alpha 阶段，发布会标记为预发布。

@@ -9,6 +9,7 @@ use super::socket::Socket;
 use super::wait;
 use super::{Dev, Fd, Listed, Opened, RamNode, locks};
 use crate::ram::{Cursor, common, common::Vector};
+use crate::shape::{Shared, shapes, shared};
 use crate::sys::errno::*;
 use crate::tree;
 use std::cell::{Cell, RefCell};
@@ -59,6 +60,22 @@ struct Channel {
     /// Who sent what each end is to read: a [`Turn`] for each change of sender.
     turns: [Vector; 2],
 }
+shared!(Channel {
+    sent,
+    nread_total,
+    rights,
+    running,
+    shut,
+    told,
+    peeked,
+    lost,
+    owners,
+    port,
+    roots,
+    creds,
+    asks,
+    turns,
+});
 
 /// The process behind a message, as it was when it sent it.
 #[repr(C)]
@@ -70,6 +87,12 @@ pub struct Sender {
     uid: u32,
     gid: u32,
 }
+shared!(Sender {
+    root,
+    pid,
+    uid,
+    gid
+});
 
 impl Sender {
     /// Linux's answer for bytes nobody asked about when they were sent: no process, and the ids
@@ -111,6 +134,7 @@ struct Turn {
     start: u64,
     who: Sender,
 }
+shared!(Turn { start, who });
 
 /// The sender of a datagram on its way to a port that asked.
 #[repr(C)]
@@ -120,6 +144,7 @@ struct Signed {
     mark: u64,
     who: Sender,
 }
+shared!(Signed { key, mark, who });
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -134,6 +159,13 @@ struct Pending {
     end: u64,
     package: u64,
 }
+shared!(Pending {
+    key,
+    side,
+    mark,
+    end,
+    package
+});
 
 #[repr(C)]
 struct Package {
@@ -142,6 +174,7 @@ struct Package {
     /// `(pid, k, handle)`: handle `k` in each process.
     copies: Vector,
 }
+shared!(Package { data, copies });
 
 #[repr(C)]
 struct Root {
@@ -155,6 +188,16 @@ struct Root {
     /// The [`Signed`] datagrams on their way.
     signed: Vector,
 }
+shared!(Root {
+    pending,
+    ports,
+    channels,
+    asking,
+    signed
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Channel, Turn, Signed, Pending, Package, Root);
 
 thread_local! {
     /// Packet of the `sendmsg` in progress, waiting for the first byte to go out.
@@ -176,8 +219,8 @@ fn lock() -> (common::Lock, common::BusLock) {
     (common::lock(), common::bus_lock())
 }
 
-fn allocate(size: usize) -> Option<u64> {
-    common::allocate_by(common::bus_base(), size)
+fn allocate<T: Shared>() -> Option<u64> {
+    common::allocate_of::<T>(common::bus_base())
 }
 
 fn passage() -> *mut u64 {
@@ -190,7 +233,7 @@ fn root() -> &'static mut Root {
     // SAFETY: header field; zero means "not created yet". The caller holds the lock.
     unsafe {
         if *p == 0 {
-            *p = common::sure(|| allocate(size_of::<Root>()));
+            *p = common::sure(allocate::<Root>);
         }
         &mut *(*p as *mut Root)
     }
@@ -200,7 +243,7 @@ fn root() -> &'static mut Root {
 fn channels(_: u64) -> &'static mut Vector {
     let at = &mut root().channels;
     if *at == 0 {
-        *at = common::sure(|| allocate(size_of::<Vector>()));
+        *at = common::sure(allocate::<Vector>);
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut Vector) }
@@ -235,7 +278,7 @@ fn self_pid() -> u32 {
 /// New channel, with this process on end 0 and end 1 in flight.
 pub fn new_channel() -> Result<u64, i64> {
     let _t = lock();
-    let c = allocate(size_of::<Channel>()).ok_or(-ENOMEM)?;
+    let c = allocate::<Channel>().ok_or(-ENOMEM)?;
     put(&mut channel(c).owners[0], self_pid());
     put(&mut channel(c).owners[1], 0);
     identify(c, 0);
@@ -411,7 +454,7 @@ fn clear(c: u64) {
         k.turns[0].release::<Turn>();
         k.turns[1].release::<Turn>();
         common::delist(channels(c), c);
-        common::release(c, size_of::<Channel>());
+        common::release_of::<Channel>(c);
     }
 }
 
@@ -1027,7 +1070,7 @@ pub(super) fn pack(table: &[Option<Fd>], fds: &[&Fd], to: u32) -> Result<u64, i6
         passable(e, table, 0)?;
     }
     let _t = lock();
-    let block = allocate(size_of::<Package>()).ok_or(-ENOMEM)?;
+    let block = allocate::<Package>().ok_or(-ENOMEM)?;
     // SAFETY: new, zeroed block.
     let pkt = unsafe { &mut *(block as *mut Package) };
     let mut s = Output::default();
@@ -1069,7 +1112,7 @@ pub(super) fn open(block: u64) -> Vec<Fd> {
     }
     pkt.data.release::<u8>();
     pkt.copies.release::<(u32, u32, u64)>();
-    common::release(block, size_of::<Package>());
+    common::release_of::<Package>(block);
     fds
 }
 

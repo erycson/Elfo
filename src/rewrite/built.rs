@@ -7,6 +7,7 @@
 use super::Patched;
 use crate::ram::common::{self, Vector};
 use crate::section::{self, Section};
+use crate::shape::{Shared, shapes, shared, sized};
 use iced_x86::Instruction;
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +24,12 @@ struct Entry {
     /// the offset plus [`AT`].
     pages: u64,
 }
+shared!(Entry {
+    name,
+    len,
+    block,
+    pages
+});
 
 const WRITING: u64 = 1;
 const AT: u64 = 2;
@@ -34,6 +41,11 @@ struct List {
     /// Bytes of [`code`] given out.
     pages: u64,
 }
+shared!(List {
+    entries,
+    used,
+    pages
+});
 
 /// Starts each block; the sites, the writes, the suspects, the written bytes, as many that were
 /// there before and the stubs follow it.
@@ -50,6 +62,24 @@ struct Head {
     stub_block: u64,
     suspects: u64,
 }
+shared!(Head {
+    addr,
+    delta,
+    sites,
+    writes,
+    bytes,
+    stubs,
+    stub_block,
+    suspects
+});
+
+/// Only those of one container read it, and they are all of one build of Elfo.
+impl Shared for Instruction {
+    const SHAPE: u64 = sized::<Self>();
+}
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Entry, List, Head, Instruction, (u32, u32));
 
 const _: () = assert!(align_of::<Instruction>() <= 8 && size_of::<Head>().is_multiple_of(8));
 
@@ -60,7 +90,7 @@ fn list() -> &'static mut List {
     // to is a zeroed (empty) list that is never released.
     unsafe {
         if *root == 0 {
-            *root = common::sure(|| common::allocate(size_of::<List>()));
+            *root = common::sure(|| common::allocate_of::<List>(0));
         }
         &mut *(*root as *mut List)
     }
@@ -116,24 +146,23 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         stub_block: p.stubs.len() as u64,
         suspects: p.suspects.len() as u64,
     };
-    let size = size_of::<Head>()
-        + size_of_val(&p.sites[..])
+    let parts = size_of_val(&p.sites[..])
         + size_of_val(&p.writes[..])
         + size_of_val(&p.suspects[..])
         + 2 * p.bytes.len()
         + stubs;
     // Blocks come in powers of two.
-    let spent = size.next_power_of_two();
+    let spent = (size_of::<Head>() + parts).next_power_of_two();
     let _t = common::lock();
     let list = list();
     if list.used as usize + spent > MOST || find(list, name, len).is_some() {
         return;
     }
     // A full common memory only means patching again next time.
-    let Some(block) = common::allocate(size) else {
+    let Some(block) = common::allocate_with::<Head>(0, parts) else {
         return;
     };
-    // SAFETY: a block of `size` bytes, just allocated; the parts follow one another in it, each
+    // SAFETY: a block with room for all, just allocated; the parts follow one another in it, each
     // aligned as its type asks (the sites need 8, the pairs and the numbers after them 4).
     unsafe {
         (block as *mut Head).write(head);
@@ -158,7 +187,7 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
     };
     match list.entries.push(entry) {
         Some(()) => list.used += spent as u64,
-        None => common::release(block, size),
+        None => common::release_with::<Head>(block, parts),
     }
 }
 

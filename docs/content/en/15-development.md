@@ -115,6 +115,14 @@ Other folders: `docs\` builds this site; `examples\` has an example program.
 - Send 1:1 operations straight to Windows.
 - Finish each step with a test, a clippy pass and a commit.
 
+### Memory shared between processes
+
+Containers of two versions of Elfo may run at the same time. What they find in shared memory is checked when Elfo is compiled (`src\shape.rs`):
+
+- Declare every structure that goes into a named section, or into the memory of the containers, with `shared!(T { fields })` right after it, and add the constants that set the format (`shared!(T { fields } SLOTS, GRAIN)`). It gives the structure a number, `SHAPE`, that changes with the fields, their order, types and places. A field left out does not compile. What a module keeps in the memory of the containers is also listed in its `KEPT`.
+- A section is made and opened with a `Name`. `Name::shaped` puts the number in the name, so two versions with different structures each have their own section. There is no version number to raise by hand. Only when a field comes to mean something else with the same type, raise the `MEANING` beside the structure.
+- Tables that coordinate every version on the machine (file locks, ports, addresses) keep one name: `Name::fixed`, with the number written down by `fixed!(T = 0x…)`. A change fails the build. The new format then needs a name of its own and a rule for living with the versions that only know the old one.
+
 ## Commits and releases
 
 Commit messages follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`type(scope): description`; `!` or a `BREAKING CHANGE:` footer marks a breaking change) and versions follow [SemVer](https://semver.org/). While the version starts with `0` Elfo is alpha and releases are marked as pre-releases.

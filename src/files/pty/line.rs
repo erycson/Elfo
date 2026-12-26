@@ -3,6 +3,7 @@
 //! lives in the common memory: whoever types or writes runs it with the lock held.
 
 use super::termios::*;
+use crate::shape::shared;
 
 /// `N_TTY_BUF_SIZE`: the longest line, and what waits to be read.
 const INPUT: usize = 4096;
@@ -32,6 +33,7 @@ struct Ring<const N: usize> {
     tail: usize,
     bytes: [u8; N],
 }
+shared!(impl[const N: usize] Ring<N> { head, tail, bytes });
 
 impl<const N: usize> Ring<N> {
     fn len(&self) -> usize {
@@ -103,6 +105,26 @@ pub struct Line {
     pending: Ring<PENDING>,
     output: Ring<OUTPUT>,
 }
+shared!(Line {
+    term,
+    speeds,
+    read_head,
+    canon_head,
+    read_tail,
+    ends,
+    input,
+    column,
+    canon_column,
+    literal,
+    erasing,
+    stopped,
+    stopped_by_call,
+    packet,
+    status,
+    shown,
+    pending,
+    output,
+});
 
 /// `isalnum` of the kernel (Latin-1).
 fn is_word(c: u8) -> bool {

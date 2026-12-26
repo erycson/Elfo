@@ -84,6 +84,7 @@ mod sandbox;
 mod scans;
 mod section;
 mod sha256;
+mod shape;
 mod signals;
 mod simd;
 mod sites;

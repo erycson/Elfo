@@ -9,6 +9,7 @@
 //! With the host's network, the sockets of Windows' own programs are listed too.
 
 use crate::section;
+use crate::shape::{Name, fixed, shared};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
@@ -55,10 +56,22 @@ struct Slot {
     holder: AtomicU64,
     backlog: AtomicU64,
 }
+shared!(Slot {
+    ino,
+    meta,
+    local,
+    remote,
+    ports,
+    path_length,
+    path,
+    holder,
+    backlog
+});
 
 /// Received bytes and packets, sent bytes and packets of one interface.
 #[repr(C)]
 struct Counters([AtomicU64; 4]);
+shared!(Counters { 0 });
 
 #[repr(C)]
 struct Table {
@@ -72,24 +85,22 @@ struct Table {
     /// usual one) looks only at the ones before it, not at the whole table.
     reached: AtomicU64,
 }
+shared!(Table {
+    counters,
+    slots,
+    waits,
+    descriptors,
+    reached
+});
+// Every version since 0.2.3 has this format: containers of two of them may share a network.
+fixed!(Table = 0xcae5_266f_cb15_0082);
 
 fn table() -> Option<&'static Table> {
     static TABLE: OnceLock<Option<&'static Table>> = OnceLock::new();
     *TABLE.get_or_init(|| {
-        let size = size_of::<Table>() as u64;
-        let (sec, _) = section::with_name(&crate::ports::namespace_name("socks"), size)?;
-        let view = section::map(
-            &sec,
-            0,
-            size,
-            windows_sys::Win32::System::Memory::PAGE_READWRITE,
-            None,
-        )
-        .ok()?;
-        // The name exists only while a handle is open: this one stays until the process ends.
-        std::mem::forget(sec);
+        let name = Name::<Table>::fixed(&crate::ports::namespace_name("socks"));
         // SAFETY: a view of the size of the table, all atomics, never unmapped.
-        unsafe { (view.base as *const Table).as_ref() }
+        unsafe { section::share(&name)?.0.as_ref() }
     })
 }
 

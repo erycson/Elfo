@@ -11,20 +11,22 @@
 
 use super::table;
 use crate::ports::Nic;
+use crate::section;
+use crate::shape::{Name, fixed, shared};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
-};
 
 /// Addresses an end can have.
 const ADDRESSES: usize = 16;
 const ENTRIES: usize = 2048;
 
+/// The addresses come first because that is where the compiler put them in 0.2.3 and 0.2.4, which
+/// left the order to it.
+#[repr(C)]
 struct Entry {
+    addresses: [[AtomicU8; 16]; ADDRESSES],
     /// The socket; the entry ends with it. 0 for a free one.
     ino: AtomicU64,
     /// Its real port in the low half, its peer's (0 for a listener) in the high half.
@@ -34,30 +36,23 @@ struct Entry {
     /// The process that tells the peer of the paths lost.
     teller: AtomicU32,
     count: AtomicU32,
-    addresses: [[AtomicU8; 16]; ADDRESSES],
 }
+shared!(Entry {
+    addresses,
+    ino,
+    ports,
+    wants,
+    teller,
+    count
+});
+// Every version since 0.2.3 has this format, and finds the addresses of the others here.
+fixed!([Entry; ENTRIES] = 0xe50d_1a98_cfd5_2cdb);
 
 fn entries() -> Option<&'static [Entry]> {
     static VIEW: OnceLock<usize> = OnceLock::new();
     let view = *VIEW.get_or_init(|| {
-        let name: Vec<u16> = "Local\\elfo-sctp-addresses\0".encode_utf16().collect();
-        let size = (ENTRIES * std::mem::size_of::<Entry>()) as u32;
-        // SAFETY: a named section of that size; its handle keeps the name while this process
-        // runs, and the view lasts as long.
-        unsafe {
-            let h = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                size,
-                name.as_ptr(),
-            );
-            if h.is_null() {
-                return 0;
-            }
-            MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value as usize
-        }
+        let name = Name::<[Entry; ENTRIES]>::fixed("sctp-addresses");
+        section::share(&name).map_or(0, |(at, _)| at as usize)
     });
     // SAFETY: the view holds that many entries of atomics.
     (view != 0).then(|| unsafe { std::slice::from_raw_parts(view as *const Entry, ENTRIES) })

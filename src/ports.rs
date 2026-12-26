@@ -10,6 +10,7 @@
 
 use crate::ipam::Cidr;
 use crate::section;
+use crate::shape::{Name, fixed, shared};
 use crate::sys::errno::{EHOSTUNREACH, ENETUNREACH};
 use crate::tree;
 use std::collections::HashMap;
@@ -155,10 +156,21 @@ struct Entry {
     real: std::sync::atomic::AtomicU32,
 }
 
+/// What the section of a project holds: the entries, and what [`source`] tells of each port.
+#[repr(C)]
+struct Frame {
+    entries: [Entry; ENTRIES],
+    sources: [AtomicU16; SOURCES],
+}
+shared!(Entry { key, real });
+shared!(Frame { entries, sources });
+// Every version since 0.2.3 has this format: the services of a project find each other's ports.
+fixed!(Frame = 0xda35_92c8_2f63_001b);
+
 struct Network {
     service: u32,
     project: u64,
-    frame: *const Entry,
+    frame: *const Frame,
 }
 
 // SAFETY: the shared memory is only touched through atomics and lives as long as the process.
@@ -179,37 +191,25 @@ pub fn join_project(project: &str, service: u32) {
         *NETWORK.lock().expect("ports") = None;
         return;
     }
-    let size = (ENTRIES * size_of::<Entry>() + SOURCES * size_of::<AtomicU16>()) as u64;
-    let name = format!(r"Local\elfo-net-{:016x}", project_name_hash(project));
-    let Some((sec, _)) = section::with_name(&name, size) else {
+    let name = Name::fixed(&format!("net-{:016x}", project_name_hash(project)));
+    let Some((frame, _)) = section::share::<Frame>(&name) else {
         return;
     };
-    let Ok(view) = section::map(
-        &sec,
-        0,
-        size,
-        windows_sys::Win32::System::Memory::PAGE_READWRITE,
-        None,
-    ) else {
-        return;
-    };
-    // The name exists only while a handle is open: this one stays until the process ends.
-    std::mem::forget(sec);
     *NETWORK.lock().expect("ports") = Some(Network {
         service,
         project: project_name_hash(project),
-        frame: view.base as *const Entry,
+        frame,
     });
 }
 
 fn sources(n: &Network) -> &[AtomicU16] {
-    // SAFETY: the view holds SOURCES counters after the entries and is never unmapped.
-    unsafe { std::slice::from_raw_parts(n.frame.add(ENTRIES).cast::<AtomicU16>(), SOURCES) }
+    // SAFETY: the view is of a frame and is never unmapped.
+    unsafe { &(*n.frame).sources }
 }
 
 fn entries(n: &Network) -> &[Entry] {
-    // SAFETY: the view holds ENTRIES entries and is never unmapped.
-    unsafe { std::slice::from_raw_parts(n.frame, ENTRIES) }
+    // SAFETY: as in `sources`.
+    unsafe { &(*n.frame).entries }
 }
 
 thread_local! {
@@ -286,12 +286,12 @@ fn served_by(real: u16, udp: bool) -> Option<(u32, u16)> {
     })
 }
 
-/// The name of a section of memory of this network namespace: the containers that share their
+/// The name (see `shape::Name`) of a section of memory of this network namespace: the containers that share their
 /// network share it.
 pub fn namespace_name(what: &str) -> String {
     match NETWORK.lock().expect("ports").as_ref() {
-        Some(n) => format!(r"Local\elfo-{what}-{:016x}-{}", n.project, n.service),
-        None => format!(r"Local\elfo-{what}-tree-{}", tree::root()),
+        Some(n) => format!("{what}-{:016x}-{}", n.project, n.service),
+        None => format!("{what}-tree-{}", tree::root()),
     }
 }
 

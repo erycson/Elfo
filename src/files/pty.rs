@@ -13,6 +13,7 @@ mod termios;
 use super::pipe;
 use super::wait::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::ram::common;
+use crate::shape::{shapes, shared};
 use crate::signals::{SIGCONT, SIGHUP, SIGWINCH};
 use crate::sys::errno::{
     EAGAIN, EFAULT, EINVAL, EIO, ENOENT, ENOMEM, ENOSPC, ENOTTY, EPERM, ERESTART, ESRCH,
@@ -58,6 +59,22 @@ struct Slot {
     size: [u16; 4],
     line: Line,
 }
+shared!(Slot {
+    holders,
+    host,
+    locked,
+    opened,
+    hung,
+    generation,
+    session,
+    foreground,
+    old,
+    size,
+    line,
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Slot);
 
 impl Slot {
     fn begin(&mut self, host: bool) {
@@ -101,10 +118,10 @@ fn slot<R>(n: u32, f: impl FnOnce(&mut Slot) -> R) -> Option<R> {
 /// Takes the first free number for a new terminal. Returns it with its generation.
 fn begin(host: bool) -> Result<(u32, u32), i64> {
     let _lock = common::lock();
-    let block = |bytes: usize| match host {
-        // The container is there already, and the program it runs has nobody to tell.
-        true => Ok(common::sure(|| common::allocate(bytes))),
-        false => common::allocate(bytes).ok_or(-ENOMEM),
+    // The container is there already, and the program it runs has nobody to tell.
+    let made = |block: fn() -> Option<u64>| match host {
+        true => Ok(common::sure(block)),
+        false => block().ok_or(-ENOMEM),
     };
     let root = common::ptys_root();
     for n in 0..SLOTS {
@@ -114,11 +131,11 @@ fn begin(host: bool) -> Result<(u32, u32), i64> {
         // SAFETY: as in `at`; a new block is zeroed, which is valid.
         let s = unsafe {
             if *root == 0 {
-                *root = block(SLOTS * 8)?;
+                *root = made(|| common::allocate_row::<u64>(0, SLOTS))?;
             }
             let entry = (*root as *mut u64).add(n);
             if *entry == 0 {
-                *entry = block(size_of::<Slot>())?;
+                *entry = made(|| common::allocate_of::<Slot>(0))?;
             }
             &mut *(*entry as *mut Slot)
         };

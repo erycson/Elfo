@@ -7,6 +7,8 @@
 //! Every container has a number; a joiner counts its pids from `number * BASE`, so they do not
 //! collide with the target's, and `pid: host` shows the others' with their number in front.
 
+use crate::section;
+use crate::shape::{Name, Shared, shared};
 use crate::signals::{
     self, Info, SIGABRT, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL,
     SIGQUIT, SIGSEGV, SIGSTOP, SIGTERM, SIGTRAP,
@@ -21,14 +23,10 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
-};
-use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, OpenEventW, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
@@ -121,6 +119,32 @@ struct Slot {
     /// What the other processes read in /proc: length, then the bytes (see `procfs::publish`).
     record: [AtomicU64; RECORD_WORDS],
 }
+shared!(Slot {
+    pid,
+    vpid,
+    ppid,
+    pgid,
+    sid,
+    stop,
+    adj,
+    warning_mq,
+    warning_memory,
+    extra,
+    subreaper,
+    apart,
+    queued,
+    sigpending,
+    passing,
+    freezer,
+    deadline,
+    uid,
+    used,
+    pending,
+    sender,
+    code,
+    value,
+    record,
+});
 
 const ADOPTIONS: usize = 256;
 
@@ -138,6 +162,14 @@ struct Adoption {
     process: AtomicU64,
     done: AtomicU64,
 }
+shared!(Adoption {
+    to,
+    pid,
+    virt,
+    parent,
+    process,
+    done
+});
 
 #[repr(C)]
 struct Table {
@@ -189,6 +221,11 @@ struct Table {
     adoptions: [Adoption; ADOPTIONS],
     slots: [Slot; SLOTS],
 }
+shared!(Table {
+    root, number, host_view, peers, next, history, ends, threads, cache, bells, ports, beside,
+    memory_peak, faults, taken, pids_max, tasks_peak, tasks_refused, unreaped, unreaped_top,
+    tracees, adoptions, slots,
+} MEANING, BASE);
 
 impl Table {
     fn taken(&self) -> &[Slot] {
@@ -241,15 +278,19 @@ pub fn cache_shared() -> Option<&'static crate::files::cache::Shared> {
     table().map(|t| &t.cache)
 }
 
-/// Part of the name of the table, changed with its layout or with what its fields mean: the
-/// containers of two versions of Elfo that run at the same time do not read each other's.
-/// The first one, of 0.2.4 and before, has no number in the name.
-pub const VERSION: u32 = 3;
+/// The shape of the table is in its name: the containers of two versions of Elfo that run at the
+/// same time do not read each other's. It follows the structures by itself; this is only for a
+/// field that comes to MEAN something else, and goes up then.
+/// (0.2.4 and before have nothing between `tree` and the process in the name.)
+const MEANING: u32 = 1;
 
-fn name_table(root: u32) -> Vec<u16> {
-    format!("Local\\elfo-tree{VERSION}-{root}\0")
-        .encode_utf16()
-        .collect()
+/// Told in the record of a container, for the commands of other versions.
+pub fn shape() -> u64 {
+    Table::SHAPE
+}
+
+fn name_table(root: u32) -> Name<Table> {
+    Name::shaped("tree", &root.to_string())
 }
 
 /// The tables of other containers this process has opened (they are never unmapped).
@@ -261,19 +302,7 @@ fn open_table(root: u32) -> Option<&'static Table> {
         // SAFETY: mapped below, never unmapped.
         return unsafe { (p as *const Table).as_ref() };
     }
-    // SAFETY: opens a named section of the size of the table; the handle closes, the view stays.
-    let p = unsafe {
-        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_table(root).as_ptr());
-        if h.is_null() {
-            return None;
-        }
-        let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value;
-        CloseHandle(h);
-        p as *const Table
-    };
-    if p.is_null() {
-        return None;
-    }
+    let p = section::shared(&name_table(root))?;
     opened.insert(root, p as usize);
     // SAFETY: just mapped.
     unsafe { p.as_ref() }
@@ -332,31 +361,17 @@ fn name_event(root: u32, pid: u32) -> Vec<u16> {
 
 /// In the initial process: creates the table with it as leader of its own group.
 pub fn start() {
-    // SAFETY: anonymous section the size of the table; zeroed pages are an empty table.
-    let (base, used) = unsafe {
-        let h = CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            PAGE_READWRITE,
-            0,
-            size_of::<Table>() as u32,
-            name_table(self_pid()).as_ptr(),
-        );
-        if h.is_null() {
-            return;
-        }
-        // The pid was that of an earlier container whose table someone still holds.
-        let used = GetLastError() == ERROR_ALREADY_EXISTS;
-        (MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0).Value, used)
-    };
-    if base.is_null() {
+    // Zeroed pages are an empty table.
+    let Some((base, used)) = section::share(&name_table(self_pid())) else {
         return;
-    }
+    };
+    let base = base.cast_mut();
+    // The pid was that of an earlier container whose table someone still holds.
     if used {
         // SAFETY: the view has the size of the table, which is all atomics.
-        unsafe { base.cast::<u8>().write_bytes(0, size_of::<Table>()) };
+        unsafe { base.write_bytes(0, 1) };
     }
-    TABLE.store(base.cast(), SeqCst);
+    TABLE.store(base, SeqCst);
     let t = table().expect("freshly mapped table");
     set_pids_max(crate::limits::num("pids"));
     t.root.store(self_pid(), SeqCst);

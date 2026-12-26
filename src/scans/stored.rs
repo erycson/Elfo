@@ -246,7 +246,7 @@ mod tests {
         // `rewrite/arrive.rs` and `rewrite/built.rs` use what was found, and find nothing.
         const OF: (u64, &str) = (
             3,
-            "3f2ddbf6960726099eb3c073bab6e02df2ec5127890877d1dcb8e0b876d572e6",
+            "90693cf34617cd9a28c568784a27543d87640018f7c59c1ab19a0b41310dc1c7",
         );
         let now = (FINDER, finder());
         assert!(

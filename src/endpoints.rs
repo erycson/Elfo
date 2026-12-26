@@ -6,6 +6,7 @@ use crate::containers as c;
 use crate::ipam::{self, Cidr};
 use crate::ports::Nic;
 use crate::resources::{container_networks, network_meta, save_network};
+use crate::shape::{Name, fixed, shared};
 use serde_json::Value;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -49,6 +50,17 @@ pub fn pools(net: &str) -> (Option<Pool>, Option<Pool>) {
     (pool_of(&m, false), six)
 }
 
+/// How many asked for [`locked_for_all`], and how many of them were answered.
+#[repr(C)]
+struct Turns {
+    asked: AtomicU64,
+    answered: AtomicU64,
+}
+shared!(Turns { asked, answered });
+// 0.2.4 and before use only the mutex that goes with the section, and leave this at zero: nobody
+// is answered by them, so whoever waited for one tells the others itself.
+fixed!(Turns = 0x000f_d579_4e28_22c9);
+
 /// Runs `f` with no other process changing networks or addresses.
 pub fn locked<T>(f: impl FnOnce() -> T) -> T {
     held(&lock_name(), |_| (), |(), _| f())
@@ -62,13 +74,12 @@ pub fn locked_for_all(f: impl FnOnce()) {
 }
 
 fn for_all(lock: &str, f: impl FnOnce()) {
-    // How many asked, and how many of them were answered. The memory lives while somebody
-    // holds it, and whoever waits does.
+    // The memory lives while somebody holds it, and whoever waits does.
     held(
         lock,
-        |turns| turns.map_or(0, |t| t[0].fetch_add(1, SeqCst) + 1),
+        |turns| turns.map_or(0, |t| t.asked.fetch_add(1, SeqCst) + 1),
         |mine, turns| {
-            let Some([asked, answered]) = turns else {
+            let Some(Turns { asked, answered }) = turns else {
                 return f();
             };
             if answered.load(SeqCst) < mine {
@@ -82,27 +93,23 @@ fn for_all(lock: &str, f: impl FnOnce()) {
 
 fn lock_name() -> String {
     let home = crate::store::home().to_string_lossy().to_lowercase();
-    format!(
-        r"Local\elfo-ipam-{}",
-        &crate::sha256::hex(home.as_bytes())[..16]
-    )
+    format!("ipam-{}", &crate::sha256::hex(home.as_bytes())[..16])
 }
 
 /// Runs `before`, waits for the lock and runs `f` with what it gave. Both get the two counters all
 /// processes share.
 fn held<A, T>(
     lock: &str,
-    before: impl FnOnce(Option<&[AtomicU64; 2]>) -> A,
-    f: impl FnOnce(A, Option<&[AtomicU64; 2]>) -> T,
+    before: impl FnOnce(Option<&Turns>) -> A,
+    f: impl FnOnce(A, Option<&Turns>) -> T,
 ) -> T {
-    let Some((section, mutex)) = crate::section::with_name(lock, 4096) else {
+    let Some((section, mutex)) = crate::section::with_name(&Name::<Turns>::fixed(lock)) else {
         return f(before(None), None);
     };
-    let view = crate::section::map(&section, 0, 4096, PAGE_READWRITE, None).ok();
+    let view =
+        crate::section::map(&section, 0, size_of::<Turns>() as u64, PAGE_READWRITE, None).ok();
     // SAFETY: atomics at the start of the page mapped above, which starts zeroed.
-    let turns = view
-        .as_ref()
-        .map(|v| unsafe { &*(v.base as *const [AtomicU64; 2]) });
+    let turns = view.as_ref().map(|v| unsafe { &*(v.base as *const Turns) });
     let asked = before(turns);
     // SAFETY: the mutex just opened; released and closed below.
     unsafe { WaitForSingleObject(mutex, INFINITE) };
@@ -357,9 +364,9 @@ mod tests {
     /// they all asked and so knows of all of them.
     #[test]
     fn who_waits_together_is_told_once() {
-        let lock = format!(r"Local\elfo-ipam-test-{}", std::process::id());
+        let lock = format!("ipam-test-{}", std::process::id());
         let (asked, told) = (AtomicU64::new(0), Mutex::new(Vec::new()));
-        let turns = || held(&lock, |t| t.map(|t| t[0].load(SeqCst)), |n, _| n);
+        let turns = || held(&lock, |t| t.map(|t| t.asked.load(SeqCst)), |n, _| n);
         std::thread::scope(|s| {
             for_all(&lock, || {
                 told.lock().unwrap().push(asked.load(SeqCst));

@@ -1,6 +1,7 @@
 //! Who traces whom, in the memory the processes of a container share: one entry for each traced
 //! thread, where it leaves what its tracer asks for, and finds what its tracer wants of it.
 
+use crate::shape::shared;
 use crate::tree;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -62,6 +63,31 @@ pub struct Tracee {
     /// The debug registers.
     pub debug: [AtomicU64; 8],
 }
+shared!(Tracee {
+    tid,
+    real,
+    tracer,
+    by,
+    state,
+    seized,
+    options,
+    stop,
+    told,
+    ended,
+    interrupt,
+    command,
+    data,
+    has_info,
+    how,
+    dirty,
+    watched,
+    message,
+    info,
+    regs,
+    fp,
+    high,
+    debug,
+});
 
 /// How many `struct user_regs_struct` has.
 pub const REGISTERS: usize = 27;
@@ -83,6 +109,7 @@ pub struct Table {
     top: AtomicUsize,
     all: [Tracee; TRACEES],
 }
+shared!(Table { top, all });
 
 /// The entries in use, or that were.
 pub fn all() -> &'static [Tracee] {

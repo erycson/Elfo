@@ -18,6 +18,7 @@
 //! it. Processes that keep touching the volume at once write directly for a moment.
 
 use crate::hostfs::Open as OpenOptions;
+use crate::shape::shared;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
@@ -184,6 +185,12 @@ pub struct Shared {
     /// Hashes of the mapped files, which are written directly by every process.
     mapped: [AtomicU64; MAPPED],
 }
+shared!(Shared {
+    holder,
+    off,
+    quiet_until,
+    mapped
+});
 
 impl Shared {
     fn is_mapped(&self, hash: u64) -> bool {

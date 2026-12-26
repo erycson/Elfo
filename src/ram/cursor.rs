@@ -2,6 +2,7 @@
 //! and child move together, as on Linux.
 
 use super::common::{self, Vector};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::ENOMEM;
 use std::convert::Infallible;
 use std::ops::{Deref, DerefMut};
@@ -16,6 +17,10 @@ struct Position {
     /// Where it moved to in the bus, with its file; 0 = it is here.
     moved: AtomicU64,
 }
+shared!(Position { pos, owners, moved });
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Position);
 
 /// The address of the position, or of what it left behind.
 pub struct Cursor(AtomicU64);
@@ -46,7 +51,7 @@ fn position<'a>(p: u64) -> &'a mut Position {
 fn list(near: u64) -> &'static mut Vector {
     let at = &mut super::lists(near).positions;
     if *at == 0 {
-        *at = common::sure(|| common::allocate_by(near, size_of::<Vector>()));
+        *at = common::sure(|| common::allocate_of::<Vector>(near));
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut Vector) }
@@ -60,7 +65,7 @@ fn enlist(p: u64) -> Option<()> {
 fn free(p: u64) {
     common::delist(list(p), p);
     position(p).owners.release::<u32>();
-    common::release(p, size_of::<Position>());
+    common::release_of::<Position>(p);
 }
 
 /// Where the position at `p` is now.
@@ -121,7 +126,7 @@ impl Cursor {
     /// A position in the same memory as `near` (0: the container's).
     pub fn near(near: u64) -> Result<Arc<Cursor>, i64> {
         let _t = common::lock_at(near);
-        let p = common::allocate_by(near, size_of::<Position>()).ok_or(-ENOMEM)?;
+        let p = common::allocate_of::<Position>(near).ok_or(-ENOMEM)?;
         enter(&mut position(p).owners, std::process::id());
         if enlist(p).is_none() {
             free(p);
@@ -147,7 +152,7 @@ impl Cursor {
         if common::in_bus(old) || common::volume_of(old, root) {
             return;
         }
-        let new = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Position>()));
+        let new = common::sure(|| common::allocate_of::<Position>(common::bus_base()));
         let (from, to) = (position(old), position(new));
         to.pos = from.pos;
         // SAFETY: u32 vector.

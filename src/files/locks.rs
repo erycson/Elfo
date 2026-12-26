@@ -9,6 +9,7 @@
 
 use crate::ram::common::{self, Vector};
 use crate::section::{self, Section};
+use crate::shape::{Name, fixed, shared};
 use crate::sys::errno::{EAGAIN, EDEADLK, ENOLCK};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -34,7 +35,6 @@ const RECORDS: usize = 4096;
 const WAITS: usize = 256;
 /// Processes that may share one locked description.
 const OWNERS: usize = 24;
-const NAME: &str = "Local\\elfo-locks-1";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Key {
@@ -102,6 +102,16 @@ struct Registry {
     /// Processes holding the record (0 = vacant).
     owners: [u64; OWNERS],
 }
+shared!(Registry {
+    class,
+    write,
+    vol,
+    ino,
+    start,
+    end,
+    owner,
+    owners
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -109,6 +119,7 @@ struct Wait {
     who: u64,
     por: u64,
 }
+shared!(Wait { who, por });
 
 #[repr(C)]
 struct Table {
@@ -116,6 +127,13 @@ struct Table {
     records: [Registry; RECORDS],
     waits: [Wait; WAITS],
 }
+shared!(Table {
+    descriptions,
+    records,
+    waits
+});
+// Every version since 0.2.3 has this format, and sees the locks of the others.
+fixed!(Table = 0xf975_82e1_b93c_9864);
 
 struct Common {
     table: *mut Table,
@@ -131,7 +149,7 @@ fn common() -> Option<&'static Common> {
     static COMMON: OnceLock<Option<Common>> = OnceLock::new();
     COMMON
         .get_or_init(|| {
-            let (section, mutex) = section::with_name(NAME, size_of::<Table>() as u64)?;
+            let (section, mutex) = section::with_name(&Name::<Table>::fixed("locks-1"))?;
             let v = section::map(
                 &section,
                 0,
@@ -463,7 +481,7 @@ fn leave(at: u64) -> bool {
     let last = v.len() == 0;
     if last {
         v.release::<u32>();
-        common::release(at, size_of::<Vector>());
+        common::release_of::<Vector>(at);
     }
     last
 }
@@ -555,7 +573,7 @@ impl Mark {
         let _b = common::bus_lock();
         let mut at = self.desc.holders.load(SeqCst);
         if at == 0 {
-            at = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Vector>()));
+            at = common::sure(|| common::allocate_of::<Vector>(common::bus_base()));
             common::sure(|| holders(at).push(std::process::id()));
             self.desc.holders.store(at, SeqCst);
         }

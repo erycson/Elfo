@@ -7,6 +7,7 @@
 //! another.
 
 use crate::ram::common;
+use crate::shape::{shapes, shared};
 use crate::sys::errno::*;
 use crate::tree;
 use std::cell::RefCell;
@@ -65,6 +66,19 @@ struct Queue {
     removed: [u64; REMOVED / 64],
     data: [u8; QUEUE],
 }
+shared!(Queue {
+    written,
+    read,
+    last,
+    last_len,
+    next_wd,
+    overflowed,
+    owners,
+    watcher,
+    born,
+    removed,
+    data,
+});
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -77,6 +91,14 @@ struct Watch {
     n: u16,
     path: [u8; PATH],
 }
+shared!(Watch {
+    queue,
+    born,
+    marks,
+    wd,
+    n,
+    path
+});
 
 /// What a watch is counted by (see [`Counters`]).
 #[derive(Clone, Copy)]
@@ -87,6 +109,11 @@ struct Marks {
     volume: u64,
     mask: u32,
 }
+shared!(Marks {
+    place,
+    volume,
+    mask
+});
 
 impl Watch {
     fn path(&self) -> &[u8] {
@@ -179,6 +206,11 @@ struct Counters {
     places: [AtomicU32; PLACES],
     volumes: [AtomicU32; PLACES],
 }
+shared!(Counters {
+    wanted,
+    places,
+    volumes
+});
 
 const PLACES: usize = 1024;
 
@@ -237,6 +269,11 @@ impl Counters {
         })
     }
 }
+shared!(Lists {
+    watches,
+    queues,
+    counters
+});
 
 fn watches(scope: Scope) -> &'static mut common::Vector {
     &mut lists(scope).watches
@@ -246,7 +283,7 @@ fn watches(scope: Scope) -> &'static mut common::Vector {
 fn queues() -> &'static mut common::Vector {
     let at = &mut lists(Scope::Shared).queues;
     if *at == 0 {
-        *at = common::sure(|| common::allocate_by(common::bus_base(), size_of::<common::Vector>()));
+        *at = common::sure(|| common::allocate_of::<common::Vector>(common::bus_base()));
     }
     // SAFETY: the block just made, or found, which is never freed.
     unsafe { &mut *(*at as *mut common::Vector) }
@@ -258,7 +295,7 @@ fn free(f: u64) {
     unwatch(Scope::Shared, |v| v.queue == f);
     common::delist(queues(), f);
     queue(f).born = 0;
-    common::release(f, size_of::<Queue>());
+    common::release_of::<Queue>(f);
 }
 
 fn lists(scope: Scope) -> &'static mut Lists {
@@ -270,7 +307,7 @@ fn lists(scope: Scope) -> &'static mut Lists {
                 Scope::Own => 0,
                 Scope::Shared => common::bus_base(),
             };
-            *p = common::sure(|| common::allocate_by(near, size_of::<Lists>()));
+            *p = common::sure(|| common::allocate_of::<Lists>(near));
         }
         &mut *(*p as *mut Lists)
     }
@@ -398,7 +435,7 @@ impl Inotify {
                 free(f);
             }
         }
-        let f = common::allocate_by(common::bus_base(), size_of::<Queue>()).ok_or(-ENOMEM)?;
+        let f = common::allocate_of::<Queue>(common::bus_base()).ok_or(-ENOMEM)?;
         let q = queue(f);
         q.next_wd = 1;
         static SERIAL: AtomicU32 = AtomicU32::new(1);
@@ -883,12 +920,23 @@ struct Change {
     written: u64,
     at: u64,
 }
+shared!(Change {
+    name,
+    kind,
+    size,
+    written,
+    at
+});
 
 #[repr(C)]
 struct Recent {
     next: u64,
     ring: [Change; RECENT],
 }
+shared!(Recent { next, ring });
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Queue, Watch, Lists, Recent);
 
 fn recent() -> Option<&'static mut Recent> {
     // SAFETY: header field of the bus; zero means "not created yet". With the lock held.
@@ -896,7 +944,7 @@ fn recent() -> Option<&'static mut Recent> {
         let p = &raw mut (*common::bus()).recent;
         if *p == 0 {
             // Fresh blocks are zeroed, which is an empty ring.
-            *p = common::allocate_by(common::bus_base(), size_of::<Recent>())?;
+            *p = common::allocate_of::<Recent>(common::bus_base())?;
         }
         Some(&mut *(*p as *mut Recent))
     }

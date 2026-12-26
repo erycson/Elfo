@@ -10,6 +10,7 @@
 use super::{Carried, Interest, Interests};
 use crate::files::{Fd, scm_rights};
 use crate::ram::common::{self, Vector};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::ENOMEM;
 use crate::{bell, tree};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,11 @@ struct Head {
     entries: Vector,
     next: u64,
 }
+shared!(Head {
+    users,
+    entries,
+    next
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -39,6 +45,19 @@ struct Entry {
     /// the copies others watch it through are not descriptors of theirs.
     holders: Vector,
 }
+shared!(Entry {
+    id,
+    fd,
+    data,
+    events,
+    seen,
+    stopped,
+    packets,
+    holders
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Head, Entry);
 
 impl Entry {
     fn interest(&self) -> Interest {
@@ -152,7 +171,7 @@ fn free(block: u64) {
     }
     head(block).entries.release::<Entry>();
     head(block).users.release::<u32>();
-    common::release(block, size_of::<Head>());
+    common::release_of::<Head>(block);
 }
 
 fn add(block: u64, fd: u64, interest: Interest, waiting: Vector, holder: u32) -> u64 {
@@ -189,7 +208,7 @@ pub(in crate::files) fn share(set: &mut Interests, handle: &super::Set) {
         return;
     }
     let _t = lock();
-    let block = common::sure(|| common::allocate_by(common::bus_base(), size_of::<Head>()));
+    let block = common::sure(|| common::allocate_of::<Head>(common::bus_base()));
     put(&mut head(block).users, self_pid());
     let mut files = BTreeMap::new();
     for (fd, i) in std::mem::take(&mut set.own) {

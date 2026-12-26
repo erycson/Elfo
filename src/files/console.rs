@@ -5,6 +5,7 @@
 
 use super::io_errno;
 use crate::ram::common;
+use crate::shape::{shapes, shared};
 use crate::sys::errno::ERESTART;
 use crate::{signals, threads};
 use std::mem::zeroed;
@@ -56,6 +57,16 @@ struct Typed {
     begun: usize,
     line: [u16; LONGEST],
 }
+shared!(Typed {
+    at,
+    len,
+    bytes,
+    begun,
+    line
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Typed);
 
 impl Typed {
     /// With the lock held.
@@ -64,7 +75,7 @@ impl Typed {
         // SAFETY: the lock gives exclusive access; a zeroed block is valid.
         unsafe {
             if root.read() == 0 {
-                root.write(common::sure(|| common::allocate(size_of::<Typed>())));
+                root.write(common::sure(|| common::allocate_of::<Typed>(0)));
             }
             &mut *(root.read() as *mut Typed)
         }

@@ -3,6 +3,7 @@
 //! finds it busy), the lock of its state and whether the two are linked.
 
 use crate::ram::{RamNode, common};
+use crate::shape::{shapes, shared};
 use crate::tree;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +20,17 @@ struct Card {
     /// The open descriptors of the sequencer and raw MIDI: number, file and inode.
     midi: [[u64; 3]; 64],
 }
+shared!(Card {
+    holder,
+    ino,
+    lock,
+    linked,
+    claimed,
+    midi
+});
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Card);
 
 /// With the common memory locked.
 fn card() -> &'static mut Card {
@@ -26,7 +38,7 @@ fn card() -> &'static mut Card {
     // SAFETY: field of the header; the block is zeroed and lives as long as the container.
     unsafe {
         if *root == 0 {
-            *root = common::sure(|| common::allocate(size_of::<Card>()));
+            *root = common::sure(|| common::allocate_of::<Card>(0));
         }
         &mut *(*root as *mut Card)
     }

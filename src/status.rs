@@ -234,7 +234,12 @@ pub fn register(image: &str, restart: &str) {
     f.insert("image".into(), image.to_string());
     f.insert("started".into(), now().to_string());
     f.insert("restart".into(), restart.to_string());
-    f.insert("tree".into(), crate::tree::VERSION.to_string());
+    // For the commands of other versions (see `same_processes`).
+    f.insert("tree".into(), format!("{:016x}", crate::tree::shape()));
+    f.insert(
+        "heap".into(),
+        format!("{:016x}", crate::ram::common::shape()),
+    );
     // Which record this entry is about: the name alone may be given to another container later.
     if let Ok(n) = std::env::var("ELFO_NAME")
         && let Some(cid) = crate::containers::read(&n).get("id")
@@ -627,11 +632,19 @@ fn first_process(id: u32) -> u32 {
     get(of, "root").and_then(|r| r.parse().ok()).unwrap_or(of)
 }
 
-/// Stops a container: signal, grace period, then a hard kill.
 /// Whether the version of Elfo that started container `id` keeps its processes as this one does
-/// (see [`crate::tree::VERSION`]). `false` for one of 0.2.4 or before, which says nothing.
-pub fn same_version(id: u32) -> bool {
-    get(id, "tree").is_some_and(|v| v == crate::tree::VERSION.to_string())
+/// (see [`crate::tree::shape`]). `false` for one of 0.2.4 or before, which says nothing.
+pub fn same_processes(id: u32) -> bool {
+    get(id, "tree").is_some_and(|v| v == format!("{:016x}", crate::tree::shape()))
+}
+
+/// What is said of a container that this command line cannot meet.
+pub const OTHER_VERSION: &str = "another version of Elfo started it, restart it with this one";
+
+/// Whether container `id` knows how to be asked to pause and for its processes: 0.2.4 and
+/// before, which write no `tree`, do not.
+pub fn answers(id: u32) -> bool {
+    get(id, "tree").is_some()
 }
 
 /// `docker unpause`; false for one that is not paused.
@@ -650,6 +663,7 @@ pub fn unpause(id: u32) -> bool {
     true
 }
 
+/// Stops a container: signal, grace period, then a hard kill.
 pub fn stop_id(id: u32) -> i32 {
     let loader = Doomed::take(id);
     // The supervisor must not bring it back.

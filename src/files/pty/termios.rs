@@ -1,5 +1,7 @@
 //! `struct termios` and its bits, as on Linux x86-64.
 
+use crate::shape::shared;
+
 pub const ISTRIP: u32 = 0o40;
 pub const INLCR: u32 = 0o100;
 pub const IGNCR: u32 = 0o200;
@@ -60,6 +62,14 @@ pub struct Term {
     pub line: u8,
     pub cc: [u8; 19],
 }
+shared!(Term {
+    i,
+    o,
+    c,
+    l,
+    line,
+    cc
+});
 
 /// What a Linux terminal starts with (`stty sane`).
 pub const SANE: Term = Term {

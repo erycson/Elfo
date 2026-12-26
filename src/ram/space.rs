@@ -3,6 +3,7 @@
 use super::RamNode;
 use super::common::{self, Vector};
 use crate::files::{S_IFDIR, S_IFLNK, S_IFMT, Stat};
+use crate::shape::{shapes, shared};
 use crate::sys::errno::{EEXIST, ENOENT, ENOMEM, EXDEV};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,10 @@ struct Name {
     len: u64,
     no: u64,
 }
+shared!(Name { text, len, no });
+
+/// What is kept in the common memory.
+pub const KEPT: &[u64] = shapes!(Name);
 
 impl Name {
     fn path<'a>(&self) -> &'a [u8] {
@@ -59,7 +64,7 @@ impl Name {
 /// Gives back the texts of names that nobody will have.
 fn forget(names: &[Vec<Name>; 2]) {
     for n in names.iter().flatten() {
-        common::release(n.text, n.len as usize);
+        common::release_row::<u8>(n.text, n.len as usize);
     }
 }
 
@@ -99,7 +104,7 @@ pub struct Space(u64);
 impl Space {
     pub fn new() -> Space {
         let _t = common::lock();
-        Space(common::sure(|| common::allocate(size_of::<Vector>())))
+        Space(common::sure(|| common::allocate_of::<Vector>(0)))
     }
 
     /// Makes /dev/shm the IPC namespace's: the first container's is everyone's.
@@ -144,7 +149,7 @@ impl Space {
         unsafe {
             let fresh = *root == 0;
             if fresh {
-                *root = common::sure(|| common::allocate_by(base, size_of::<Vector>()));
+                *root = common::sure(|| common::allocate_of::<Vector>(base));
             }
             (Space(*root), fresh)
         }
@@ -411,7 +416,7 @@ impl Space {
 
     /// A copy of `path` for a name of this list.
     fn text(&self, path: &[u8]) -> Option<u64> {
-        let text = common::allocate_by(self.0, path.len())?;
+        let text = common::allocate_row::<u8>(self.0, path.len())?;
         // SAFETY: new block of at least `path.len()` bytes.
         unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), text as *mut u8, path.len()) };
         Some(text)
@@ -421,7 +426,7 @@ impl Space {
     fn uproot(&self, range: Range<usize>) {
         for i in range.clone() {
             let name = self.name(i);
-            common::release(name.text, name.len as usize);
+            common::release_row::<u8>(name.text, name.len as usize);
         }
         self.list().cut::<Name>(range);
     }
@@ -471,7 +476,7 @@ impl Space {
         let name = space.name(i);
         let e = input(name.no);
         space.list().remove::<Name>(i);
-        common::release(name.text, name.len as usize);
+        common::release_row::<u8>(name.text, name.len as usize);
         e.no().name(false);
         Some(e)
     }

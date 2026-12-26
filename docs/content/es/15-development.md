@@ -115,6 +115,14 @@ Otras carpetas: `docs\` genera este sitio; `examples\` tiene un programa de ejem
 - Enviar las operaciones 1:1 directamente a Windows.
 - Terminar cada paso con una prueba, una pasada de clippy y un commit.
 
+### Memoria compartida entre procesos
+
+Los contenedores de dos versiones de Elfo pueden ejecutarse a la vez. Lo que encuentran en la memoria compartida se comprueba al compilar Elfo (`src\shape.rs`):
+
+- Declare toda estructura que va a una sección con nombre, o a la memoria de los contenedores, con `shared!(T { campos })` justo después de ella, y añada las constantes que definen el formato (`shared!(T { campos } SLOTS, GRAIN)`). Eso da a la estructura un número, `SHAPE`, que cambia con los campos, su orden, sus tipos y sus posiciones. Un campo olvidado no compila. Lo que un módulo guarda en la memoria de los contenedores también figura en su `KEPT`.
+- Una sección se crea y se abre con un `Name`. `Name::shaped` pone el número en el nombre, así que dos versiones con estructuras distintas tienen cada una su sección. No hay número de versión que subir a mano. Solo cuando un campo pasa a significar otra cosa con el mismo tipo, suba el `MEANING` que está junto a la estructura.
+- Las tablas que coordinan todas las versiones de la máquina (bloqueos de archivo, puertos, direcciones) conservan un solo nombre: `Name::fixed`, con el número escrito por `fixed!(T = 0x…)`. Un cambio hace fallar la compilación. El formato nuevo necesita entonces un nombre propio y una regla para convivir con las versiones que solo conocen el antiguo.
+
 ## Commits y releases
 
 Los mensajes de commit siguen [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (`tipo(ámbito): descripción`; `!` o un pie `BREAKING CHANGE:` marca un cambio incompatible) y las versiones siguen [SemVer](https://semver.org/). Mientras la versión empiece por `0`, Elfo es alfa y los releases se marcan como pre-release.

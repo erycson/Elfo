@@ -5,6 +5,7 @@
 use super::{
     SLOTS, Slot, Table, USED, find, find_slot, open_or_mine, self_pid, shown, slot, table,
 };
+use crate::shape::shared;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -39,6 +40,21 @@ pub(super) struct Entry {
     used: [AtomicU64; USED],
     record: [AtomicU64; RECORD],
 }
+shared!(Entry {
+    key,
+    vpid,
+    uid,
+    code,
+    from,
+    known,
+    given,
+    times,
+    at,
+    pgid,
+    sid,
+    used,
+    record
+});
 
 impl Entry {
     fn parent(&self) -> u32 {
