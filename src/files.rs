@@ -3003,6 +3003,35 @@ pub fn mark_cloexec(fd: u64, yes: bool) {
     });
 }
 
+/// In a process forked for `exec` or a health check: `from` becomes its input, output and error,
+/// and it has nothing else of the descriptors of the first process, which may have closed some of
+/// the first three.
+pub fn only_stdio(from: [u64; 3]) {
+    // Out of the way first: one of them may be where another is to go.
+    let high = from.map(|fd| dup(fd, 3));
+    let open: Vec<u64> = with(|t| {
+        (0..t.fds.len())
+            .filter(|&i| t.fds[i].is_some())
+            .map(|i| i as u64)
+            .collect()
+    });
+    for fd in open {
+        if !high.contains(&(fd as i64)) {
+            close(fd);
+        }
+    }
+    for (to, fd) in (0..).zip(high) {
+        if let Ok(fd) = u64::try_from(fd) {
+            dup2(fd, to);
+        }
+    }
+    for fd in high {
+        if let Ok(fd) = u64::try_from(fd) {
+            close(fd);
+        }
+    }
+}
+
 /// execve: closes what has FD_CLOEXEC.
 pub fn close_in_exec() {
     let gone = with(|t| {

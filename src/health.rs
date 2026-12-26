@@ -598,9 +598,7 @@ fn child(test: &[String], out: Option<i64>) -> ! {
         0,
     )) {
         let out = out.and_then(|fd| u64::try_from(fd).ok()).unwrap_or(null);
-        for (fd, from) in [(0, null), (1, out), (2, out)] {
-            crate::files::dup2(from, fd);
-        }
+        crate::files::only_stdio([null, out, out]);
     }
     // After the output is in place: what keeps the check from starting is its result.
     let envp = crate::requests::probe_process();

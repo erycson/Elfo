@@ -3309,3 +3309,46 @@ fn compose_network_of_another_service() {
     joined(&second);
     ok(&["compose", "-f", f, "down", "-t", "1"]);
 }
+
+/// `nc -lk -e` leaves descriptor 0 of the first process free: the input, output and error of an
+/// `exec` and of a health check are their own all the same.
+#[test]
+fn exec_beside_a_first_process_without_a_standard_input() {
+    let (home, ctx) = (folder("home-exec0"), folder("ctx-exec0"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let ok = |args: &[&str]| {
+        let o = elfo(&home, args);
+        assert!(o.status.success(), "{args:?}: {}", describe(&o));
+        text(&o)
+    };
+    ok(&[
+        "run",
+        "-d",
+        "--name",
+        "elfonc-x",
+        "--health-cmd",
+        "/bin/busybox echo healthy",
+        "--health-interval",
+        "1s",
+        "bb",
+        "sh",
+        "-c",
+        // The health check is run by the shell of the image.
+        &format!(
+            "/bin/busybox ln -s busybox /bin/sh; {}",
+            server("served", "127.0.0.1", 7000)
+        ),
+    ]);
+    assert_eq!(
+        ok(&["exec", "elfonc-x", "/bin/busybox", "echo", "plain"]),
+        "plain\n"
+    );
+    let health = "{{range .State.Health.Log}}{{.Output}}{{end}}";
+    let got = until(&home, &["inspect", "-f", health, "elfonc-x"], |o| {
+        text(o).contains("healthy")
+    });
+    assert!(text(&got).contains("healthy"), "{}", describe(&got));
+    ok(&["rm", "-f", "elfonc-x"]);
+}

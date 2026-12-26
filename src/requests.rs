@@ -406,24 +406,13 @@ fn child(
     crate::threads::register_main();
     // As runc: a session of its own, whose terminal is the one of `-t`.
     crate::tree::new_session();
-    match stdin {
-        Some((r, w)) => {
-            files::dup2(r, 0);
-            files::close(r);
-            // The write end stays with the parent: otherwise the child never sees the end of the input.
-            files::close(w);
-        }
-        None => {
-            if let Ok(null) = u64::try_from(files::open_at(ops::AT_FDCWD, "/dev/null", 2, 0)) {
-                files::dup2(null, 0);
-                files::close(null);
-            }
-        }
-    }
-    files::dup2(out as u64, 1);
-    files::dup2(err as u64, 2);
-    files::close(out as u64);
-    files::close(err as u64);
+    // The write end of the input stays with the parent: `only_stdio` closes it here, without which
+    // the child never sees the end of the input.
+    let input = match stdin {
+        Some((r, _)) => r,
+        None => u64::try_from(files::open_at(ops::AT_FDCWD, "/dev/null", 2, 0)).unwrap_or(0),
+    };
+    files::only_stdio([input, out as u64, err as u64]);
     if let Some(terminal) = terminal {
         terminal.take();
     }
