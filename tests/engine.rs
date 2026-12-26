@@ -43,6 +43,26 @@ fn until(home: &Path, args: &[&str], ready: impl Fn(&Output) -> bool) -> Output 
     }
 }
 
+/// The process that keeps container `name`: the one the registry knows it by.
+fn launcher(home: &Path, name: &str) -> u32 {
+    let line = format!("name={name}");
+    std::fs::read_dir(home.join("run"))
+        .expect("registry")
+        .flatten()
+        .find(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.lines().any(|l| l == line)))
+        .and_then(|e| e.file_name().to_str()?.parse().ok())
+        .expect("a running container")
+}
+
+fn taskkill(pid: &str) {
+    let killed = Command::new("taskkill")
+        .args(["/F", "/PID", pid])
+        .stdin(Stdio::null())
+        .output_in_time()
+        .expect("taskkill");
+    assert!(killed.status.success(), "{}", describe(&killed));
+}
+
 fn image(home: &Path, ctx: &Path) -> bool {
     let busybox = fixture("alpine/busybox");
     if !busybox.is_file() {
@@ -1391,8 +1411,7 @@ fn containers_are_less_privileged_unless_compat() {
         a.extend_from_slice(&["bb", "sleep", "30"]);
         let o = elfo(&home, &a);
         assert!(o.status.success(), "{}", describe(&o));
-        let pid = text(&elfo(&home, &["inspect", "-f", "{{.State.Pid}}", name]));
-        let pid = pid.trim().parse().expect("pid");
+        let pid = launcher(&home, name);
         let mut got = None;
         for _ in 0..40 {
             got = less_privileged(pid);
@@ -4258,8 +4277,7 @@ fn a_killed_loader_keeps_the_last_save() {
             text(&o)
         };
         ok(&["run", "-d", "--name", "elfonc-c", "bb", "sh", "-c", stays]);
-        let id = ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-c"]);
-        let id = id.trim();
+        let id = &launcher(&home, "elfonc-c").to_string();
         // The autosave: a list of changes with the file in it.
         let entry = std::fs::read_to_string(home.join("run").join(id)).expect("registry");
         let field = |key: &str| entry.lines().find_map(|l| l.strip_prefix(key));
@@ -4272,12 +4290,7 @@ fn a_killed_loader_keeps_the_last_save() {
             assert!(begin.elapsed().as_secs() < 60, "{sandbox}: no autosave");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let killed = Command::new("taskkill")
-            .args(["/F", "/PID", id])
-            .stdin(Stdio::null())
-            .output_in_time()
-            .expect("taskkill");
-        assert!(killed.status.success(), "{}", describe(&killed));
+        taskkill(id);
         let state = until(
             &home,
             &[
@@ -4341,25 +4354,12 @@ fn what_a_killed_loader_just_wrote_is_kept() {
         let first = until(&home, &["logs", "elfonc-s"], |o| text(o).contains('\n'));
         let first = text(&first);
         assert!(first.ends_with(" gone 1\n"), "sandbox {sandbox}: {first}");
-        // The process that runs the guest, not the one above it.
-        let id = ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-s"]);
-        let entry = std::fs::read_to_string(home.join("run").join(id.trim())).expect("registry");
-        let loader = ["root=", "held="]
-            .iter()
-            .find_map(|key| entry.lines().find_map(|l| l.strip_prefix(key)))
-            // Outside a sandbox the run of a detached container is the loader itself.
-            .unwrap_or(id.trim());
-        assert_eq!(
-            loader == id.trim(),
-            sandbox == "0",
-            "sandbox {sandbox}: {entry}"
-        );
-        let killed = Command::new("taskkill")
-            .args(["/F", "/PID", loader])
-            .stdin(Stdio::null())
-            .output_in_time()
-            .expect("taskkill");
-        assert!(killed.status.success(), "{}", describe(&killed));
+        // The process that runs the guest, not the one above it, which outside a sandbox is not
+        // the one the registry knows a detached container by either.
+        let loader = ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-s"]);
+        let keeps = launcher(&home, "elfonc-s").to_string();
+        assert_eq!(loader.trim() == keeps, sandbox == "0", "sandbox {sandbox}");
+        taskkill(loader.trim());
         until(
             &home,
             &["inspect", "-f", "{{.State.Status}}", "elfonc-s"],
@@ -4379,6 +4379,99 @@ fn what_a_killed_loader_just_wrote_is_kept() {
             .map(|e| e.file_name())
             .collect();
         assert!(left.is_empty(), "sandbox {sandbox}: {left:?}");
+    }
+}
+
+/// `State.Pid` is the process that runs the guest, also under a restart policy, and the commands
+/// that look for the processes of a container find them.
+#[test]
+fn state_pid_is_the_process_of_the_guest() {
+    let (home, ctx) = (folder("home-statepid"), folder("ctx-statepid"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    // A file written in a run is there in the next one.
+    let guest = "B=/bin/busybox; echo x >>/marks; $B sleep 120 & echo $($B wc -l </marks); wait";
+    for sandbox in ["", "0", "1"] {
+        for policy in ["no", "always"] {
+            let what = format!("sandbox {sandbox}, restart {policy}");
+            let ok = |args: &[&str]| {
+                let o = elfo_boxed(&home, sandbox, args);
+                assert!(o.status.success(), "{what}: {args:?}: {}", describe(&o));
+                text(&o)
+            };
+            let pid = || ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-p"]);
+            // Without the line that says it is started again.
+            let marks = |o: &Output| {
+                let said = text(o);
+                let lines = said.lines().filter(|l| !l.starts_with("[loader]"));
+                lines.map(|l| format!("{l}\n")).collect::<String>()
+            };
+            let ready = |lines: usize| {
+                let logs = until(&home, &["logs", "elfonc-p"], |o| {
+                    marks(o).lines().count() >= lines
+                });
+                let want: String = (1..=lines).map(|n| format!("{n}\n")).collect();
+                assert_eq!(marks(&logs), want, "{what}");
+            };
+            let found = || {
+                let stats = ["stats", "--no-stream", "--format", "{{.PIDs}}", "elfonc-p"];
+                assert_eq!(ok(&stats).trim(), "2", "{what}");
+                let top = ok(&["top", "elfonc-p", "-o", "pid,comm"]);
+                assert_eq!(top.lines().count(), 3, "{what}: {top}");
+                let sees = "ls -d /proc/[0-9]* | /bin/busybox wc -l; \
+                    /bin/busybox tr '\\0' ' ' </proc/1/cmdline";
+                let sees = ok(&[
+                    "run",
+                    "--rm",
+                    "--pid",
+                    "container:elfonc-p",
+                    "bb",
+                    "sh",
+                    "-c",
+                    &sees.replace("ls -d", "/bin/busybox ls -d"),
+                ]);
+                assert!(sees.contains("marks"), "{what}: {sees}");
+            };
+            let mut run = vec!["run", "-d", "--name", "elfonc-p", "--restart", policy];
+            run.extend_from_slice(&["bb", "sh", "-c", guest]);
+            ok(&run);
+            ready(1);
+            found();
+            let first = pid();
+            assert_eq!(
+                first.trim() == launcher(&home, "elfonc-p").to_string(),
+                sandbox == "0" && policy == "no",
+                "{what}"
+            );
+            // The container answers to that number too.
+            let name = ok(&["inspect", "-f", "{{.Name}}", first.trim()]);
+            assert_eq!(name.trim(), "/elfonc-p", "{what}");
+            taskkill(first.trim());
+            if policy == "no" {
+                let ended = ["inspect", "-f", "{{.State.Status}}", "elfonc-p"];
+                until(&home, &ended, |o| text(o).starts_with("exited"));
+                assert_eq!(pid().trim(), "0", "{what}");
+                ok(&["start", "elfonc-p"]);
+            }
+            ready(2);
+            found();
+            assert!(!["0", first.trim()].contains(&pid().trim()), "{what}");
+            // `kill` ends it for good, as Docker's does with a policy.
+            ok(&["kill", pid().trim()]);
+            let state = until(
+                &home,
+                &[
+                    "inspect",
+                    "-f",
+                    "{{.State.Status}} {{.State.Pid}}",
+                    "elfonc-p",
+                ],
+                |o| text(o).starts_with("exited"),
+            );
+            assert_eq!(text(&state), "exited 0\n", "{what}");
+            ok(&["rm", "-f", "elfonc-p"]);
+        }
     }
 }
 

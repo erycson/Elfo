@@ -1154,7 +1154,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
     if let Some(id) = id {
         crate::layer::offer(id);
         // The guest's first process: what the containers that share its PID namespace open.
-        crate::status::set(id, "root", &pi.dwProcessId.to_string());
+        crate::status::set(id, crate::status::ROOT, &pi.dwProcessId.to_string());
         crate::resources::publish_hosts();
     }
     if let Some(ids) = JobLimits::from_env().processors(pi.dwProcessId) {

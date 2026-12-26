@@ -74,11 +74,7 @@ fn file_name(id: u32) -> String {
 /// Writes, for each container that shares a namespace, the first processes it sees. The line
 /// `dead` tells a joiner that its namespace is gone.
 pub fn publish(running: &[(u32, status::Fields)]) {
-    let root = |(id, f): &(u32, status::Fields)| {
-        f.get("root")
-            .and_then(|r| r.parse::<u32>().ok())
-            .unwrap_or(*id)
-    };
+    let root = |(id, f): &(u32, status::Fields)| status::first_of(*id, f);
     let mode = |f: &status::Fields| f.get("pid_mode").cloned().unwrap_or_default();
     let joined = |name: &str| format!("container:{name}");
     for entry @ (id, f) in running {

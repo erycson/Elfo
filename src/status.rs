@@ -663,7 +663,11 @@ pub fn since(started: u64) -> String {
 
 /// Id of a running container given its id or its name.
 pub fn resolve(name: &str) -> Option<u32> {
-    if let Some(id) = name.parse::<u32>().ok().filter(|&i| alive(i)) {
+    // Not any process that has the number: the caller may be about to end it.
+    let known = |pid: &u32| alive(*pid) && file(*pid).is_file();
+    if let Some(pid) = name.parse::<u32>().ok()
+        && let Some(id) = of_first(pid).or(Some(pid).filter(known))
+    {
         return Some(id);
     }
     list()
@@ -678,6 +682,9 @@ pub const HELD: &str = "held";
 
 /// The process that a supervisor has going (restart policy).
 pub const CHILD: &str = "child";
+
+/// The process that runs the container's first process, where another one started it.
+pub const ROOT: &str = "root";
 
 /// What a container that was killed ends with (128 + `SIGKILL`).
 pub const KILLED: i32 = 137;
@@ -701,8 +708,9 @@ pub fn start_run(
     let child = command.spawn();
     if let Ok(c) = &child {
         if key == CHILD {
-            // That of the run before.
+            // Those of the run before.
             f.remove(HELD);
+            f.remove(ROOT);
         }
         f.insert(key.into(), c.id().to_string());
         write_fields(&file(id), &f);
@@ -717,10 +725,44 @@ fn supervised(id: u32) -> Option<u32> {
         .and_then(|c| c.parse().ok())
 }
 
-/// The Windows process of the container's pid 1: that of the loader itself with no sandbox.
+/// The Windows process of the container's pid 1: that of the loader itself with no sandbox. While
+/// a run is still starting, the one that starts it.
 fn first_process(id: u32) -> u32 {
-    let of = supervised(id).unwrap_or(id);
-    get(of, "root").and_then(|r| r.parse().ok()).unwrap_or(of)
+    first_of(id, &read_fields(&file(id)))
+}
+
+/// The same, given the registry entry `f` of container `id`.
+pub fn first_of(id: u32, f: &Fields) -> u32 {
+    [ROOT, HELD, CHILD]
+        .iter()
+        .find_map(|key| f.get(*key)?.parse().ok())
+        .unwrap_or(id)
+}
+
+/// `State.Pid` of container `id`: 0 with no process, as between two runs of a restart policy.
+pub fn pid_of_first(id: u32) -> u32 {
+    let pid = first_process(id);
+    if alive(pid) { pid } else { 0 }
+}
+
+/// The processes that keep container `id` and are not in it: those between the one the registry
+/// knows and the first process, both ends as they are now.
+pub fn keepers(id: u32) -> Vec<u32> {
+    let f = read_fields(&file(id));
+    let first = first_of(id, &f);
+    [CHILD, HELD]
+        .iter()
+        .filter_map(|key| f.get(*key)?.parse().ok())
+        .chain([id])
+        .filter(|&pid| pid != first)
+        .collect()
+}
+
+/// The running container whose first process is the Windows process `pid`.
+pub fn of_first(pid: u32) -> Option<u32> {
+    (list().into_iter())
+        .find(|(id, f)| first_of(*id, f) == pid)
+        .map(|(id, _)| id)
 }
 
 /// Whether the version of Elfo that started container `id` keeps its processes as this one does

@@ -1631,7 +1631,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "Status": status_word,
         "Running": running,
         "Paused": reg.contains_key("paused"),
-        "Pid": pid.unwrap_or(0),
+        "Pid": pid.map_or(0, status::pid_of_first),
         "ExitCode": st.get("exit").and_then(|e| e.parse::<i64>().ok()).unwrap_or(0),
         "StartedAt": if running {
             ts("started", &reg)

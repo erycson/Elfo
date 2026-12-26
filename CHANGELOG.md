@@ -87,6 +87,10 @@ All notable changes to this project are written here. The format follows
   10 seconds later. It does at once.
 - With `ELFO_SANDBOX=0`, a container with `--pid container:` or `--pid host` that looked right after its start did not
   see the processes of the others.
+- `State.Pid` of `inspect` and of the API is the process that runs the first program of the container, as in Docker, and
+  no longer its launcher: ending that one by force lost what the container had just written. It is 0 between two runs of
+  a restart policy. With a policy, `stats` counted the tasks of the wrong process and the memory of the launcher with that
+  of the container.
 - `pause` and `stats` no longer take in a program of Windows that is not of the container: one whose parent had ended,
   when Windows gave the number of that parent to a process of the container. `pause` stopped it.
 - Reading the `/proc` or the memory of a process that was just killed no longer waits for Windows to take it down, which

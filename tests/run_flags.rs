@@ -2062,7 +2062,13 @@ fn a_killed_container_without_sandbox_leaves_no_record() {
     let sleep = ["/bin/busybox", "sleep", "60"];
     let out = bare(&[&["run", "-d", "--rm", "--name", "out", "bb:1"][..], &sleep].concat());
     assert!(out.status.success(), "{}", describe(&out));
-    let pid = ok(&home, &["inspect", "-f", "{{.State.Pid}}", "out"]);
+    // Not `State.Pid`: with that one gone, its launcher would remove the record itself.
+    let pid = std::fs::read_dir(home.join("run"))
+        .expect("registry")
+        .flatten()
+        .find(|e| std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("name=out\n")))
+        .and_then(|e| e.file_name().into_string().ok())
+        .expect("a running container");
     let killed = Command::new("taskkill")
         .args(["/F", "/PID", pid.trim()])
         .output_in_time()

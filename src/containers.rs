@@ -758,8 +758,9 @@ pub fn resolve(s: &str) -> Option<String> {
     if exists(s) {
         return Some(s.to_string());
     }
-    if let Some(pid) = s.parse::<u32>().ok().filter(|p| status::is_running(*p))
-        && let Some(n) = status::get(pid, "name")
+    if let Some(pid) = s.parse::<u32>().ok()
+        && let Some(id) = status::of_first(pid).or(status::is_running(pid).then_some(pid))
+        && let Some(n) = status::get(id, "name")
         && exists(&n)
     {
         return Some(n);

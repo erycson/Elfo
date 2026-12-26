@@ -78,13 +78,12 @@ fn descendants(root: u32, all: &[(u32, u32)], started: impl Fn(u32) -> Option<u6
     ids
 }
 
-/// The processes of the container that `root` keeps: the sandbox's own parent is outside its
-/// cgroup.
-pub fn container(root: u32) -> Vec<u32> {
-    let mut all = tree(root);
-    if crate::status::get(root, "root").is_some() {
-        all.retain(|&p| p != root);
-    }
+/// The processes of container `id`: those that keep it (the sandbox's own parent, a supervisor)
+/// are outside its cgroup.
+pub fn container(id: u32) -> Vec<u32> {
+    let mut all = tree(id);
+    let keepers = crate::status::keepers(id);
+    all.retain(|p| !keepers.contains(p));
     all
 }
 
