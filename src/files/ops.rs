@@ -565,7 +565,16 @@ fn stat_at_point(guest: &str) -> Result<Stat, i64> {
             return Ok(super::overlay::stat(&n));
         }
         let path = resolve(&t.root, guest)?;
-        disk::stat(&path).map_err(|e| io_errno(&e))
+        match disk::stat(&path) {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && crate::hostfs::recover_missing(&path) =>
+            {
+                disk::stat(&path)
+            }
+            r => r,
+        }
+        .map_err(|e| io_errno(&e))
     });
     match r {
         Err(e) if e == -ENOENT => super::etc::generated(guest).map_or(Err(e), |d| {

@@ -21,6 +21,7 @@ All notable changes to this project are written here. The format follows
 ### Fixed
 
 - A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
+- An exchange of names on disk, or a move of a folder in use, that a process ends in the middle of is finished or undone by the next look at the folder.
 
 ## [0.2.4] - 2026-12-25
 

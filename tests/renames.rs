@@ -103,3 +103,87 @@ fn volumes_of_a_container() {
     run("/data", "/bind");
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The process that exchanges two names ends between two of the steps: the next look at the folder
+/// finds them as they were, or traded, and no other name.
+#[test]
+fn an_exchange_cut_short_is_finished_or_undone() {
+    let root = at("cut");
+    let run = |what: &str, end: &str| {
+        Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .arg(fixture("musl/exchange_end"))
+            .args([what, "/w"])
+            .env("ELFO_ROOT", &root)
+            .env("ELFO_SANDBOX", "0")
+            .env("ELFO_END_IN_EXCHANGE", end)
+            .output_in_time()
+            .expect("run the loader")
+    };
+    let seen = |a: &str, b: &str, f: &str, g: &str| {
+        format!("a/x {a}\nb/x {b}\nf {f}\ng {g}\n.: a b f g\na: x\nb: x\n")
+    };
+    // Which exchange, where it ends, and whether it had got far enough to be finished.
+    let cases = [
+        ("folders", "parked", false),
+        ("folders", "first", false),
+        ("folders", "second", true),
+        ("files", "first", true),
+    ];
+    for (what, end, finished) in cases {
+        // Two files both keep their names all along, so only reading the folder shows it; a
+        // folder is also missed by its name.
+        let looks: &[&str] = match what {
+            "files" => &["list"],
+            _ => &["look", "list"],
+        };
+        for &look in looks {
+            let w = root.join("w");
+            let _ = std::fs::remove_dir_all(&w);
+            for (name, text) in [("a/x", "A"), ("b/x", "B"), ("f", "F"), ("g", "G")] {
+                let path = w.join(name);
+                std::fs::create_dir_all(path.parent().expect("a folder")).expect("make");
+                std::fs::write(path, text).expect("write");
+            }
+            let out = run(what, end);
+            assert_eq!(
+                out.status.code(),
+                Some(99),
+                "{what} {end}: {}",
+                describe(&out)
+            );
+            let out = run(look, "");
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            if look == "list" {
+                let first = text.find('\n').map_or(0, |i| i + 1);
+                assert_eq!(&text[..first], ".: a b f g\n", "{what} {end}");
+                text.drain(..first);
+            }
+            let (ab, fg) = match (what, finished) {
+                ("folders", true) => (("B", "A"), ("F", "G")),
+                ("folders", false) => (("A", "B"), ("F", "G")),
+                (_, _) => (("A", "B"), ("G", "F")),
+            };
+            let expected = seen(ab.0, ab.1, fg.0, fg.1);
+            assert_eq!(text, expected, "{what} {end} {look}: {}", describe(&out));
+            // Nothing of the exchange is left on the disk, neither here nor above.
+            let left: Vec<String> = [&w, &root]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(d).expect("list"))
+                .map(|e| {
+                    e.expect("an entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|n| n.starts_with(".elfo~"))
+                .collect();
+            assert_eq!(left, Vec::<String>::new(), "{what} {end} {look}");
+        }
+    }
+    // Whole ones still work.
+    for what in ["folders", "files"] {
+        let out = run(what, "");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "exchange 0\n");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

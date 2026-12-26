@@ -1942,6 +1942,13 @@ fn open_disk(path: &Path, flags: u64, perm: u32) -> io::Result<File> {
     loop {
         let mut taken = false;
         match open_disk_once(path, flags, perm, &mut taken) {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && tries < 100
+                    && crate::hostfs::recover_missing(path) =>
+            {
+                tries += 1;
+            }
             Err(e) if taken && e.kind() == io::ErrorKind::NotFound && tries < 100 => tries += 1,
             // Windows refuses everything of a file from its removal to the end of the call that
             // removes it. What is there afterwards may be another file: the refusal is its own
@@ -2194,13 +2201,28 @@ fn list_dir(t: &Table, guest: &str, path: &Path, open: Option<&File>) -> io::Res
     cache::path_before(path).map_err(io::Error::from_raw_os_error)?;
     let mut names = BTreeMap::new();
     let top = top_of(t, guest).0 == path;
-    let items = match open {
-        Some(f) => crate::hostfs::list_open(f)?,
-        None => crate::hostfs::read_dir(path)?,
+    let read = || match open {
+        Some(f) => crate::hostfs::list_open(f),
+        None => crate::hostfs::read_dir(path),
     };
+    let mut items = read()?;
+    // An exchange or a move that a process ended in the middle of is seen to before it is shown.
+    let mut recovered = false;
+    for e in &items {
+        let name = e.name.to_string_lossy();
+        if name.starts_with(crate::renames::JOURNAL) {
+            recovered |= crate::hostfs::recover(&path.join(&e.name));
+        }
+    }
+    if recovered {
+        items = read()?;
+    }
     for e in items {
         let name = e.name.to_string_lossy();
-        if cache::hide(path, &name) || top && name.starts_with(crate::renames::HIDDEN) {
+        if cache::hide(path, &name)
+            || top && name.starts_with(crate::renames::HIDDEN)
+            || name.starts_with(crate::renames::JOURNAL)
+        {
             continue;
         }
         let kind = if e.link {

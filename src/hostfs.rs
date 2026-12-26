@@ -60,6 +60,7 @@ const OP_FOLDER_NEW: u8 = 30;
 const OP_FOLDER_IN_USE: u8 = 31;
 const OP_FOLDER_IN_USE_NEW: u8 = 32;
 const OP_EXCHANGE: u8 = 33;
+const OP_RECOVER: u8 = 60;
 const OP_NAME: u8 = 34;
 const OP_SYMBOLIC: u8 = 9;
 const OP_LE_DIR: u8 = 10;
@@ -989,6 +990,33 @@ pub fn rename_folder_in_use(a: &Path, b: &Path, replace: bool, top: &Path) -> io
     three(op, a, b, top)
 }
 
+/// Finishes or undoes what the journal `at` says, see [`renames::recover_journal`].
+pub fn recover(at: &Path) -> bool {
+    if !remote() {
+        return renames::recover_journal(at);
+    }
+    let mut m = Msg::new(OP_RECOVER);
+    m.path(at);
+    call(&m).is_ok()
+}
+
+/// `path` was not found: whether a journal says that its name, or that of a folder on the way, was
+/// on its way somewhere when the process moving it ended. What it says has been done then.
+pub fn recover_missing(path: &Path) -> bool {
+    let mut p = path;
+    loop {
+        if let Some(at) = renames::journal_of(p)
+            && std::fs::symlink_metadata(&at).is_ok()
+        {
+            return recover(&at);
+        }
+        match p.parent() {
+            Some(up) if std::fs::symlink_metadata(up).is_err() => p = up,
+            _ => return false,
+        }
+    }
+}
+
 /// `a` and `b` trade names, see [`renames::exchange`]. Done by the broker as well.
 pub fn exchange(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
     if !remote() {
@@ -1823,6 +1851,14 @@ impl Broker {
                     OP_RENAME_NEW => move_new(&a, &b)?,
                     OP_FOLDER | OP_FOLDER_NEW => renames::folder(&a, &b, op == OP_FOLDER)?,
                     _ => std::fs::rename(&a, &b)?,
+                }
+            }
+            OP_RECOVER => {
+                let at = l.path();
+                self.check_real(&at)?;
+                self.guard(&at, false)?;
+                if !renames::recover_journal(&at) {
+                    return Err(io::ErrorKind::NotFound.into());
                 }
             }
             OP_FOLDER_IN_USE | OP_FOLDER_IN_USE_NEW | OP_EXCHANGE => {

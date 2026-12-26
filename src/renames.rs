@@ -10,14 +10,17 @@
 //! name in the directory all along, but for the moment between two renames.
 //!
 //! The names used meanwhile are at the top of the volume and start with [`HIDDEN`]; the guest does
-//! not see them. Who else may look at a name while a directory is on its way is kept waiting by
+//! not see them. What takes more than one step is written down first, in a [`Journal`] next to the
+//! names that change, so that whoever looks there after the process has ended in the middle
+//! finishes it or undoes it ([`recover`]). Who else may look at a name while a directory is on its way is kept waiting by
 //! the caller (see `files::ops`): programs of Windows are not.
 
 use crate::files::cache::NtSetInformationFile;
 use crate::files::disk::{NtQueryInformationFile, nt};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::io::{self, Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -204,7 +207,13 @@ struct Parked {
 }
 
 /// Moves what is open below `folder` out of it, and adds it to `parked`.
-fn park(folder: &Path, inside: &Path, top: &Path, parked: &mut Vec<Parked>) -> io::Result<()> {
+fn park(
+    folder: &Path,
+    inside: &Path,
+    top: &Path,
+    parked: &mut Vec<Parked>,
+    (journal, owner): (&Journal, u64),
+) -> io::Result<()> {
     let items = std::fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
     for item in items {
         let (path, inside) = (item.path(), inside.join(item.file_name()));
@@ -214,7 +223,7 @@ fn park(folder: &Path, inside: &Path, top: &Path, parked: &mut Vec<Parked>) -> i
                 if a & (ATTRIBUTE_DIRECTORY | ATTRIBUTE_REPARSE_POINT) == ATTRIBUTE_DIRECTORY {
                     drop(f);
                     // What is in it first: only then can it be moved itself.
-                    park(&path, &inside, top, parked)?;
+                    park(&path, &inside, top, parked, (journal, owner))?;
                     if !open(&path, FILE_READ_ATTRIBUTES).is_ok_and(|f| in_use(&f)) {
                         continue;
                     }
@@ -229,6 +238,7 @@ fn park(folder: &Path, inside: &Path, top: &Path, parked: &mut Vec<Parked>) -> i
         };
         let at = hidden_name(top, 'p');
         let second = hidden_name(top, 's');
+        journal.parked(owner, &at, &inside, &second)?;
         let stays = attributes & ATTRIBUTE_DIRECTORY == 0 && link(&path, &second).is_ok();
         if let Err(e) = step(&path, &at, false) {
             if stays {
@@ -274,14 +284,34 @@ fn insist(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 
 /// The same as [`folder`], with files open in the directory. `top`: the top of its volume.
 pub fn folder_in_use(from: &Path, to: &Path, replace: bool, top: &Path) -> io::Result<()> {
+    match folder(from, to, replace) {
+        Err(e) if in_the_way(&e) => {}
+        r => return r,
+    }
+    let journal = Journal::start(MOVE, [from, to], [])?;
+    let r = carry_folder(from, to, replace, top, &journal);
+    journal.end();
+    r
+}
+
+fn carry_folder(
+    from: &Path,
+    to: &Path,
+    replace: bool,
+    top: &Path,
+    journal: &Journal,
+) -> io::Result<()> {
+    let owner = number(from);
     insist(|| {
         match folder(from, to, replace) {
             Err(e) if in_the_way(&e) => {}
             r => return r,
         }
         let mut parked = Vec::new();
-        let r =
-            park(from, Path::new(""), top, &mut parked).and_then(|()| folder(from, to, replace));
+        let r = park(from, Path::new(""), top, &mut parked, (journal, owner)).and_then(|()| {
+            point("parked");
+            folder(from, to, replace)
+        });
         unpark(if r.is_ok() { to } else { from }, &parked);
         r
     })
@@ -302,9 +332,11 @@ pub fn exchange(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
     if !a_folder && !b_folder && exchange_files(a, b, top)? {
         return Ok(());
     }
+    let aside = hidden_name(top, 'e');
+    let journal = Journal::start(THREE, [a, b], [&aside])?;
     let carry = |from: &Path, to: &Path, is_folder: bool| {
         if is_folder {
-            folder_in_use(from, to, false, top)
+            carry_folder(from, to, false, top, &journal)
         } else {
             insist(|| match step(from, to, false) {
                 Err(e) if unknown(&e) => std::fs::rename(from, to),
@@ -312,18 +344,23 @@ pub fn exchange(a: &Path, b: &Path, top: &Path) -> io::Result<()> {
             })
         }
     };
-    let aside = hidden_name(top, 'e');
-    carry(a, &aside, a_folder)?;
-    if let Err(e) = carry(b, a, b_folder) {
-        let _ = carry(&aside, a, a_folder);
-        return Err(e);
-    }
-    if let Err(e) = carry(&aside, b, a_folder) {
-        let _ = carry(a, b, b_folder);
-        let _ = carry(&aside, a, a_folder);
-        return Err(e);
-    }
-    Ok(())
+    let r = (|| {
+        carry(a, &aside, a_folder)?;
+        point("first");
+        if let Err(e) = carry(b, a, b_folder) {
+            let _ = carry(&aside, a, a_folder);
+            return Err(e);
+        }
+        point("second");
+        if let Err(e) = carry(&aside, b, a_folder) {
+            let _ = carry(a, b, b_folder);
+            let _ = carry(&aside, a, a_folder);
+            return Err(e);
+        }
+        Ok(())
+    })();
+    journal.end();
+    r
 }
 
 /// False: one of them can have no second name here, and nothing was done.
@@ -336,16 +373,264 @@ fn exchange_files(a: &Path, b: &Path, top: &Path) -> io::Result<bool> {
         std::fs::remove_file(&was_a)?;
         return Ok(false);
     }
-    if let Err(e) = insist(|| step(&was_b, a, true)) {
-        let _ = std::fs::remove_file(&was_a);
-        let _ = std::fs::remove_file(&was_b);
-        return Err(e);
+    let journal = Journal::start(LINKS, [a, b], [&was_a, &was_b])?;
+    let r = (|| {
+        if let Err(e) = insist(|| step(&was_b, a, true)) {
+            let _ = std::fs::remove_file(&was_a);
+            let _ = std::fs::remove_file(&was_b);
+            return Err(e);
+        }
+        point("first");
+        if let Err(e) = insist(|| step(&was_a, b, true)) {
+            let _ = step(&was_a, a, true);
+            return Err(e);
+        }
+        Ok(true)
+    })();
+    journal.end();
+    r
+}
+
+/// Ends the process at the step `ELFO_END_IN_EXCHANGE` names, for the tests of [`recover`].
+fn point(step: &str) {
+    if std::env::var_os("ELFO_END_IN_EXCHANGE").is_some_and(|at| at == step) {
+        std::process::exit(99);
     }
-    if let Err(e) = insist(|| step(&was_a, b, true)) {
-        let _ = step(&was_a, a, true);
-        return Err(e);
+}
+
+/// How the journals are named: this, and a number of the name they stand for.
+pub const JOURNAL: &str = ".elfo~j";
+
+/// What a journal says is being done: a move of a folder with files open in it, an exchange by
+/// three renames, or one of two files by their second names.
+const MOVE: &str = "m";
+const THREE: &str = "x";
+const LINKS: &str = "f";
+/// A journal that only says where the other one is.
+const SEE: &str = "@";
+/// A record of something moved out of a folder.
+const PARKED: &str = "p";
+
+/// Where the journal of `p` is: next to it, under a name that only its name decides.
+pub fn journal_of(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    // Names are compared as Windows compares them.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for c in name.to_string_lossy().to_lowercase().bytes() {
+        hash = (hash ^ u64::from(c)).wrapping_mul(0x100_0000_01b3);
     }
-    Ok(true)
+    Some(p.parent()?.join(format!("{JOURNAL}{hash:016x}")))
+}
+
+/// Which directory is at `p`, 0 for none.
+fn number(p: &Path) -> u64 {
+    crate::files::disk::stat(p).map_or(0, |s| s.ino)
+}
+
+/// Open only by who does what it says: one that can be opened was left by a process that ended.
+fn alone(p: &Path, new: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(new)
+        .share_mode(0)
+        .open(p)
+}
+
+/// A record: its length, and the fields apart by a zero.
+fn record(fields: &[&[u16]]) -> Vec<u8> {
+    let all = fields.join(&[0u16][..]);
+    let mut out = (all.len() as u32).to_le_bytes().to_vec();
+    out.extend(all.iter().flat_map(|c| c.to_le_bytes()));
+    out
+}
+
+/// The records of a journal; one the process did not finish writing is not there.
+fn records(mut data: &[u8]) -> Vec<Vec<OsString>> {
+    let mut all = Vec::new();
+    while let Some((len, rest)) = data.split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize * 2;
+        let Some(body) = rest.get(..len) else { break };
+        let wide: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        all.push(wide.split(|&c| c == 0).map(OsString::from_wide).collect());
+        data = &rest[len..];
+    }
+    all
+}
+
+fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().collect()
+}
+
+struct Journal {
+    file: File,
+    /// The second one first.
+    at: Vec<PathBuf>,
+}
+
+impl Journal {
+    /// Writes down, next to each of `changing`, what is about to be done with `names`.
+    fn start<const N: usize>(
+        kind: &str,
+        changing: [&Path; 2],
+        names: [&Path; N],
+    ) -> io::Result<Journal> {
+        let none = || io::Error::from(io::ErrorKind::InvalidInput);
+        let at = journal_of(changing[0]).ok_or_else(none)?;
+        let other = journal_of(changing[1]).ok_or_else(none)?;
+        let create = |at: &Path| match alone(at, true) {
+            // Left by one that ended: what it was doing comes first.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                recover_journal(at);
+                alone(at, true)
+            }
+            r => r,
+        };
+        let mut file = create(&at)?;
+        let mut fields = vec![wide(kind)];
+        for name in changing.into_iter().chain(names) {
+            fields.push(wide(std::path::absolute(name)?));
+        }
+        let fields: Vec<&[u16]> = fields.iter().map(Vec::as_slice).collect();
+        file.write_all(&record(&fields))?;
+        let mut journal = Journal {
+            file,
+            at: vec![at.clone()],
+        };
+        if other != at {
+            let see = record(&[&wide(SEE), &wide(std::path::absolute(&at)?)]);
+            match create(&other).and_then(|mut f| f.write_all(&see)) {
+                Ok(()) => journal.at.insert(0, other),
+                Err(e) => {
+                    journal.end();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(journal)
+    }
+
+    /// Before something is moved out of the folder of number `owner`.
+    fn parked(&self, owner: u64, at: &Path, inside: &Path, second: &Path) -> io::Result<()> {
+        (&self.file).write_all(&record(&[
+            &wide(PARKED),
+            &wide(owner.to_string()),
+            &wide(std::path::absolute(at)?),
+            &wide(inside),
+            &wide(std::path::absolute(second)?),
+        ]))
+    }
+
+    fn end(self) {
+        drop(self.file);
+        for at in &self.at {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+}
+
+/// `p` was not found, or its folder listed: finishes or undoes what a process that ended was doing
+/// with it. False when there was nothing of the kind.
+pub fn recover_journal(at: &Path) -> bool {
+    // In use: its process is at it.
+    let Ok(mut file) = alone(at, false) else {
+        return false;
+    };
+    let mut data = Vec::new();
+    if file.read_to_end(&mut data).is_err() {
+        return false;
+    }
+    let records = records(&data);
+    let done = |file: File| {
+        drop(file);
+        let _ = std::fs::remove_file(at);
+    };
+    let Some(first) = records.first() else {
+        done(file);
+        return false;
+    };
+    let path = |i: usize| first.get(i).map(PathBuf::from).unwrap_or_default();
+    let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let kind = first[0].to_string_lossy().into_owned();
+    match kind.as_str() {
+        SEE => {
+            drop(file);
+            let primary = path(1);
+            let found = recover_journal(&primary);
+            if !there(&primary) {
+                let _ = std::fs::remove_file(at);
+            }
+            return found;
+        }
+        THREE => {
+            let (a, b, aside) = (path(1), path(2), path(3));
+            if there(&aside) {
+                let carry = |to: &Path| {
+                    let _ = insist(|| step(&aside, to, false));
+                };
+                if !there(&a) {
+                    carry(&a);
+                } else if !there(&b) {
+                    carry(&b);
+                }
+            }
+        }
+        LINKS => {
+            let (b, was_a, was_b) = (path(2), path(3), path(4));
+            match (there(&was_a), there(&was_b)) {
+                (true, false) => {
+                    let _ = insist(|| step(&was_a, &b, true));
+                }
+                (a_left, b_left) => {
+                    // Nothing was traded.
+                    for (left, p) in [(a_left, &was_a), (b_left, &was_b)] {
+                        if left {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    // What is still out of its folder goes back to it, wherever that one is now.
+    let folders = if kind == THREE { 1..=3 } else { 1..=2 };
+    for p in records.iter().skip(1).rev() {
+        let [mark, owner, moved, inside, second] = p.as_slice() else {
+            continue;
+        };
+        if mark != PARKED {
+            continue;
+        }
+        let (moved, second) = (Path::new(moved), Path::new(second));
+        let owner: u64 = owner.to_string_lossy().parse().unwrap_or(0);
+        let folder = folders.clone().map(path).find(|f| number(f) == owner);
+        if let Some(folder) = folder
+            && owner != 0
+            && there(moved)
+        {
+            let _ = insist(|| step(moved, &folder.join(inside), true));
+        }
+        if there(second) {
+            let _ = std::fs::remove_file(second);
+        }
+    }
+    // The one that points here goes too.
+    for i in [1, 2] {
+        if let Some(other) = journal_of(&path(i))
+            && other != at
+            && there(&other)
+        {
+            let _ = std::fs::remove_file(other);
+        }
+    }
+    done(file);
+    true
 }
 
 /// The file `f`, made to vanish with its last handle, stays.
