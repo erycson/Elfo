@@ -141,6 +141,44 @@ impl Server {
     }
 }
 
+/// Killed from outside, a container ends with 137 for the API too, and not because of its memory.
+#[test]
+fn a_loader_killed_from_outside_is_told_as_137() {
+    let (home, ctx) = (folder("home-apikilled"), folder("ctx-apikilled"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let server = Server::start(&home);
+    let create = r#"{"Image":"bb","Entrypoint":["/bin/busybox"],"Cmd":["sleep","120"]}"#;
+    let (status, _) = server.json("POST", "/containers/create?name=elfoapi-k", create);
+    assert_eq!(status, 201);
+    let (status, _) = server.json("POST", "/containers/elfoapi-k/start", "");
+    assert_eq!(status, 204);
+    let (code, state) = std::thread::scope(|s| {
+        let waited = s.spawn(|| server.json("POST", "/containers/elfoapi-k/wait", "").1);
+        let (_, v) = server.json("GET", "/containers/elfoapi-k/json", "");
+        let pid = v["State"]["Pid"].to_string();
+        let killed = Command::new("taskkill")
+            .args(["/F", "/PID", &pid])
+            .stdin(Stdio::null())
+            .output_in_time()
+            .expect("taskkill");
+        assert!(killed.status.success(), "{}", describe(&killed));
+        let code = waited.join().expect("wait");
+        let (_, v) = server.json("GET", "/containers/elfoapi-k/json", "");
+        (code, v["State"].clone())
+    });
+    assert_eq!(code["StatusCode"], 137);
+    assert_eq!(state["Status"], "exited", "{state}");
+    assert_eq!(state["ExitCode"], 137, "{state}");
+    assert_eq!(state["OOMKilled"], false, "{state}");
+    let (_, all) = server.json("GET", "/containers/json?all=1", "");
+    let told = all[0]["Status"].as_str().unwrap_or_default();
+    assert!(told.starts_with("Exited (137)"), "{all}");
+    let (status, _) = server.json("DELETE", "/containers/elfoapi-k", "");
+    assert_eq!(status, 204);
+}
+
 /// Sends `input`, ends it and reads what comes until the server closes.
 fn finish(mut s: TcpStream, input: &[u8]) -> Vec<u8> {
     send_input(&mut s, input);

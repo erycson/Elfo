@@ -57,6 +57,12 @@ const CLD_CONTINUED: u32 = 6;
 
 /// Marks, in the Windows exit code, a death by signal (the number sits in the low byte).
 const BY_SIGNAL: u32 = 0xE1F0_0000;
+/// Marks there an end that is the container's own, for the process of Elfo that waits for it. One
+/// without a mark came from outside: `taskkill` leaves 1, which a program may end with too.
+const BY_ITSELF: u32 = 0xE1F1_0000;
+/// Tells a process that the one that started it knows [`BY_ITSELF`].
+pub const VAR_AWAITED: &str = "ELFO_END_AWAITED";
+static AWAITED: AtomicBool = AtomicBool::new(false);
 const STATUS_PROCESS_CLONED: i32 = 0x129;
 const STATUS_NO_MEMORY: i32 = 0xC000_0017_u32 as i32;
 const INHERIT_HANDLES: u32 = 2;
@@ -229,6 +235,43 @@ pub fn guest_exit_code(code: u32) -> i32 {
     match decode(code) {
         (0, c) => c as i32,
         (s, _) => 128 + s as i32,
+    }
+}
+
+/// Whether the process above waits for the mark of [`own_end`]. Taken from the environment, so that
+/// nothing this one starts has it. To be called while there is a single thread.
+pub fn take_env() {
+    if std::env::var_os(VAR_AWAITED).is_some() {
+        AWAITED.store(true, Ordering::Relaxed);
+        // SAFETY: a single thread, the caller's promise.
+        unsafe { std::env::remove_var(VAR_AWAITED) };
+    }
+}
+
+/// The Windows exit code with which the first process of a container, or one above it, ends with
+/// `code` by itself.
+fn own_end(code: u32) -> u32 {
+    if AWAITED.load(Ordering::Relaxed) && !cloned() {
+        BY_ITSELF | code & 0xff
+    } else {
+        code
+    }
+}
+
+/// Ends this process of Elfo with `code`, with nothing of the container to be tidied.
+pub fn leave(code: i32) -> ! {
+    std::process::exit(own_end(code as u32) as i32)
+}
+
+/// The status of a run whose process, started with [`VAR_AWAITED`], left the Windows exit code
+/// `code`. One that was ended from outside with its program `up` was killed, whatever the code, as
+/// Docker says of a `SIGKILL`; one that never got there keeps the code, which tells of the start.
+pub fn end_of_run(code: u32, up: bool) -> i32 {
+    match decode(code) {
+        (0, c) if code & 0xFFFF_FF00 == BY_ITSELF => c as i32,
+        (0, _) if up => crate::status::KILLED,
+        (_, _) if !up => code as i32,
+        (signal, _) => 128 + signal as i32,
     }
 }
 
@@ -1244,7 +1287,7 @@ fn end(code: u32) -> ! {
             Ok(_) => {}
             // This very end failed: there is no more to do.
             // SAFETY: ends the whole process.
-            Err(by) if by == me => unsafe { ExitProcess(code) },
+            Err(by) if by == me => unsafe { ExitProcess(own_end(code)) },
             Err(_) => loop {
                 threads::run_blocking(|| std::thread::sleep(std::time::Duration::from_secs(1)));
             },
@@ -1318,7 +1361,7 @@ fn end(code: u32) -> ! {
             }
             TerminateProcess(GetCurrentProcess(), code);
         }
-        ExitProcess(code)
+        ExitProcess(own_end(code))
     }
 }
 
@@ -1397,7 +1440,8 @@ pub fn die_on_panic() {
                 &mut written,
                 ptr::null_mut(),
             );
-            TerminateProcess(GetCurrentProcess(), code_by_signal(signals::SIGABRT, root));
+            let code = code_by_signal(signals::SIGABRT, root);
+            TerminateProcess(GetCurrentProcess(), own_end(code));
         }
     }));
 }
@@ -1427,6 +1471,9 @@ pub fn status_of(code: u32) -> u32 {
 fn decode(code: u32) -> (u32, u32) {
     if code & 0xFFFF_FF00 == BY_SIGNAL {
         return (code & 0x7f, 0);
+    }
+    if code & 0xFFFF_FF00 == BY_ITSELF {
+        return (0, code & 0xff);
     }
     match code {
         0xC000_013A => (2, 0), // Ctrl+C: SIGINT
@@ -1778,5 +1825,21 @@ mod tests {
         assert_eq!(decode(0x103), (0, 3));
         assert_eq!(decode(BY_SIGNAL | 13), (13, 0));
         assert_eq!(decode(0xC000_0005), (11, 0));
+        assert_eq!(decode(BY_ITSELF | 3), (0, 3));
+    }
+
+    #[test]
+    fn an_end_without_the_mark_came_from_outside() {
+        // Its own, the one that a guest may leave too, of a crash and of the OOM killer.
+        assert_eq!(end_of_run(BY_ITSELF | 1, true), 1);
+        assert_eq!(end_of_run(BY_ITSELF, true), 0);
+        assert_eq!(end_of_run(1, true), 137);
+        assert_eq!(end_of_run(0, true), 137);
+        assert_eq!(end_of_run(u32::MAX, true), 137);
+        assert_eq!(end_of_run(0xC000_0005, true), 139);
+        assert_eq!(end_of_run(killed_code(signals::SIGKILL), true), 137);
+        // A start that failed.
+        assert_eq!(end_of_run(BY_ITSELF | 127, false), 127);
+        assert_eq!(end_of_run(101, false), 101);
     }
 }

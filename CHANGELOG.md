@@ -79,6 +79,11 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- A container whose loader is killed from outside (`taskkill`, the Task Manager) ends with 137 and `OOMKilled` false, as
+  in Docker after a `SIGKILL`: in `ps`, `inspect`, `wait`, the `die` event, the API and the status of a foreground `run`.
+  It ended with 1, the code that Windows leaves, and one killed with the code 0 was no failure for `--restart
+  on-failure`. With `ELFO_SANDBOX=0` its `die` event was missing.
+- `inspect` no longer says `OOMKilled` of a container that a restart policy started again after the OOM killer ended it.
 - What a container just wrote is kept when its loader is killed by force also where the processors are limited: with
   `--cpuset-cpus`, and with `ELFO_SANDBOX=0` when Elfo is started right inside a Job with an affinity limit, as by the
   runner of a CI or a service manager. Windows refused the process that keeps the files there.

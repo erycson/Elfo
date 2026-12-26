@@ -195,7 +195,7 @@ unsafe extern "system" fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
                 return done.map_or_else(
                     |e| {
                         eprintln!("[loader] {e} (at 0x{:x})", ctx.Rip);
-                        std::process::exit(134)
+                        crate::process::leave(134)
                     },
                     |()| CONTINUE_EXECUTION,
                 );
@@ -405,7 +405,7 @@ fn run_site(ctx: &mut CONTEXT, mut site: Instruction) -> i32 {
     }
     if let Err(e) = trap(ctx, &site) {
         eprintln!("[loader] {e} (at 0x{:x})", site.ip());
-        std::process::exit(134);
+        crate::process::leave(134);
     }
     if ctx.EFlags & delivery::TF != 0 && !matches!(site.code(), Code::Syscall | Code::Jmp_rel32_64)
     {

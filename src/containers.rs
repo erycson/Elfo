@@ -518,6 +518,14 @@ pub fn set(name: &str, key: &str, value: &str) {
     write(dir(name).join("state"), &f);
 }
 
+/// Takes `key` out of the state of container `name`.
+pub fn unset(name: &str, key: &str) {
+    let mut f = read(name);
+    if f.remove(key).is_some() {
+        write(dir(name).join("state"), &f);
+    }
+}
+
 /// Set by `start` for the process it waits on: the record of a `--rm` container that fails to
 /// start is then `start`'s to remove, once it has read why.
 pub const VAR_AWAITED: &str = "ELFO_AWAITED";

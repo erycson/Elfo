@@ -611,11 +611,19 @@ pub fn list() -> Vec<(u32, Fields)> {
     v
 }
 
+/// The process that held run `id` saw it end: if it was killed, its record is ended here, and not
+/// only when somebody looks.
+pub fn ended_from_outside(id: u32) {
+    if id != std::process::id() && file(id).is_file() && !alive(id) {
+        settle(id);
+    }
+}
+
 /// The entry of a run that ended without saying so goes, and what it left is dealt with.
 fn settle(id: u32) {
     // What it saved last: it ends up in the record, as if it had left by itself.
     let taken = crate::layer::collect(id);
-    reap(&read_fields(&file(id)));
+    reap(id);
     // Else both stay, and whoever looks next tries again.
     if taken {
         crate::layer::forget(id);
@@ -629,12 +637,20 @@ pub fn read_entry(id: u32) -> Fields {
 }
 
 /// A container that died without saying so (killed): its record gets the exit code 137.
-fn reap(f: &Fields) {
+fn reap(id: u32) {
+    // Several may find it at once: one of them says that it ended.
+    let lock = Lock::take();
+    let f = &read_fields(&file(id));
     if let Some(name) = record_of(f)
         && !crate::containers::read(name).contains_key("finished")
     {
         crate::containers::set(name, "finished", &now().to_string());
-        crate::containers::set(name, "exit", "137");
+        crate::containers::set(name, "exit", &KILLED.to_string());
+        // Not one killed between two runs, whose end was told, nor one that was never up.
+        if f.contains_key("announced") && !f.contains_key("died") {
+            died(name, KILLED);
+        }
+        drop(lock);
         if goes_away(f, name) {
             crate::containers::remove(name);
         }

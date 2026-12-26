@@ -262,9 +262,11 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
         let name = id.and_then(|i| crate::status::get(i, "name"));
         if let Some(name) = name.filter(|n| crate::containers::exists(n)) {
             crate::containers::set(&name, "error", "");
+            crate::containers::unset(&name, "oom");
         }
         let mut command = Command::new(&exe);
         command.arg("run").args(args).env(VAR_SUPERVISED, "1");
+        command.env(crate::process::VAR_AWAITED, "1");
         // Those who asked for the start follow its first run.
         if std::mem::replace(&mut again, true) {
             command.env_remove(crate::attach::VAR_AWAITED);
@@ -289,7 +291,10 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
             return last;
         };
         let code = match started {
-            Ok(mut c) => c.wait().map_or(1, |s| s.code().unwrap_or(1)),
+            Ok(mut c) => {
+                let code = c.wait().map_or(1, |s| s.code().unwrap_or(1));
+                process::end_of_run(code as u32, id.is_none_or(crate::status::is_up))
+            }
             Err(_) => 1,
         };
         last = code;

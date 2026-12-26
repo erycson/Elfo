@@ -112,9 +112,9 @@ mod vmaccess;
 mod volume_driver;
 mod yaml;
 
+use process::leave as exit;
 use std::env;
 use std::path::Path;
-use std::process::exit;
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
@@ -129,6 +129,7 @@ fn end_on_a_fault() {
 fn main() {
     end_on_a_fault();
     salvage::take_env();
+    process::take_env();
     cpusets::keep_windows_free();
     api::remember_environment();
     // Also in the process outside the sandbox, which opens files for the one inside and has the
@@ -268,8 +269,8 @@ fn main() {
         match sandbox::run_child() {
             Ok(code) => {
                 // The child is not the one the registry knows, so it leaves the end to this one.
-                status::finish(process::guest_exit_code(code));
-                exit(code as i32)
+                status::finish(code);
+                exit(code)
             }
             Err(e) => {
                 engine::say(&e);
@@ -704,8 +705,6 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
     match mode {
         sandbox::Mode::AppContainer => match sandbox::run_appcontainer(&e, compose.as_ref()) {
             Ok(code) => {
-                // A signal death (OOM kill, crash) is 128 + signal, as Docker shows it.
-                let code = process::guest_exit_code(code);
                 status::finish(code);
                 exit(code)
             }

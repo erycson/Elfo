@@ -147,7 +147,7 @@ pub fn is_child() -> bool {
 }
 
 /// Relaunches the loader as a child in the Job and returns its exit code.
-pub fn run_child() -> Result<u32, String> {
+pub fn run_child() -> Result<i32, String> {
     let exe = env::current_exe().map_err(|e| format!("sandbox: current exe: {e}"))?;
     let args = child_args();
     let size = OwnSize::new();
@@ -222,6 +222,7 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
     command
         .args(child_args())
         .env(crate::attach::VAR_HELD, pipe.unwrap_or_default())
+        .env(crate::process::VAR_AWAITED, "1")
         .env(crate::tty::VAR_SIZE, &size.0)
         .stdin(tee.stdin.take().map_or_else(Stdio::null, Stdio::from))
         .stdout(out)
@@ -249,11 +250,14 @@ pub fn hold(c: &crate::compose::Manifest) -> Result<i32, String> {
         w.serve(child.as_raw_handle() as HANDLE, run);
     }
     let code = child.wait().map_err(|e| e.to_string())?.code().unwrap_or(1);
+    let code = crate::process::end_of_run(code as u32, crate::status::is_up(run));
     let code = crate::process::guest_exit_code(code as u32);
     if let Some(w) = watch {
         w.ended(run, None);
         crate::layer::collect(run);
     }
+    // It ends its record itself, unless it was killed.
+    crate::status::ended_from_outside(run);
     crate::oci_hooks::tell_error();
     tee.finish(code);
     Ok(code)
@@ -307,7 +311,7 @@ impl Drop for OwnSize {
 pub fn run_appcontainer(
     e: &Input,
     compose: Option<&crate::compose::Manifest>,
-) -> Result<u32, String> {
+) -> Result<i32, String> {
     let image = e.path_image(compose)?;
     let file = open_image(&image).map_err(|x| format!("{}: {x}", image.display()))?;
     let size_img = {
@@ -544,7 +548,7 @@ unsafe extern "system" fn of_the_child(event: u32) -> i32 {
     1
 }
 
-fn create_and_wait(l: Launch) -> Result<u32, String> {
+fn create_and_wait(l: Launch) -> Result<i32, String> {
     // The Job is named by the container id, when there is one, so that `update` can open it.
     let name = crate::status::current_id().map(job_name);
     // SAFETY: CreateJobObjectW with a NUL-terminated name or none (anonymous).
@@ -945,7 +949,7 @@ pub fn update_job(id: impl std::fmt::Display, l: &JobLimits) -> Result<(), Strin
     r
 }
 
-fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
+fn create_in_job(job: HANDLE, l: Launch) -> Result<i32, String> {
     apply_limits(job, &JobLimits::from_env())?;
 
     // SAFETY: C data structure, zeroed and filled in field by field.
@@ -1193,13 +1197,16 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         }
         let mut code = 1u32;
         GetExitCodeProcess(pi.hProcess, &mut code);
+        // A signal death (OOM kill, crash) is 128 + signal, as Docker shows it.
+        let code = crate::process::end_of_run(code, id.is_none_or(crate::status::is_up));
+        let code = crate::process::guest_exit_code(code as u32);
         // Before the Job ends: what keeps the files of the container is in it.
         if let (Some(watch), Some(id)) = (salvage, id) {
             watch.ended(id, Some(job));
         }
         // As in Docker, the end of the first process ends the others, at once: left running they
         // would also hold the output pipes open.
-        TerminateJobObject(job, code);
+        TerminateJobObject(job, code as u32);
         // Those that did not end by themselves gave nothing back.
         crate::nfs::host::release_all();
         if let Some(id) = id {
@@ -1209,7 +1216,7 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         CloseHandle(pi.hProcess);
         crate::oci_hooks::tell_error();
         if let Some(t) = tee.take() {
-            t.finish(crate::process::guest_exit_code(code));
+            t.finish(code);
         }
         Ok(code)
     }
@@ -1778,8 +1785,10 @@ fn environment_block(extra: &[(String, String)]) -> Vec<u16> {
         block.extend(format!("{k}={v}").encode_utf16());
         block.push(0);
     }
-    block.extend(format!("{VAR_CHILD}=1").encode_utf16());
-    block.push(0);
+    for mark in [VAR_CHILD, crate::process::VAR_AWAITED] {
+        block.extend(format!("{mark}=1").encode_utf16());
+        block.push(0);
+    }
     block.push(0);
     block
 }

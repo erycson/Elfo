@@ -4549,6 +4549,127 @@ fn state_pid_is_the_process_of_the_guest() {
     }
 }
 
+/// A container whose loader is killed from outside ended with 137, as Docker says of a `SIGKILL`,
+/// and not with what Windows says of it, which a program may end with too.
+#[test]
+fn a_loader_killed_from_outside_ends_with_137() {
+    let (home, ctx) = (folder("home-outside"), folder("ctx-outside"));
+    if !image(&home, &ctx) {
+        return;
+    }
+    let state = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}";
+    // It is up, and stays so until it is killed.
+    let guest = "echo up; exec /bin/busybox sleep 120";
+    for sandbox in ["", "0", "1"] {
+        let ok = |args: &[&str]| {
+            let o = elfo_boxed(&home, sandbox, args);
+            assert!(o.status.success(), "{args:?}: {}", describe(&o));
+            text(&o)
+        };
+        let ups = |n: usize| {
+            until(&home, &["logs", "elfonc-k"], |o| {
+                text(o).lines().filter(|l| *l == "up").count() >= n
+            })
+        };
+        let kill = || {
+            taskkill(ok(&["inspect", "-f", "{{.State.Pid}}", "elfonc-k"]).trim());
+        };
+        for (policy, restarts) in [
+            ("no", 0),
+            ("on-failure:1", 1),
+            ("always", usize::MAX),
+            ("unless-stopped", usize::MAX),
+        ] {
+            let what = format!("sandbox {sandbox}, restart {policy}");
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("a clock")
+                .as_secs_f64()
+                .to_string();
+            let mut run = vec!["run", "-d", "--name", "elfonc-k", "--restart", policy];
+            run.extend_from_slice(&["bb", "sh", "-c", guest]);
+            ok(&run);
+            ups(1);
+            let waits = Command::new(env!("CARGO_BIN_EXE_elfo"))
+                .args(["wait", "elfonc-k"])
+                .env("ELFO_HOME", &home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn_in_time()
+                .expect("wait");
+            kill();
+            for n in 1..=restarts.min(2) {
+                let logs = ups(n + 1);
+                let said = "[loader] container exited with 137; restarting";
+                let all = text(&logs) + &String::from_utf8_lossy(&logs.stderr);
+                assert_eq!(all.matches(said).count(), n, "{what}: {all}");
+                let now = text(&until(&home, &["inspect", "-f", state, "elfonc-k"], |o| {
+                    text(o).starts_with("running")
+                }));
+                assert!(now.starts_with("running "), "{what}: {now}");
+                assert!(now.ends_with(" false\n"), "{what}: {now}");
+                if restarts < 2 || n < 2 {
+                    kill();
+                }
+            }
+            if restarts < 2 {
+                let ended = until(&home, &["inspect", "-f", state, "elfonc-k"], |o| {
+                    text(o).starts_with("exited")
+                });
+                let want = "exited 137 false\n";
+                assert_eq!(text(&ended), want, "{what}");
+                let ps = ok(&["ps", "-a", "--format", "{{.Names}} {{.Status}}"]);
+                assert!(ps.contains("elfonc-k Exited (137)"), "{what}: {ps}");
+                assert_eq!(ok(&["wait", "elfonc-k"]), "137\n", "{what}");
+            } else {
+                ok(&["stop", "-t", "1", "elfonc-k"]);
+            }
+            let waited = waits.wait_with_output().expect("wait");
+            assert_eq!(text(&waited), "137\n", "{what}: the wait from before");
+            let until_now = ["events", "--since", &since, "--until", "0s"];
+            let filters = ["--filter", "container=elfonc-k", "--filter", "event=die"];
+            let died = ok(&[&until_now[..], &filters[..]].concat());
+            let runs = if restarts < 2 { restarts + 1 } else { 3 };
+            assert_eq!(died.lines().count(), runs, "{what}: {died}");
+            assert_eq!(died.matches("exitCode=137").count(), runs, "{what}: {died}");
+            ok(&["rm", "-f", "elfonc-k"]);
+        }
+        // Its own ends keep their codes, also the one that a killed process of Windows leaves.
+        for code in [0, 1, 134] {
+            let guest = format!("exit {code}");
+            let o = elfo_boxed(
+                &home,
+                sandbox,
+                &["run", "--name", "elfonc-k", "bb", "sh", "-c", &guest],
+            );
+            assert_eq!(o.status.code(), Some(code), "{}", describe(&o));
+            let ended = ok(&["inspect", "-f", state, "elfonc-k"]);
+            assert_eq!(ended, format!("exited {code} false\n"), "{sandbox}");
+            ok(&["rm", "elfonc-k"]);
+        }
+        // The client that waits for it, also of one that is removed when it ends.
+        let mut client = Command::new(env!("CARGO_BIN_EXE_elfo"));
+        client
+            .args(["run", "--rm", "--name", "elfonc-k", "bb", "sh", "-c", guest])
+            .env("ELFO_HOME", &home)
+            .env_remove("ELFO_SANDBOX")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        if !sandbox.is_empty() {
+            client.env("ELFO_SANDBOX", sandbox);
+        }
+        let mut client = client.spawn_in_time().expect("run");
+        until(&home, &["ps", "--format", "{{.Names}}"], |o| {
+            text(o).contains("elfonc-k")
+        });
+        ups(1);
+        kill();
+        let status = client.wait().expect("run");
+        assert_eq!(status.code(), Some(137), "sandbox {sandbox}");
+        assert_eq!(ok(&["ps", "-aq"]), "", "sandbox {sandbox}");
+    }
+}
+
 /// What nothing can still want is swept at a start: in the home and, from older builds, in
 /// `%TEMP%` (here one of the test).
 #[test]
