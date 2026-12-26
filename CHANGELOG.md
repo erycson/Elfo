@@ -109,6 +109,9 @@ All notable changes to this project are written here. The format follows
   no longer its launcher: ending that one by force lost what the container had just written. It is 0 between two runs of
   a restart policy. With a policy, `stats` counted the tasks of the wrong process and the memory of the launcher with that
   of the container.
+- The position of an open folder and of a file of `/proc` belongs to the open file description, as in Linux: a duplicate
+  (`dup`), the child of a `fork` and a process that is sent the descriptor go on from where the other was. Each had its
+  own, so a folder that a shell and its child read together came out twice.
 - Root without `CAP_DAC_OVERRIDE` (`--cap-drop DAC_OVERRIDE`, `--cap-drop ALL`, or a program that lets go of it) obeys the
   permissions of files and folders, as in Docker: it went on reading and writing the files of others. With
   `CAP_DAC_READ_SEARCH` it reads all of them. `chown` takes `CAP_CHOWN`, and `chmod` and the times of a file of another

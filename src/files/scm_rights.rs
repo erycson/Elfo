@@ -817,17 +817,28 @@ fn write(
         }
         Fd::Dir {
             mark,
-            entries,
+            listing,
             pos,
             name,
             anchor,
-            ..
         } => {
+            if to != tree::root() {
+                pos.migrate_for(to);
+            }
+            let super::Listing {
+                entries,
+                read,
+                round,
+            } = &*listing.lock().expect("listing");
             s.n(DIR);
             s.n(anchor.ino());
             s.n(mark.hand());
             s.s(name.as_bytes());
-            s.n(*pos as u64);
+            s.n(pos.in_flight());
+            // At the start it lists the directory itself.
+            let started = read.is_some() && super::Place::now(pos).next != 0;
+            s.n(u64::from(started));
+            s.n(u64::from(*round));
             s.n(entries.len() as u64);
             for e in entries {
                 s.s(e.name.as_bytes());
@@ -869,9 +880,12 @@ fn write(
             s.n(mark.cred());
         }
         Fd::Mem { data, pos, name } => {
+            if to != tree::root() {
+                pos.migrate_for(to);
+            }
             s.n(MEM);
             s.s(data);
-            s.n(*pos as u64);
+            s.n(pos.in_flight());
             s.s(name.as_bytes());
         }
         Fd::Path {
@@ -995,7 +1009,9 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             let anchor = Anchor::published(e.n());
             let holders = e.n();
             let name = e.text();
-            let pos = e.n() as usize;
+            let pos = Cursor::receive(e.n());
+            let read = yes(e.n()).then(super::Seen::default);
+            let round = e.n() as u32;
             let entries = (0..e.n())
                 .map(|_| Listed {
                     name: e.text(),
@@ -1009,8 +1025,11 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             mark.set_cred(e.n());
             Fd::Dir {
                 mark,
-                entries,
-                read: (pos != 0).then(super::Seen::default),
+                listing: Arc::new(Mutex::new(super::Listing {
+                    entries,
+                    read,
+                    round,
+                })),
                 pos,
                 name,
                 anchor,
@@ -1042,8 +1061,8 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             Fd::Epoll(wait::Shared::receive(block, files))
         }
         MEM => Fd::Mem {
-            data: e.s(),
-            pos: e.n() as usize,
+            data: Arc::new(e.s()),
+            pos: Cursor::receive(e.n()),
             name: e.text(),
         },
         PATH => Fd::Path {

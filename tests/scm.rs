@@ -80,6 +80,25 @@ large read: missing 0 twice 0 wrong 0
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The same of a folder on the disk, in memory and of /proc, and of a file of /proc.
+#[test]
+fn processes_share_the_position_of_a_folder() {
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("elfo-folderpos-{}", std::process::id()));
+    for folder in ["disk", "ram"] {
+        std::fs::create_dir_all(root.join(folder)).expect("test root");
+    }
+    let env = [
+        ("ELFO_ROOT", root.to_str().expect("path in UTF-8")),
+        ("ELFO_TMPFS", "/ram"),
+    ];
+    let folders = ["/disk/many", "/ram/many", "/proc/self"];
+    let out = run_loader(&fixture("musl/folderpos"), &folders, &env);
+    let _ = std::fs::remove_dir_all(&root);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(said, "shared\n", "{}", describe(&out));
+}
+
 #[test]
 fn an_end_closed_with_something_unread_resets_the_other() {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

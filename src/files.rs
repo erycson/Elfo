@@ -258,13 +258,13 @@ pub enum Fd {
         readable: bool,
         writable: bool,
     },
-    /// Directory: its entries and the getdents64 position.
+    /// Directory. Duplicates share what was listed; `pos` (see [`Place`]) is also shared with the
+    /// processes that have the same open file description.
     Dir {
         mark: locks::Mark,
-        entries: Vec<Listed>,
-        /// When they were read. None: they are still to be.
-        read: Option<Seen>,
-        pos: usize,
+        /// Locked only with the table.
+        listing: Arc<Mutex<Listing>>,
+        pos: Arc<Cursor>,
         name: String,
         /// The directory itself, which `name` follows through renames.
         anchor: follow::Anchor,
@@ -280,10 +280,10 @@ pub enum Fd {
         append: bool,
         name: String,
     },
-    /// Virtual /proc file: content generated at open time.
+    /// Virtual /proc file: content generated at open time. `pos` is shared as that of `Ram`.
     Mem {
-        data: Vec<u8>,
-        pos: usize,
+        data: Arc<Vec<u8>>,
+        pos: Arc<Cursor>,
         name: String,
     },
     /// Either side of a pseudo-terminal.
@@ -853,28 +853,79 @@ pub struct Seen {
     changes: u64,
     /// [`disk::listing_time`] by then: what the programs of Windows did too.
     time: i64,
-    /// The position went back to the start since.
-    rewound: bool,
 }
 
 impl Seen {
     fn after(changes: u64) -> Self {
-        Self {
-            changes,
-            ..Self::default()
-        }
+        Self { changes, time: 0 }
     }
 }
 
-/// A descriptor of the directory `name`, listed at `read`.
-fn folder(name: String, entries: Vec<Listed>, read: Seen, anchor: follow::Anchor) -> Fd {
-    Fd::Dir {
+/// What an open directory was found to have.
+pub struct Listing {
+    entries: Vec<Listed>,
+    /// When they were read. None: they are still to be.
+    read: Option<Seen>,
+    /// The round of the position (see [`Place`]) they are for.
+    round: u32,
+}
+
+/// What the position of an open directory says to all that share it, packed in its number: the
+/// entry that comes next, and the round, which changes when the reading starts over and when
+/// somebody lists the directory again. A process whose entries are of another round reads them
+/// again, as the place is one in those of somebody else.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    next: u32,
+    round: u32,
+}
+
+impl Place {
+    fn of(pos: u64) -> Self {
+        Self {
+            next: pos as u32,
+            round: (pos >> 32) as u32,
+        }
+    }
+
+    fn number(self) -> u64 {
+        u64::from(self.round) << 32 | u64::from(self.next)
+    }
+
+    fn now(pos: &Cursor) -> Self {
+        Self::of(*pos.lock().expect("no error"))
+    }
+}
+
+/// A descriptor of the directory `name`, listed at `read`; None: it is still to be.
+fn folder(
+    name: String,
+    entries: Vec<Listed>,
+    read: Option<Seen>,
+    anchor: follow::Anchor,
+) -> Result<Fd, i64> {
+    Ok(Fd::Dir {
         mark: locks::Mark::name(&name),
-        entries,
-        read: Some(read),
-        pos: 0,
+        listing: Arc::new(Mutex::new(Listing {
+            entries,
+            read,
+            round: 0,
+        })),
+        pos: Cursor::new()?,
         name,
         anchor,
+    })
+}
+
+/// Puts a generated file in the table.
+fn put_generated(data: Vec<u8>, name: String) -> i64 {
+    match Cursor::new() {
+        Ok(pos) => put(Fd::Mem {
+            data: Arc::new(data),
+            pos,
+            name,
+        }),
+        Err(e) => e,
     }
 }
 
@@ -2015,12 +2066,11 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
         if flags & O_ACCMODE != 0 {
             return Some(-EISDIR);
         }
-        folder(
-            guest.to_string(),
-            entries,
-            Seen::after(changes),
-            follow::Anchor::default(),
-        )
+        let read = Some(Seen::after(changes));
+        match folder(guest.to_string(), entries, read, follow::Anchor::default()) {
+            Ok(f) => f,
+            Err(e) => return Some(e),
+        }
     } else if let Some(n) = crate::audio::alsa::node(guest) {
         return Some(crate::audio::alsa::open(n, flags));
     } else if let Some(n) = crate::input::device(guest) {
@@ -2265,11 +2315,9 @@ fn open_kind(guest: &str, flags: u64, mode: u32) -> i64 {
         return e;
     }
     match etc::generated(guest) {
-        Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => put(Fd::Mem {
-            data,
-            pos: 0,
-            name: name_guest(guest),
-        }),
+        Some(data) if r == -crate::sys::errno::ENOENT && flags & O_ACCMODE == 0 => {
+            put_generated(data, name_guest(guest))
+        }
         _ => r,
     }
 }
@@ -2296,7 +2344,7 @@ fn open_folder(
         ..Seen::after(follow::changes())
     };
     let entries = list_dir(t, guest, path, open).map_err(|e| io_errno(&e))?;
-    Ok(folder(name, entries, read, anchor))
+    folder(name, entries, Some(read), anchor)
 }
 
 /// O_TMPFILE: a file no name leads to, gone with its last descriptor unless `linkat` names it.
@@ -2617,7 +2665,7 @@ fn open_ram(
                     let entries = ram_list(t, key);
                     let anchor = follow::Anchor::of(t, key);
                     let read = Seen::after(changes);
-                    return Ok(folder(key.to_string(), entries, read, anchor));
+                    return folder(key.to_string(), entries, Some(read), anchor);
                 }
                 RamEntry::File(n) => n,
             }
@@ -2746,23 +2794,31 @@ fn announce_sockets(fds: &[Option<Fd>]) {
 /// Lists the directory at `fd` once more, if a listing that starts now may say other than the one
 /// there is: Linux reads a directory as it is asked for, not when it opens.
 fn read_again(fd: u64) -> Result<(), i64> {
-    // The name now and when it was read, if it has to be again; with a time, only if it is not
-    // the one on disk.
+    // The name now, the place and when it was read, if it has to be again; with a time, only if it
+    // is not the one on disk.
     let to_read = |changes| {
         follow::settle_fd(fd);
         let found = with_fd(fd, |entry| match entry {
             Fd::Dir { anchor, .. } if anchor.gone() => None,
             Fd::Dir {
-                read, pos, name, ..
+                listing, pos, name, ..
             } => {
-                let time = match read {
+                let listing = listing.lock().expect("listing");
+                let place = Place::now(pos);
+                let time = match listing.read {
                     None => 0,
-                    Some(_) if *pos != 0 => return None,
+                    Some(r) if place.round != listing.round => {
+                        if r.changes == changes {
+                            r.time
+                        } else {
+                            0
+                        }
+                    }
+                    Some(_) if place.next != 0 => return None,
                     Some(r) if r.changes != changes && !is_proc(name) => 0,
-                    Some(r) if r.rewound => r.time,
                     Some(_) => return None,
                 };
-                Some((name.clone(), time))
+                Some((name.clone(), place, time))
             }
             _ => None,
         });
@@ -2770,7 +2826,7 @@ fn read_again(fd: u64) -> Result<(), i64> {
     };
     loop {
         let changes = follow::changes();
-        let Some((name, known)) = to_read(changes) else {
+        let Some((name, place, known)) = to_read(changes) else {
             return Ok(());
         };
         let read = Seen {
@@ -2783,22 +2839,36 @@ fn read_again(fd: u64) -> Result<(), i64> {
             Some(ops::again_if_moved(|| list_name(&name)))
         };
         // Renamed meanwhile: that was the listing of nothing, or of what took its name.
-        if to_read(changes).is_some_and(|(now, _)| now != name) {
+        if to_read(changes).is_some_and(|(now, ..)| now != name) {
             continue;
         }
         let listed = listed.transpose()?;
-        let _ = with_fd(fd, |entry| {
-            if let Fd::Dir {
-                entries, read: was, ..
-            } = entry
-            {
-                *was = Some(read);
-                if let Some(listed) = listed {
-                    *entries = listed;
-                }
+        let taken = with_fd(fd, |entry| {
+            let Fd::Dir { listing, pos, .. } = entry else {
+                return true;
+            };
+            let mut listing = listing.lock().expect("listing");
+            let mut pos = pos.lock().expect("no error");
+            let mut now = Place::of(*pos);
+            // Somebody started over, or listed it, meanwhile.
+            if now.round != place.round {
+                return false;
             }
+            if let Some(listed) = listed {
+                // The entries of the others are no longer those of the place.
+                if listing.round == now.round {
+                    now.round = now.round.wrapping_add(1);
+                    *pos = now.number();
+                }
+                listing.entries = listed;
+            }
+            listing.read = Some(read);
+            listing.round = now.round;
+            true
         });
-        return Ok(());
+        if taken != Ok(false) {
+            return Ok(());
+        }
     }
 }
 
@@ -2837,11 +2907,12 @@ fn list_name(name: &str) -> Result<Vec<Listed>, i64> {
 fn number(fd: u64) {
     let unknown = with_fd(fd, |entry| match entry {
         Fd::Dir {
-            entries,
+            listing,
             name,
             anchor,
             ..
         } => {
+            let entries = &mut listing.lock().expect("listing").entries;
             if let Some(own) = entries.iter_mut().find(|e| e.name == "." && e.ino == 0) {
                 own.ino = anchor.ino();
             }
@@ -2871,7 +2942,8 @@ fn number(fd: u64) {
         })
         .collect();
     let _ = with_fd(fd, |entry| {
-        if let Fd::Dir { entries, .. } = entry {
+        if let Fd::Dir { listing, .. } = entry {
+            let entries = &mut listing.lock().expect("listing").entries;
             for (i, ino) in unknown {
                 if let Some(e) = entries.get_mut(i) {
                     e.ino = ino;
@@ -2881,42 +2953,72 @@ fn number(fd: u64) {
     });
 }
 
+/// The size of the linux_dirent64 record of an entry.
+fn record_size(e: &Listed) -> usize {
+    (19 + e.name.len() + 1 + 7) & !7
+}
+
 /// getdents64: writes linux_dirent64 records starting at the descriptor's position.
 pub fn getdents64(fd: u64, buf: &mut [u8]) -> i64 {
-    if let Err(e) = read_again(fd) {
-        return e;
-    }
-    number(fd);
-    with_fd(fd, |entry| match entry {
-        // As Linux answers for a directory that was removed.
-        Fd::Dir { anchor, .. } if anchor.gone() => -ENOENT,
-        Fd::Dir { entries, pos, .. } => {
-            let mut off = 0usize;
-            while *pos < entries.len() {
-                let Listed { name, kind, ino } = &entries[*pos];
-                let reclen = (19 + name.len() + 1 + 7) & !7;
-                if off + reclen > buf.len() {
-                    // Not even the first record fit.
-                    if off == 0 {
-                        return -EINVAL;
-                    }
-                    break;
-                }
-                let rec = &mut buf[off..off + reclen];
-                rec.fill(0);
-                rec[0..8].copy_from_slice(&ino.to_le_bytes()); // d_ino
-                rec[8..16].copy_from_slice(&((*pos + 1) as i64).to_le_bytes()); // d_off
-                rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-                rec[18] = *kind;
-                rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
-                off += reclen;
-                *pos += 1;
-            }
-            off as i64
+    loop {
+        if let Err(e) = read_again(fd) {
+            return e;
         }
-        _ => -ENOTDIR,
-    })
-    .unwrap_or_else(|e| e)
+        number(fd);
+        match with_fd(fd, |entry| records(entry, buf)) {
+            Ok(None) => {}
+            Ok(Some(r)) | Err(r) => return r,
+        }
+    }
+}
+
+/// The records of the next entries of an open directory, as many as `buf` takes. None: the entries
+/// have to be read again, as another process started over or listed them.
+fn records(entry: &Fd, buf: &mut [u8]) -> Option<i64> {
+    let (listing, pos) = match entry {
+        // As Linux answers for a directory that was removed.
+        Fd::Dir { anchor, .. } if anchor.gone() => return Some(-ENOENT),
+        Fd::Dir { listing, pos, .. } => (listing.lock().expect("listing"), pos),
+        _ => return Some(-ENOTDIR),
+    };
+    // Whoever else reads at the same time gets those that follow.
+    let (first, taken) = {
+        let mut pos = pos.lock().expect("no error");
+        let mut place = Place::of(*pos);
+        if place.round != listing.round {
+            return None;
+        }
+        let first = listing.entries.len().min(place.next as usize);
+        let mut room = buf.len();
+        let fits = |e: &&Listed| {
+            let left = room.checked_sub(record_size(e));
+            room = left.unwrap_or(0);
+            left.is_some()
+        };
+        let taken = listing.entries[first..].iter().take_while(fits).count();
+        // Not even the first record fits.
+        if taken == 0 && first < listing.entries.len() {
+            return Some(-EINVAL);
+        }
+        if taken > 0 {
+            place.next = (first + taken) as u32;
+            *pos = place.number();
+        }
+        (first, taken)
+    };
+    let mut off = 0;
+    for (i, e) in listing.entries.iter().enumerate().skip(first).take(taken) {
+        let size = record_size(e);
+        let rec = &mut buf[off..off + size];
+        rec.fill(0);
+        rec[0..8].copy_from_slice(&e.ino.to_le_bytes()); // d_ino
+        rec[8..16].copy_from_slice(&((i + 1) as i64).to_le_bytes()); // d_off
+        rec[16..18].copy_from_slice(&(size as u16).to_le_bytes());
+        rec[18] = e.kind;
+        rec[19..19 + e.name.len()].copy_from_slice(e.name.as_bytes());
+        off += size;
+    }
+    Some(off as i64)
 }
 
 /// Notifies inotify of `bits` about the file or directory open at `fd`.
@@ -3768,10 +3870,15 @@ fn read_fd(fd: u64, buf: &mut [u8]) -> i64 {
     }
     with_fd(fd, |entry| match entry {
         Fd::Mem { data, pos, .. } => {
-            let n = buf.len().min(data.len().saturating_sub(*pos));
-            buf[..n].copy_from_slice(&data[*pos..*pos + n]);
-            *pos += n;
-            n as i64
+            let part = {
+                let mut pos = pos.lock().expect("no error");
+                let from = data.len().min(*pos as usize);
+                let part = &data[from..data.len().min(from + buf.len())];
+                *pos += part.len() as u64;
+                part
+            };
+            buf[..part.len()].copy_from_slice(part);
+            part.len() as i64
         }
         Fd::Dev { dev, .. } => read_device(*dev, buf) as i64,
         Fd::Dir { mark, .. } if !mark.path() => -EISDIR,
@@ -4394,21 +4501,14 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
             {
                 return -EACCES;
             }
-            with(|t| install(&mut t.fds, Fd::Mem { data, pos: 0, name }))
+            put_generated(data, name)
         }
         Some(procfs::Entry::Dir(_)) => {
             if flags & O_ACCMODE != 0 {
                 return -EISDIR;
             }
             // Read when it is asked for: `/proc/self/fd` has the descriptor opened here.
-            with(|t| {
-                let mut entry =
-                    folder(name, Vec::new(), Seen::default(), follow::Anchor::default());
-                if let Fd::Dir { read, .. } = &mut entry {
-                    *read = None;
-                }
-                install(&mut t.fds, entry)
-            })
+            folder(name, Vec::new(), None, follow::Anchor::default()).map_or_else(|e| e, put)
         }
         Some(procfs::Entry::Link(target)) if !is_proc(&target) => open(&target, flags),
         // Reopening an O_PATH descriptor opens what it names; a link cannot be opened.
@@ -4885,7 +4985,7 @@ pub fn source(fd: u64) -> Result<Source, i64> {
         return r;
     }
     with_fd(fd, |entry| match entry {
-        Fd::Mem { data, .. } => Ok(Source::Generated(data.clone())),
+        Fd::Mem { data, .. } => Ok(Source::Generated(data.to_vec())),
         Fd::Dev { .. } => Err(-ENODEV),
         _ => Err(-EBADF),
     })?
@@ -4957,35 +5057,40 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
     }
     with_fd(fd, |entry| match entry {
         Fd::Mem { data, pos, .. } => {
+            let mut pos = pos.lock().expect("no error");
             let base = match whence {
-                0 => 0i64,
+                0 => 0,
                 1 => *pos as i64,
                 2 => data.len() as i64,
                 _ => return -EINVAL,
             };
-            let np = base + off;
-            if np < 0 {
-                return -EINVAL;
+            match base.checked_add(off) {
+                Some(np) if np >= 0 => {
+                    *pos = np as u64;
+                    np
+                }
+                _ => -EINVAL,
             }
-            *pos = np as usize;
-            np
         }
         // rewinddir/seekdir: the position is the entry index.
-        Fd::Dir { read, pos, .. } => {
-            let np = match whence {
-                0 => off,
-                1 => *pos as i64 + off,
+        Fd::Dir { pos, .. } => {
+            let mut pos = pos.lock().expect("no error");
+            let mut place = Place::of(*pos);
+            let base = match whence {
+                0 => 0,
+                1 => i64::from(place.next),
                 _ => return -EINVAL,
             };
-            if np < 0 {
-                return -EINVAL;
+            let np = match base.checked_add(off) {
+                Some(np) if np >= 0 => np,
+                _ => return -EINVAL,
+            };
+            // Not when it only asks for the position.
+            if np == 0 && (whence == 0 || place.next != 0) {
+                place.round = place.round.wrapping_add(1);
             }
-            if np == 0
-                && let Some(read) = read
-            {
-                read.rewound = true;
-            }
-            *pos = np as usize;
+            place.next = u32::try_from(np).unwrap_or(u32::MAX);
+            *pos = place.number();
             np
         }
         Fd::Dev { .. } => 0,
@@ -5043,22 +5148,20 @@ fn clone_entry(e: &Fd) -> io::Result<Fd> {
         }
         Fd::Dir {
             mark,
-            entries,
-            read,
+            listing,
             pos,
             name,
             anchor,
         } => Fd::Dir {
             mark: mark.duplicate(None),
-            entries: entries.clone(),
-            read: *read,
-            pos: *pos,
+            listing: Arc::clone(listing),
+            pos: Arc::clone(pos),
             name: name.clone(),
             anchor: anchor.clone(),
         },
         Fd::Mem { data, pos, name } => Fd::Mem {
-            data: data.clone(),
-            pos: *pos,
+            data: Arc::clone(data),
+            pos: Arc::clone(pos),
             name: name.clone(),
         },
         Fd::Epoll(c) => Fd::Epoll(Arc::clone(c)),
