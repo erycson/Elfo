@@ -2052,13 +2052,41 @@ mod tests {
         assert_eq!(virt(100_999), last);
         assert_eq!(real(last), Some(100_999));
         assert_eq!(virt(7), 0);
-        let t = std::time::Instant::now();
-        for _ in 0..10_000 {
-            std::hint::black_box(virt(std::hint::black_box(100_500)));
+        // One pass over the two tables is all it may cost. That pass is timed beside it, and the
+        // fastest of many short batches of each counts: what else the machine does slows both, and
+        // a batch that ran undisturbed is enough.
+        let shared = table().expect("table");
+        let pass_over_tables = |real: u32| {
+            let living = shared
+                .taken()
+                .iter()
+                .filter(|v| v.pid.load(SeqCst) == real)
+                .count();
+            let died = shared
+                .history
+                .iter()
+                .filter(|h| (h.load(SeqCst) >> 32) as u32 == real)
+                .count();
+            living + died
+        };
+        let timed = |f: &dyn Fn(u32)| {
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                f(std::hint::black_box(100_500));
+            }
+            t.elapsed()
+        };
+        let (mut best, mut base) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..100 {
+            base = base.min(timed(&|p| {
+                std::hint::black_box(pass_over_tables(p));
+            }));
+            best = best.min(timed(&|p| {
+                std::hint::black_box(virt(p));
+            }));
         }
-        let ns = t.elapsed().as_nanos() / 10_000;
-        eprintln!("virt: {ns} ns per call");
-        assert!(ns < 80_000, "{ns} ns");
+        eprintln!("virt: {best:?} for 10 calls, a pass over the tables {base:?}");
+        assert!(best < base * 8, "{best:?} against {base:?}");
         // A process that is still there is translated however many came after it.
         let t = table().expect("table");
         let i = reserve(false).expect("slot");
