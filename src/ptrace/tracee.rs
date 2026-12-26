@@ -4,7 +4,11 @@
 use super::frame::{self, ORIG};
 use super::table::{self, ASKED, BOUND, CALLS, EMULATE, ENDED, MISSING, REFUSED, STEP, Tracee};
 use super::watch;
-use super::{CALL_ENDS, CALL_STARTS, EVENT_STOP, O_EXITKILL, O_TRACESYSGOOD, code};
+use super::{
+    CALL_ENDS, CALL_STARTS, EVENT_CLONE, EVENT_EXEC, EVENT_EXIT, EVENT_FORK, EVENT_STOP,
+    EVENT_VFORK, EVENT_VFORK_DONE, O_EXITKILL, O_TRACECLONE, O_TRACEEXEC, O_TRACEEXIT, O_TRACEFORK,
+    O_TRACESYSGOOD, O_TRACEVFORK, O_TRACEVFORKDONE, code, tracer,
+};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
 use crate::sys::errno::ERESTART;
 use crate::{process, threads, tree};
@@ -36,11 +40,29 @@ static ACTIVE: AtomicU32 = AtomicU32::new(0);
 /// One was, at some time.
 static EVER: AtomicBool = AtomicBool::new(false);
 
+/// The tracer of a thread that is traced since it is born, as its maker is.
+#[derive(Clone, Copy)]
+pub struct Heir {
+    tracer: u32,
+    by: u32,
+    seized: u32,
+    options: u32,
+}
+
+/// A child being made, by a traced thread: the event its tracer wants of it (0: none).
+#[derive(Clone, Copy)]
+pub struct Birth {
+    event: u32,
+    flags: u64,
+}
+
 thread_local! {
     /// The number of a system call was given back in place of its result.
     static DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// The event of the entry this thread had last, and which one that was, plus one.
     static BELL: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+    /// What the child this thread is making has of its tracer.
+    static HEIR: Cell<Option<Heir>> = const { Cell::new(None) };
     /// The `siginfo_t` the tracer left for the signal being delivered.
     static INFO: Cell<Option<(u32, [u8; 128])>> = const { Cell::new(None) };
 }
@@ -354,6 +376,116 @@ pub fn call_ends() -> bool {
     e.how(STEP) && !e.how(EMULATE)
 }
 
+/// Stops for `event`, with what `PTRACE_GETEVENTMSG` says of it.
+fn stop_for_event(e: &'static Tracee, event: u32, message: u64) {
+    let code = SIGTRAP | event << 8;
+    let mut info = Info::new(SIGTRAP, code as i32, 0);
+    info.virt = e.tid.load(SeqCst);
+    stop_with(e, code, Some(&plain(&info)), message);
+}
+
+const CLONE_PTRACE: u64 = 0x2000;
+const CLONE_VFORK: u64 = 0x4000;
+const CLONE_THREAD: u64 = 0x1_0000;
+const CLONE_UNTRACED: u64 = 0x80_0000;
+
+/// This thread is about to do the system call `nr`. `None` if it makes no child, or if nobody traces
+/// this thread. `flags` is the first argument.
+pub fn makes(nr: u64, flags: u64) -> Option<Birth> {
+    let flags = match nr {
+        56 => flags,
+        57 => u64::from(SIGCHLD),
+        58 => CLONE_VFORK | u64::from(SIGCHLD),
+        _ => return None,
+    };
+    let e = mine()?;
+    let (option, event) = if flags & CLONE_VFORK != 0 {
+        (O_TRACEVFORK, EVENT_VFORK)
+    } else if flags & 0xff != u64::from(SIGCHLD) {
+        (O_TRACECLONE, EVENT_CLONE)
+    } else {
+        (O_TRACEFORK, EVENT_FORK)
+    };
+    let told = flags & CLONE_UNTRACED == 0 && e.option(option);
+    HEIR.set((told || flags & CLONE_PTRACE != 0).then(|| Heir {
+        tracer: e.tracer.load(SeqCst),
+        by: e.by.load(SeqCst),
+        seized: e.seized.load(SeqCst),
+        options: e.options.load(SeqCst),
+    }));
+    Some(Birth {
+        event: if told { event } else { 0 },
+        flags,
+    })
+}
+
+/// It made the child `pid`, or failed to (an error of Linux, or 0 in the child itself).
+pub fn made(birth: Birth, pid: i64) {
+    let traced = HEIR.take().is_some();
+    let Some(child) = u32::try_from(pid).ok().filter(|&p| p != 0) else {
+        return;
+    };
+    // The tracer finds the child as soon as it hears of it.
+    if traced && birth.flags & CLONE_THREAD == 0 {
+        let there = || {
+            table::of(child).is_some_and(|e| e.state.load(SeqCst) == BOUND)
+                || tree::real(child).is_none_or(tree::gone)
+        };
+        tracer::until(|| there().then_some(()));
+    }
+    if birth.event != 0
+        && let Some(e) = mine()
+    {
+        stop_for_event(e, birth.event, u64::from(child));
+    }
+    if birth.flags & CLONE_VFORK != 0
+        && let Some(e) = mine().filter(|e| e.option(O_TRACEVFORKDONE))
+    {
+        stop_for_event(e, EVENT_VFORK_DONE, u64::from(child));
+    }
+}
+
+/// What the child being made is to have.
+pub fn heir() -> Option<Heir> {
+    HEIR.get()
+}
+
+/// This thread was just made, and has `heir`: it stops before it does anything.
+pub fn born(heir: Heir) {
+    HEIR.set(None);
+    let fill = |e: &Tracee| {
+        e.tracer.store(heir.tracer, SeqCst);
+        e.by.store(heir.by, SeqCst);
+        e.seized.store(heir.seized, SeqCst);
+        e.options.store(heir.options, SeqCst);
+    };
+    let Some(k) = table::claim(threads::gettid(), std::process::id(), fill) else {
+        return;
+    };
+    let i = threads::index();
+    if heir.seized == 0 {
+        signals::queue_for(i, Info::new(SIGSTOP, SI_KERNEL, 0));
+    }
+    bind(i, k);
+    if heir.seized != 0 {
+        threads::traps_of(i).fetch_or(INTERRUPT, SeqCst);
+    }
+}
+
+/// This thread ends, with `status` as `wait4` gives it.
+pub fn exits(status: u32) {
+    if let Some(e) = mine().filter(|e| e.option(O_TRACEEXIT)) {
+        stop_for_event(e, EVENT_EXIT, u64::from(status));
+    }
+}
+
+/// Another program is about to start in this thread.
+pub fn program_starts() {
+    if let Some(e) = mine().filter(|e| e.option(O_TRACEEXEC)) {
+        stop_for_event(e, EVENT_EXEC, e.message.load(SeqCst));
+    }
+}
+
 /// Is this thread to stop after the next instruction?
 pub fn steps() -> bool {
     mine().is_some_and(|e| e.how(STEP))
@@ -472,7 +604,9 @@ pub fn new_program() -> bool {
         }
         e.tid.store(new, SeqCst);
     }
-    if !e.seized() {
+    // For [`program_starts`].
+    e.message.store(u64::from(old), SeqCst);
+    if !e.seized() && !e.option(O_TRACEEXEC) {
         let info = Info::new(SIGTRAP, 0, std::process::id());
         signals::queue_for(threads::index(), info);
     }

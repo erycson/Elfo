@@ -179,3 +179,42 @@ own 5
 ",
     );
 }
+
+#[test]
+fn children_and_events_are_told_to_the_tracer() {
+    says(
+        "musl/ptrace_events",
+        "\
+bad -22 options 0
+continued
+ 0: fork #1 of 57 signal 17 vfork #2 of 58 vfork done #2 of 58 signal 17 clone #3 of 56 fork #4 of 57 signal 17 exec itself exit 700 ended 7
+ 1: signal 19 exit 300 ended 3
+ 2: signal 19 exit 400 ended 4
+ 3: signal 19 exit 0 ended 0
+ 4: signal 19 signal 15 exit f killed 15
+by calls
+ 0: fork #1 of 57 signal 17 vfork #2 of 58 vfork done #2 of 58 signal 17 clone #3 of 56 fork #4 of 57 signal 17 exec itself ended 7
+ 1: signal 19 ended 3 calls 2
+ 2: signal 19 ended 4
+ 3: signal 19 ended 0 calls 6
+ 4: signal 19 signal 15 killed 15
+alone
+ 0: signal 17 signal 17 signal 17 signal 5 ended 7
+seize 0
+seized
+ 0: fork #1 of 57 signal 17 vfork #2 of 58 vfork done #2 of 58 signal 17 clone #3 of 56 fork #4 of 57 signal 17 exec itself exit 700 ended 7
+ 1: stop 5 exit 300 ended 3
+ 2: stop 5 exit 400 ended 4
+ 3: stop 5 exit 0 ended 0
+ 4: stop 5 signal 15 exit f killed 15
+program
+ 0: exec itself ended 7
+program of a thread
+ 0: clone #1 of 56 exec another ended 7
+ 1: signal 19
+asked for
+ 0: fork #1 of 56 signal 17 signal 17 ended 6
+ 1: signal 19 ended 5
+",
+    );
+}

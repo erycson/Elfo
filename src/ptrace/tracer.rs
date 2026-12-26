@@ -187,9 +187,7 @@ fn attach(tid: u32, seize: bool, addr: u64, data: u64) -> i64 {
     });
     match r {
         Some(0) => {
-            if !process::is_child(real) {
-                watch(real);
-            }
+            follow(e, real);
             0
         }
         r => {
@@ -200,7 +198,7 @@ fn attach(tid: u32, seize: bool, addr: u64, data: u64) -> i64 {
 }
 
 /// What `answer` gives, once it does; not for ever, as the process asked may be suspended.
-fn until<T>(mut answer: impl FnMut() -> Option<T>) -> Option<T> {
+pub fn until<T>(mut answer: impl FnMut() -> Option<T>) -> Option<T> {
     const LONGEST: Duration = Duration::from_secs(20);
     let since = Instant::now();
     loop {
@@ -242,6 +240,16 @@ fn detach(e: &Tracee, signal: u64) -> i64 {
         until(|| (e.tid.load(SeqCst) != tid || !tree::exist(real)).then_some(()));
     }
     r
+}
+
+/// Sees that this process hears of the end of `real`, the process of `e`.
+fn follow(e: &Tracee, real: u32) {
+    let other = |o: &Tracee| {
+        !std::ptr::eq(o, e) && o.real.load(SeqCst) == real && o.watched.load(SeqCst) != 0
+    };
+    if e.watched.swap(1, SeqCst) == 0 && !process::is_child(real) && !traced().any(other) {
+        watch(real);
+    }
 }
 
 /// Waits for the end of a process that is not a child, for this one to hear of it as of those.
@@ -360,6 +368,10 @@ pub fn found(
     let mut any = false;
     for e in traced() {
         let (tid, real) = (e.tid.load(SeqCst), e.real.load(SeqCst));
+        // One that is traced since it was born: this is the first this process sees of it.
+        if e.watched.load(SeqCst) == 0 {
+            follow(e, real);
+        }
         if !wanted(tid, real) {
             continue;
         }

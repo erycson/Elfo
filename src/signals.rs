@@ -269,7 +269,10 @@ pub fn without_handler(info: Info, action: u64) {
         (_, s) if !matches!(s, SIGKILL | SIGSTOP) && tree::is_init() => {}
         (_, s) if ignored_by_default(s) => {}
         (_, s @ (SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)) => tree::stop(std::process::id(), s),
-        (_, s) => process::die_by_signal(s),
+        (_, s) => {
+            ptrace::exits(s);
+            process::die_by_signal(s)
+        }
     }
 }
 

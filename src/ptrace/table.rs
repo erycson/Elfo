@@ -50,6 +50,8 @@ pub struct Tracee {
     pub how: AtomicU32,
     /// What the tracer wrote in the state below, for the thread to take: [`REGS`] and the others.
     pub dirty: AtomicU32,
+    /// Its tracer waits for the end of its process, or need not.
+    pub watched: AtomicU32,
     pub message: AtomicU64,
     pub info: [AtomicU64; 16],
     /// `struct user_regs_struct`.
@@ -138,6 +140,7 @@ pub fn claim(tid: u32, real: u32, fill: impl FnOnce(&Tracee)) -> Option<usize> {
         &e.has_info,
         &e.how,
         &e.dirty,
+        &e.watched,
     ] {
         v.store(0, SeqCst);
     }

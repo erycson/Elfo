@@ -15,6 +15,7 @@ All notable changes to this project are written here. The format follows
 - `ptrace`: the registers and the memory of a stopped thread (`PEEKTEXT`, `POKETEXT`, `PEEKUSER`, `POKEUSER`, `GETREGS`, `GETFPREGS`, `GETREGSET` and the ones that write), and `/proc/<pid>/mem`. The tracer sees the code as the program has it.
 - `ptrace`: `PTRACE_SYSCALL`, `SYSEMU`, `GET_SYSCALL_INFO` and `PTRACE_O_TRACESYSGOOD`: a thread stops at the start and at the end of its system calls, and its tracer may change the call and its result.
 - `ptrace`: `PTRACE_SINGLESTEP`, breakpoints written in the code, and the debug registers, for hardware breakpoints and watchpoints.
+- `ptrace`: the events of `PTRACE_SETOPTIONS` (`fork`, `vfork`, `clone`, `execve`, exit), and threads and children that are traced from birth.
 - `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
 - `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
   `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.

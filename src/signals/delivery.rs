@@ -36,7 +36,10 @@ const CONTEXT_XSTATE: u32 = 0x0010_0040;
 /// The system calls that need all the registers.
 pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_SIGALTSTACK: u64 = 131;
+const SYS_CLONE: i64 = 56;
 const SYS_EXECVE: i64 = 59;
+const SYS_EXIT: u64 = 60;
+const SYS_EXIT_GROUP: u64 = 231;
 const TRAP_BRKPT: i32 = 1;
 const RED_ZONE: u64 = 128;
 /// Flags the guest may change through the ucontext (the others belong to the processor/system).
@@ -324,6 +327,7 @@ extern "win64" fn dispatch() -> ! {
         let _d = threads::enter();
         if STARTS.take() {
             frame::show(&mut r.0);
+            tracee::program_starts();
             end_call(&r.0);
         }
         mount_pending(&mut r.0);
@@ -385,6 +389,11 @@ fn run_call(ctx: &mut CONTEXT) {
         ctx.Rip = plain::guest(ctx.Rip);
         ORIG.set(-1);
     } else {
+        if matches!(nr, SYS_EXIT | SYS_EXIT_GROUP) {
+            let _d = threads::enter();
+            tracee::exits((ctx.Rdi as u32 & 0xff) << 8);
+        }
+        let birth = tracee::makes(nr, ctx.Rdi);
         let mut with = Records(*ctx);
         with.0.Rax = nr;
         // Where a new thread starts, in the code that runs.
@@ -400,6 +409,10 @@ fn run_call(ctx: &mut CONTEXT) {
         let stack = process::take_stack_new();
         if stack != 0 {
             ctx.Rsp = stack;
+        }
+        if let Some(b) = birth {
+            let _d = threads::enter();
+            tracee::made(b, ret);
         }
         ctx.Rax = ret as u64;
     }
@@ -425,9 +438,21 @@ pub fn begin(entry: u64, sp: u64) -> ! {
     // SAFETY: the state is only integers.
     let state = unsafe { &mut r.0.Anonymous.FltSave };
     (state.ControlWord, state.MxCsr, state.MxCsr_Mask) = (0x37F, 0x1F80, 0xFFFF);
-    RESTART.set(None);
-    ORIG.set(SYS_EXECVE);
     STARTS.set(true);
+    go(r, SYS_EXECVE)
+}
+
+/// Starts a new thread, which is traced, with these registers. Off the guest's stack.
+pub fn born(ctx: &CONTEXT) -> ! {
+    let mut r = Records(*ctx);
+    r.0.Rip = plain::guest(r.0.Rip);
+    go(r, SYS_CLONE)
+}
+
+/// The end of the system call `nr`, in a thread that did not start it.
+fn go(r: Records, nr: i64) -> ! {
+    RESTART.set(None);
+    ORIG.set(nr);
     HIGH.set(None);
     mark(false);
     // SAFETY: only this thread touches its own buffer.
@@ -484,6 +509,7 @@ fn mount_pending(ctx: &mut CONTEXT) {
         let action = super::action(info.signal);
         if action[0] <= super::SIG_IGN {
             if forced {
+                tracee::exits(info.signal);
                 process::die_by_signal(info.signal);
             }
             super::without_handler(info, action[0]);

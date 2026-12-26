@@ -908,6 +908,7 @@ pub fn create(
         return -EAGAIN;
     }
     let maker = my().map(|_| crate::sys::sched::of(index()));
+    let heir = crate::ptrace::tracee::heir();
     // It has the name of its maker (`copy_process`).
     store_name(&LINES[i].name, &comm_of(gettid()));
     let (warn, was_born) = mpsc::channel();
@@ -933,6 +934,9 @@ pub fn create(
                     unsafe { mem::write(location, 4, u64::from(tid)) };
                 }
             }
+            if let Some(h) = heir {
+                crate::ptrace::tracee::born(h);
+            }
             let _ = warn.send(tid);
             drop(warn);
             let rsp: u64;
@@ -940,6 +944,9 @@ pub fn create(
             unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
             keep_rsp(rsp);
             crate::mm::thread_born();
+            if heir.is_some() {
+                signals::delivery::born(&context.0);
+            }
             // SAFETY: context copied from the thread that called clone, with a valid stack and rip.
             unsafe { RtlRestoreContext(&context.0, std::ptr::null()) }
         });

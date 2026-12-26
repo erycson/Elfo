@@ -392,6 +392,9 @@ fn clone_process(
             // SAFETY: guest int.
             unsafe { mem::write(ctid, 4, u64::from(tree::my())) };
         }
+        if let Some(h) = crate::ptrace::tracee::heir() {
+            crate::ptrace::tracee::born(h);
+        }
         ask_stack(stack);
         return 0;
     }

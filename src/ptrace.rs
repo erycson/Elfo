@@ -21,9 +21,22 @@ const EINVAL: i64 = 22;
 
 /// The options of `PTRACE_SETOPTIONS`: those there are, and those this knows how to do.
 const O_TRACESYSGOOD: u32 = 1;
+const O_TRACEFORK: u32 = 2;
+const O_TRACEVFORK: u32 = 4;
+const O_TRACECLONE: u32 = 8;
+const O_TRACEEXEC: u32 = 0x10;
+const O_TRACEVFORKDONE: u32 = 0x20;
+const O_TRACEEXIT: u32 = 0x40;
 const O_EXITKILL: u32 = 1 << 20;
 const O_MASK: u32 = 0xff | O_EXITKILL | 1 << 21;
-const O_KNOWN: u32 = O_TRACESYSGOOD | O_EXITKILL;
+const O_KNOWN: u32 = 0x7f | O_EXITKILL;
+/// The events: what a thread stops for at these points, if its tracer asked for them.
+const EVENT_FORK: u32 = 1;
+const EVENT_VFORK: u32 = 2;
+const EVENT_CLONE: u32 = 3;
+const EVENT_EXEC: u32 = 4;
+const EVENT_VFORK_DONE: u32 = 5;
+const EVENT_EXIT: u32 = 6;
 /// `PTRACE_EVENT_STOP`: what a seized thread stops for without a signal.
 const EVENT_STOP: u32 = 128;
 
