@@ -10,9 +10,9 @@ use crate::{caps, cred, limits, mem, procpeer, threads, tree};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetThreadTimes,
-    HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, SetPriorityClass,
-    SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
+    GetThreadTimes, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    SetPriorityClass, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 const PAGE: u64 = 4096;
@@ -164,6 +164,26 @@ fn apply(i: usize) {
     };
     // SAFETY: handle of a live thread; a closed one only makes the call fail.
     unsafe { SetThreadPriority(threads::handle_at(i), level) };
+}
+
+/// Runs `f`, a sleep of the thread of entry `i`, one level above its own. On Linux whoever wakes
+/// runs at once; Windows only favors who an event wakes, and has who a timer wakes wait for the
+/// turn of the others to end.
+pub fn wake_first(i: usize, f: impl FnOnce()) {
+    let s = of(i);
+    if s.urgent() {
+        return f();
+    }
+    let own = if s.nice == first_nice() {
+        0
+    } else {
+        level(s.nice)
+    };
+    // SAFETY: pseudo-handle of the current thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), (own + 1).min(2)) };
+    f();
+    // As it is now: another thread may have changed it meanwhile.
+    apply(i);
 }
 
 fn put(i: usize, s: Sched) {

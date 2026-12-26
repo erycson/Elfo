@@ -2,7 +2,7 @@
 
 use super::errno::{EFAULT, EINTR, EINVAL, ERESTARTNOHAND};
 use crate::files::wait::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-use crate::{afd, bell, mem, signals};
+use crate::{afd, bell, mem, signals, threads};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
@@ -79,8 +79,10 @@ fn until<T>(
                 }
             }
             if turns < spins {
-                std::thread::yield_now();
-                continue;
+                if threads::yield_briefly() {
+                    continue;
+                }
+                spins = 0;
             }
             if turns == spins && !watched.deaf {
                 NO_SPIN.set(15);

@@ -283,9 +283,11 @@ pub fn read(f: &File, ino: u64, without_wait: bool, buf: &mut [u8]) -> i64 {
 fn wait_turn(ino: u64, turns: &mut u32, listening: &mut Option<bell::Listening>) {
     // The other end is usually a few microseconds away: yield before sleeping.
     *turns = turns.saturating_add(1);
-    if *turns < 64 {
-        threads::run_blocking(std::thread::yield_now);
-    } else if ino != 0 && listening.is_none() {
+    if *turns < 64 && threads::yield_briefly() {
+        return;
+    }
+    *turns = (*turns).max(64);
+    if ino != 0 && listening.is_none() {
         *listening = Some(bell::listen(bell::of(ino)));
     } else {
         // With a bell, a look only finds what nobody rings for: the sleeps go on growing, always a

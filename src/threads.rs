@@ -12,13 +12,16 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
 };
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, SetThreadContext};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ExitThread, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, INFINITE,
     ResumeThread, SetEvent, SetThreadPriority, SuspendThread, THREAD_PRIORITY_TIME_CRITICAL,
@@ -496,6 +499,46 @@ pub fn take_hijack() -> Option<(u64, u64)> {
     (rip != 0).then(|| (rip, l.hijacked_rsp.load(SeqCst)))
 }
 
+/// Milliseconds since Windows started, until which other programs are taken to want the
+/// processors that this one runs on.
+static CROWDED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether others want the processors, as far as the last waits told.
+pub fn crowded() -> bool {
+    // SAFETY: no arguments.
+    unsafe { GetTickCount64() < CROWDED.load(Relaxed) }
+}
+
+/// This thread lost the processor to another program for `lost`. Taken to go on for many times
+/// that: finding out again costs at most a hundredth of the time.
+pub fn crowd(lost: Duration) {
+    const REST: u32 = 100;
+    /// More is not a turn of the scheduler: the machine was asleep, or the program stopped.
+    const LONGEST: Duration = Duration::from_millis(100);
+    // SAFETY: no arguments.
+    let now = unsafe { GetTickCount64() };
+    let rest = lost.min(LONGEST) * REST;
+    CROWDED.store(now + rest.as_millis() as u64, Relaxed);
+}
+
+/// Yields the processor in a wait for something that is usually a few microseconds away. False
+/// when it did not, because others want this processor: they would keep it for a whole turn of
+/// the scheduler, while whoever sleeps on an event runs as soon as it is set.
+pub fn yield_briefly() -> bool {
+    /// More than the other end takes to answer, and less than the shortest turn.
+    const TURN: Duration = Duration::from_millis(1);
+    if crowded() {
+        return false;
+    }
+    let start = Instant::now();
+    run_blocking(std::thread::yield_now);
+    let took = start.elapsed();
+    if took >= TURN {
+        crowd(took);
+    }
+    true
+}
+
 /// One step of a wait on the gate: spins a little, then sleeps. Under a CPU limit, spinning
 /// would take the quota from the very thread being waited for.
 pub fn pause(turns: &mut u32) {
@@ -503,7 +546,7 @@ pub fn pause(turns: &mut u32) {
         *turns += 1;
         std::thread::yield_now();
     } else {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1147,7 +1190,7 @@ pub fn end_other() {
             break;
         }
         turns += 1;
-        run_blocking(|| std::thread::sleep(std::time::Duration::from_millis(1)));
+        run_blocking(|| std::thread::sleep(Duration::from_millis(1)));
     }
     DYING.store(0, SeqCst);
     ALIVE.store(1, SeqCst);

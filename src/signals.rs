@@ -8,6 +8,7 @@ use crate::ptrace::tracee as ptrace;
 use crate::sys::errno::{
     EAGAIN, EINTR, EINVAL, EPERM, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ESRCH,
 };
+use crate::sys::sched;
 use crate::{limits, mem, process, threads, tree};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
@@ -569,6 +570,8 @@ pub fn sleep(how_much: Duration) {
 
 /// [`sleep`] that also ends when one of `others` (events) is set.
 pub fn sleep_or(how_much: Duration, others: &[HANDLE]) {
+    /// Later than a timer of Windows ever is by itself: others had the processor.
+    const LATE: Duration = Duration::from_millis(3);
     let r = match CLOCK.get() {
         0 => {
             // SAFETY: anonymous timer.
@@ -600,7 +603,18 @@ pub fn sleep_or(how_much: Duration, others: &[HANDLE]) {
         // SAFETY: this thread's handles.
         unsafe {
             if SetWaitableTimer(r, &deadline, 0, None, std::ptr::null(), 0) != 0 {
-                WaitForMultipleObjects(count, targets.as_ptr(), 0, INFINITE);
+                let start = Instant::now();
+                let sleep = || {
+                    WaitForMultipleObjects(count, targets.as_ptr(), 0, INFINITE);
+                };
+                match threads::entry(0).filter(|_| threads::crowded()) {
+                    Some(i) => sched::wake_first(i, sleep),
+                    None => sleep(),
+                }
+                let late = start.elapsed().saturating_sub(how_much);
+                if late >= LATE {
+                    threads::crowd(late);
+                }
             } else {
                 WaitForSingleObject(e, how_much.as_millis().max(1) as u32);
             }

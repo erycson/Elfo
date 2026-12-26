@@ -55,6 +55,10 @@ All notable changes to this project are written here. The format follows
   so that a container over its limit could go on.
 - Small writes to a pipe cost what they did before 0.2.4, 40 % less than in it: Windows was asked
   for the room of the pipe before each one.
+- On processors that other programs keep busy, who waits for a pipe goes on as soon as there is something in
+  it, in `read`, `poll`, `select` and `epoll`, and who sleeps wakes on time. Each message between two
+  processes took one or more turns of the scheduler: 7.6 ms, and now 0.015. A sleep of 1 ms took 8, and
+  now 1.5.
 - `sendfile` from a pipe, a socket or a terminal fails with `EINVAL`, as on Linux, and programs go on
   with `read`. It took the end of the input for a pause: `cat` at a terminal did not end at `^D`.
 - A signal always ends a read of the console. Windows may lose the cancellation of one, and then

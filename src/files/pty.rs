@@ -233,12 +233,12 @@ fn pause(turns: &mut u32) -> bool {
         return false;
     }
     *turns = turns.saturating_add(1);
-    if *turns < 64 {
-        threads::run_blocking(std::thread::yield_now);
-    } else {
-        let step = u64::from(*turns - 63).min(100) * 10;
-        signals::sleep(Duration::from_micros(step));
+    if *turns < 64 && threads::yield_briefly() {
+        return true;
     }
+    *turns = (*turns).max(64);
+    let step = u64::from(*turns - 63).min(100) * 10;
+    signals::sleep(Duration::from_micros(step));
     true
 }
 

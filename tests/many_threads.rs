@@ -48,6 +48,27 @@ fn a_process_has_more_than_a_thousand_threads() {
     assert!(String::from_utf8_lossy(&o.stdout).starts_with("threads=3000 error=none"));
 }
 
+#[test]
+fn who_waits_runs_first_on_a_busy_processor() {
+    let program = fixture("musl/busyturn");
+    if !program.is_file() {
+        return;
+    }
+    let o = run_loader(&program, &[], &[]);
+    assert!(o.status.success(), "{}", describe(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    let counts: Vec<u32> = (out.trim().split(' '))
+        .map(|f| {
+            f.split('=')
+                .nth(1)
+                .and_then(|n| n.parse().ok())
+                .expect("a number")
+        })
+        .collect();
+    // In the two seconds of each. One turn of the busy ones for each would make it some fifty.
+    assert!(counts.iter().all(|&n| n > 400), "{out}");
+}
+
 /// Puts `process` under a Job that lets each process commit `bytes`. It is closed with the test.
 fn bound_commit(process: &std::process::Child, bytes: usize) {
     use std::os::windows::io::AsRawHandle;
