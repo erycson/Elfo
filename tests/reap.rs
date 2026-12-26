@@ -206,7 +206,8 @@ fn the_first_process_of_the_namespace_waits_for_the_orphans_of_other_containers(
     ];
     assert_eq!(lines, expected, "{ended:?}");
     assert_eq!(ended.1, "137\n");
-    let shown = "stat: 1 (pidshare) S 0 1 1 0 0\nstatus: Name:\tpidshare\nmaps: ";
+    // The guest shows only the start of each file: the last field is the -1 of no terminal.
+    let shown = "stat: 1 (pidshare) S 0 1 1 0 -\nstatus: Name:\tpidshare\nmaps: ";
     assert!(look.starts_with(shown), "{look}");
     for text in [
         "limits: Limit ",
