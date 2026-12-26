@@ -893,7 +893,7 @@ fn rename_once(from_fd: u64, from: &str, to_fd: u64, to: &str, taken: Taken) -> 
             } else {
                 crate::hostfs::rename(&a, &b)
             }
-            .map_err(|e| io_errno(&e))?;
+            .map_err(|e| held_errno(&e, &[&a, &b]))?;
             follow::moved();
             Ok(())
         }
@@ -967,7 +967,18 @@ fn exchange_disk(t: &Table, a: &str, b: &str) -> Result<(), i64> {
     let r = crate::hostfs::exchange(&from, &to, &super::top_of(t, a).0);
     // Also after a failure, which may have moved one and put it back.
     follow::folder_moved();
-    r.map_err(|e| io_errno(&e))
+    r.map_err(|e| held_errno(&e, &[&from, &to]))
+}
+
+/// For a refusal to take one of `names` away: `EBUSY` when a program of Windows holds it, which
+/// Windows calls a denial of access where the name is to be given to another file.
+fn held_errno(e: &std::io::Error, names: &[&std::path::Path]) -> i64 {
+    if e.kind() == std::io::ErrorKind::PermissionDenied
+        && names.iter().any(|p| crate::renames::held(p))
+    {
+        return -EBUSY;
+    }
+    io_errno(e)
 }
 
 fn rename_ram(t: &mut Table, a: &str, b: &str, taken: Taken) -> Result<(), i64> {

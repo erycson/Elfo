@@ -187,3 +187,38 @@ fn an_exchange_cut_short_is_finished_or_undone() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// A file a program of Windows holds open. One that lets others delete it (`FILE_SHARE_DELETE`)
+/// is as on Linux. NTFS refuses to take the name of one that does not, so `EBUSY` says so.
+#[test]
+fn a_file_held_by_a_program_of_windows() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = at("held");
+    let run = |share: u32| {
+        let w = root.join("w");
+        let _ = std::fs::remove_dir_all(&w);
+        std::fs::create_dir_all(w.join("d")).expect("make");
+        std::fs::write(w.join("d/f"), "old").expect("write");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .open(w.join("d/f"))
+            .expect("hold");
+        let out = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .arg(fixture("musl/held"))
+            .arg("/w")
+            .env("ELFO_ROOT", &root)
+            .env("ELFO_SANDBOX", "0")
+            .output_in_time()
+            .expect("run the loader");
+        drop(held);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let linux = "over 0 new -\nrename 0 -\nfolder 0 -\nunlink 2 there 0\nagain -\n";
+    // Read, write and delete.
+    assert_eq!(run(1 | 2 | 4), linux);
+    // 16 is EBUSY.
+    let refused = "over 16 old new\nrename 16 old\nfolder 16 old\nunlink 16 there 1\nagain two\n";
+    assert_eq!(run(1 | 2), refused);
+    std::fs::remove_dir_all(&root).ok();
+}

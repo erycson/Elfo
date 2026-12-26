@@ -633,6 +633,12 @@ pub fn recover_journal(at: &Path) -> bool {
     true
 }
 
+/// Whether a program holds `p` open without letting others delete it (`FILE_SHARE_DELETE`): NTFS
+/// then refuses to take the name away, by any call.
+pub fn held(p: &Path) -> bool {
+    open(p, DELETE).is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING))
+}
+
 /// The file `f`, made to vanish with its last handle, stays.
 pub fn stay(f: &File) -> io::Result<()> {
     // Without FILE_DISPOSITION_DELETE: no more.
