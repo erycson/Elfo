@@ -10,8 +10,7 @@ use super::{
     O_TRACESYSGOOD, O_TRACEVFORK, O_TRACEVFORKDONE, code, tracer,
 };
 use crate::signals::{self, Info, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
-use crate::sys::errno::ERESTART;
-use crate::{process, threads, tree};
+use crate::{process, sys, threads, tree};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -579,7 +578,7 @@ pub fn stop_for_signal(info: Info) -> Option<Info> {
 /// The tracer may have written another thing.
 pub fn again(ctx: &CONTEXT) -> Option<(u64, u64)> {
     let nr = u64::try_from(ORIG.get()).ok()?;
-    (ctx.Rax as i64 == -ERESTART).then_some((nr, ctx.Rip.wrapping_sub(2)))
+    sys::again(nr, ctx.Rax as i64).map(|nr| (nr, ctx.Rip.wrapping_sub(2)))
 }
 
 /// The `siginfo_t` for the handler of `info`: the tracer may have written another one.

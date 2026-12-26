@@ -5,7 +5,9 @@
 //! again. It wakes up from time to time as well, which Linux allows (spurious wakeup).
 
 use crate::sys::clock;
-use crate::sys::errno::{EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, EPERM, ERESTART, ETIMEDOUT};
+use crate::sys::errno::{
+    EAGAIN, EFAULT, EINTR, EINVAL, ENOSYS, EPERM, ERESTART, ERESTART_RESTARTBLOCK, ETIMEDOUT,
+};
 use crate::{bell, mem, process, signals, threads};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -83,6 +85,10 @@ fn wait(
     between_processes: bool,
 ) -> i64 {
     let start = Instant::now();
+    let deadline = match signals::resumes() {
+        Some(end) => Some(end.saturating_duration_since(start)),
+        None => deadline,
+    };
     let e = Arc::new(Wait {
         thread: threads::index(),
         mask,
@@ -109,7 +115,7 @@ fn wait(
             return match (remove(&e), deadline) {
                 (false, _) => 0,
                 (true, None) => -ERESTART,
-                (true, Some(_)) => -EINTR,
+                (true, Some(d)) => signals::cut_until(start.checked_add(d)),
             };
         }
         let passed = start.elapsed();
@@ -216,7 +222,7 @@ fn lock_pi(addr: u64, attempt: bool, deadline: Option<Duration>, between: bool) 
         }
         let remain = deadline.map(|t| t.saturating_sub(start.elapsed()));
         match wait(addr, marked, ALL, remain, between) {
-            r if r == -ETIMEDOUT || r == -ERESTART || r == -EINTR => return r,
+            r if matches!(-r, ETIMEDOUT | ERESTART | EINTR | ERESTART_RESTARTBLOCK) => return r,
             _ => {}
         }
     }

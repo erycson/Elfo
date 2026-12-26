@@ -32,6 +32,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 pub mod errno {
     /// Internal: the syscall was interrupted and restarts if the handler asks for SA_RESTART.
     pub const ERESTART: i64 = 512;
+    /// It is done again unless a handler runs, and by [`super::SYS_RESTART`] the last one. Only in
+    /// threads that are traced.
+    pub const ERESTARTNOHAND: i64 = 514;
+    pub const ERESTART_RESTARTBLOCK: i64 = 516;
     pub const EOPNOTSUPP: i64 = 95;
     pub const ENOENT: i64 = 2;
     pub const EROFS: i64 = 30;
@@ -217,6 +221,7 @@ const SYS_GETPRIORITY: u64 = 140;
 const SYS_SETPRIORITY: u64 = 141;
 const SYS_SYNC: u64 = 162;
 const SYS_NANOSLEEP: u64 = 35;
+const SYS_RESTART: u64 = 219;
 const SYS_SCHED_YIELD: u64 = 24;
 const SYS_SCHED_SETPARAM: u64 = 142;
 const SYS_SCHED_GETPARAM: u64 = 143;
@@ -361,8 +366,17 @@ pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
     ret
 }
 
+/// The system call to do in place of `nr`, which answered `ret` as a signal cut it, if no handler runs.
+pub fn again(nr: u64, ret: i64) -> Option<u64> {
+    match -ret {
+        errno::ERESTART | errno::ERESTARTNOHAND => Some(nr),
+        errno::ERESTART_RESTARTBLOCK => Some(SYS_RESTART),
+        _ => None,
+    }
+}
+
 /// The syscall plus the effects the kernel performs on the way back.
-fn call(nr: u64, a: [u64; 6]) -> i64 {
+fn call(mut nr: u64, a: [u64; 6]) -> i64 {
     loop {
         let ret = {
             let _d = threads::enter();
@@ -386,7 +400,12 @@ fn call(nr: u64, a: [u64; 6]) -> i64 {
             signals::delivery()
         };
         // With no handler to run, the interrupted syscall just restarts.
-        if ret == -errno::ERESTART && !deliver {
+        if !deliver && let Some(next) = again(nr, ret) {
+            // The one with a mask of its own puts it back when it is done again.
+            if let Some(m) = signals::mask_previous() {
+                signals::define_mask(m);
+            }
+            nr = next;
             continue;
         }
         // Delivery needs all the registers: the int3 after the syscall does it.
@@ -413,7 +432,13 @@ fn dispatch_nr(nr: u64, a: [u64; 6]) -> i64 {
     let a = narrow::arguments(nr, a);
     let start = crate::trace::start();
     let r = if pointers::usable(nr, &a) {
-        run(nr, a)
+        match run(nr, a) {
+            r if r == -errno::ERESTART_RESTARTBLOCK && nr != SYS_RESTART => {
+                signals::hold(nr, a);
+                r
+            }
+            r => r,
+        }
     } else {
         -errno::EFAULT
     };
@@ -767,6 +792,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         148 => sched::sched_rr_get_interval(a[0], a[1]),
         SYS_GETPRIORITY => sched::getpriority(a[0], a[1]),
         SYS_SETPRIORITY => sched::setpriority(a[0], a[1], a[2]),
+        SYS_RESTART => signals::restart(run),
         SYS_NANOSLEEP => info::nanosleep(a[0], a[1]),
         SYS_CLOCK_NANOSLEEP => info::clock_nanosleep(a[0], a[1], a[2], a[3]),
         SYS_CAPGET => crate::caps::capget(a[0], a[1]),

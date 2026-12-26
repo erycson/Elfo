@@ -1,6 +1,6 @@
 //! poll, ppoll, select, pselect6 and epoll.
 
-use super::errno::{EFAULT, EINTR, EINVAL};
+use super::errno::{EFAULT, EINTR, EINVAL, ERESTARTNOHAND};
 use crate::files::wait::{self, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 use crate::{afd, bell, mem, signals};
 use std::cell::Cell;
@@ -155,7 +155,15 @@ fn query(fds: u64, n: u64, deadline: Option<Duration>) -> i64 {
 /// poll(fds, nfds, timeout_ms).
 pub fn poll(fds: u64, n: u64, ms: u64) -> i64 {
     let ms = ms as i32;
-    query(fds, n, (ms >= 0).then(|| Duration::from_millis(ms as u64)))
+    let now = Instant::now();
+    let deadline = (ms >= 0).then(|| match signals::resumes() {
+        Some(end) => end.saturating_duration_since(now),
+        None => Duration::from_millis(ms as u64),
+    });
+    match query(fds, n, deadline) {
+        r if r == -EINTR => signals::cut_until(deadline.map(|d| now + d)),
+        r => r,
+    }
 }
 
 /// ppoll(fds, nfds, timespec, sigmask).
@@ -165,7 +173,18 @@ pub fn ppoll(fds: u64, n: u64, ts: u64, mask: u64) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    signals::with_mask(mask, || query(fds, n, deadline))
+    let start = Instant::now();
+    let ret = signals::with_mask(mask, || no_handler(query(fds, n, deadline)));
+    // It goes on with what is left, once its tracer lets it.
+    if ret == -ERESTARTNOHAND {
+        leftover(ts, deadline, start, 1_000_000_000);
+    }
+    ret
+}
+
+/// These begin again after a stop of a traced thread; `epoll_wait` does not, on Linux either.
+fn no_handler(r: i64) -> i64 {
+    if r == -EINTR { signals::cut() } else { r }
 }
 
 /// select sets: read, write and exception (the latter never becomes ready).
@@ -264,7 +283,7 @@ pub fn select(n: u64, r: u64, w: u64, e: u64, tv: u64) -> i64 {
         Err(e) => return e,
     };
     let start = Instant::now();
-    let ret = select_sets(n, [r, w, e], deadline);
+    let ret = no_handler(select_sets(n, [r, w, e], deadline));
     leftover(tv, deadline, start, 1_000_000);
     ret
 }
@@ -283,7 +302,7 @@ pub fn pselect6(n: u64, r: u64, w: u64, e: u64, ts: u64, sig: u64) -> i64 {
         unsafe { mem::read(sig, 8) }
     };
     let start = Instant::now();
-    let ret = signals::with_mask(mask, || select_sets(n, [r, w, e], deadline));
+    let ret = signals::with_mask(mask, || no_handler(select_sets(n, [r, w, e], deadline)));
     leftover(ts, deadline, start, 1_000_000_000);
     ret
 }

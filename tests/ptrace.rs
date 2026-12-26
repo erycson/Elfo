@@ -218,3 +218,27 @@ asked for
 ",
     );
 }
+
+#[test]
+fn a_cut_wait_goes_on_until_its_end() {
+    says(
+        "musl/ptrace_waits",
+        "\
+nanosleep stop 5 of 35 with -516 stop 10 of 219 with -516 end 0 errno 0 time 0
+nanosleep stop 5 of 35 with -516 stop 10 of 219 with -516 end 0 errno 4 time -1
+poll stop 5 of 7 with -516 stop 10 of 219 with -516 end 0 errno 0 time 0
+poll stop 5 of 7 with -516 stop 10 of 219 with -516 end 0 errno 4 time -1
+futex stop 5 of 202 with -516 stop 10 of 219 with -516 end 0 errno 110 time 0
+futex stop 5 of 202 with -516 stop 10 of 219 with -516 end 0 errno 4 time -1
+select stop 5 of 23 with -514 stop 10 of 23 with -514 end 0 errno 0 time 0
+select stop 5 of 23 with -514 stop 10 of 23 with -514 end 0 errno 4 time -1
+ppoll stop 5 of 271 with -514 stop 10 of 271 with -514 end 0 errno 0 time 0
+ppoll stop 5 of 271 with -514 stop 10 of 271 with -514 end 0 errno 4 time -1
+pselect stop 5 of 270 with -514 stop 10 of 270 with -514 end 0 errno 0 time 0
+pselect stop 5 of 270 with -514 stop 10 of 270 with -514 end 0 errno 4 time -1
+epoll stop 5 of 232 with -4 end 0 end 0 errno 4 time -1
+epoll stop 5 of 232 with -4 end 0 end 0 errno 4 time -1
+pause stop 19 stop 10 ends 4
+",
+    );
+}

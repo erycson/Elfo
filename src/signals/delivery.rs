@@ -231,12 +231,12 @@ fn one_step(ctx: &mut CONTEXT) {
 }
 
 /// Makes an exception's context continue in signal delivery, off the guest stack.
-/// `restart` applies when the syscall returned ERESTART (in `ctx.Rax`).
+/// `restart` applies when the syscall is one to do again (by `ctx.Rax`).
 pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     mark(false);
     step_over(ctx);
     ORIG.set(restart.map_or(-1, |(nr, _)| nr as i64));
-    RESTART.set(restart.filter(|_| ctx.Rax as i64 == -ERESTART));
+    RESTART.set(restart.and_then(|(nr, ip)| Some((sys::again(nr, ctx.Rax as i64)?, ip))));
     HIGH.set(high_of(ctx));
     keep(ctx);
     // The program steps through its own code, not through the loader's.
@@ -520,7 +520,7 @@ fn mount_pending(ctx: &mut CONTEXT) {
             super::forget_action(info.signal);
         }
         if let Some((nr, ip)) = restart.take() {
-            if flags & SA_RESTART != 0 {
+            if flags & SA_RESTART != 0 && ctx.Rax as i64 == -ERESTART {
                 (ctx.Rax, ctx.Rip) = (nr, ip);
             } else {
                 ctx.Rax = -EINTR as u64;

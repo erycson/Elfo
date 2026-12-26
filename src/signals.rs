@@ -5,7 +5,9 @@ pub mod clocks;
 pub mod delivery;
 
 use crate::ptrace::tracee as ptrace;
-use crate::sys::errno::{EAGAIN, EINTR, EINVAL, EPERM, ESRCH};
+use crate::sys::errno::{
+    EAGAIN, EINTR, EINVAL, EPERM, ERESTART_RESTARTBLOCK, ERESTARTNOHAND, ESRCH,
+};
 use crate::{limits, mem, process, threads, tree};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
@@ -124,6 +126,10 @@ thread_local! {
     static PREVIOUS: Cell<Option<u64>> = const { Cell::new(None) };
     /// Number of the last interrupted syscall, to restart it.
     static INTERRUPTED: Cell<u64> = const { Cell::new(0) };
+    /// When the wait that a signal cut last was to end, and the system call it was, for
+    /// `restart_syscall`; then whether that one is running.
+    static CUT: Cell<(Option<Instant>, u64, [u64; 6])> = const { Cell::new((None, 0, [0; 6])) };
+    static RESUMING: Cell<bool> = const { Cell::new(false) };
     /// The thread's wait timer (0 = not created yet).
     static CLOCK: Cell<usize> = const { Cell::new(0) };
 }
@@ -140,6 +146,53 @@ pub fn define_mask(m: u64) {
 
 pub fn mask_previous() -> Option<u64> {
     PREVIOUS.take()
+}
+
+/// What a wait cut by a signal answers. A handler is about to run, except that a tracer may drop the
+/// signal, or stopped the thread for something else: the wait goes on then.
+pub fn cut() -> i64 {
+    if ptrace::active() && ptrace::me() {
+        -ERESTARTNOHAND
+    } else {
+        -EINTR
+    }
+}
+
+/// The same for one that was to last until `end`, which it keeps.
+pub fn cut_until(end: Option<Instant>) -> i64 {
+    if ptrace::active() && ptrace::me() {
+        CUT.set((end, 0, [0; 6]));
+        -ERESTART_RESTARTBLOCK
+    } else {
+        -EINTR
+    }
+}
+
+/// The end of the wait that goes on, if this is one, instead of what its arguments say.
+pub fn resumes() -> Option<Instant> {
+    if RESUMING.take() { CUT.get().0 } else { None }
+}
+
+/// The system call `nr` answered as [`cut_until`] says.
+pub fn hold(nr: u64, a: [u64; 6]) {
+    CUT.set((CUT.get().0, nr, a));
+}
+
+/// restart_syscall: `run` does the system call that was cut.
+pub fn restart(run: impl FnOnce(u64, [u64; 6]) -> i64) -> i64 {
+    let (_, nr, a) = CUT.get();
+    if nr == 0 {
+        return -EINTR;
+    }
+    RESUMING.set(true);
+    let r = run(nr, a);
+    RESUMING.set(false);
+    if r == -ERESTART_RESTARTBLOCK {
+        hold(nr, a);
+    } else {
+        CUT.set((None, 0, [0; 6]));
+    }
+    r
 }
 
 pub fn interrupted(nr: u64) {
@@ -470,7 +523,7 @@ pub fn suspend(new: Option<u64>) -> i64 {
         // SAFETY: this thread's event.
         threads::run_blocking(|| unsafe { WaitForSingleObject(e, INFINITE) });
     }
-    -EINTR
+    cut()
 }
 
 /// rt_sigtimedwait(set, info, timeout): takes a pending signal from `set` without running a handler.
@@ -564,7 +617,7 @@ pub fn with_mask(new: u64, f: impl FnOnce() -> i64) -> i64 {
     // SAFETY: the guest's 8-byte sigset_t.
     define_mask(unsafe { mem::read(new, 8) });
     let r = f();
-    if r == -EINTR {
+    if matches!(-r, EINTR | ERESTARTNOHAND | ERESTART_RESTARTBLOCK) {
         PREVIOUS.set(Some(before));
     } else {
         define_mask(before);

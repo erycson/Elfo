@@ -1,6 +1,6 @@
 //! System information and control: statfs, sysinfo, CPUs, priority, waiting and identity.
 
-use super::errno::{EFAULT, EINTR, EINVAL, ENOENT, EPERM, ESRCH};
+use super::errno::{EFAULT, EINVAL, ENOENT, EPERM, ESRCH};
 use super::fs::guest_path;
 use crate::files::{self, ops};
 use crate::mem;
@@ -243,9 +243,9 @@ pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, rest: u64) -> i64 {
     if absolute {
         d = d.saturating_sub(now);
     }
-    let start = Instant::now();
+    let end = crate::signals::resumes().or_else(|| Instant::now().checked_add(d));
     loop {
-        let missing = d.saturating_sub(start.elapsed());
+        let missing = end.map_or(d, |e| e.saturating_duration_since(Instant::now()));
         if missing.is_zero() {
             return 0;
         }
@@ -257,7 +257,11 @@ pub fn clock_nanosleep(clock: u64, flags: u64, req: u64, rest: u64) -> i64 {
                     mem::write(rest + 8, 8, u64::from(missing.subsec_nanos()));
                 }
             }
-            return -EINTR;
+            return if absolute {
+                crate::signals::cut()
+            } else {
+                crate::signals::cut_until(end)
+            };
         }
         crate::signals::sleep(missing);
     }
