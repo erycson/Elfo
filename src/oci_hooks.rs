@@ -127,6 +127,17 @@ struct Host {
     done: HashSet<(usize, usize)>,
 }
 
+impl Host {
+    fn new(m: &Manifest, id: &str) -> Host {
+        Host {
+            hooks: m.hooks.clone(),
+            id: id.to_string(),
+            annotations: annotations(m),
+            done: HashSet::new(),
+        }
+    }
+}
+
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
 
 /// Keeps the hooks of the container about to start, in the process that stays outside it.
@@ -139,12 +150,7 @@ pub unsafe fn prepare_host(m: &Manifest, id: &str) {
     }
     // SAFETY: the caller's.
     unsafe { std::env::set_var(VAR_ID, id) };
-    *HOST.lock().expect("hooks mutex poisoned") = Some(Host {
-        hooks: m.hooks.clone(),
-        id: id.to_string(),
-        annotations: annotations(m),
-        done: HashSet::new(),
-    });
+    *HOST.lock().expect("hooks mutex poisoned") = Some(Host::new(m, id));
 }
 
 /// The file of a hook's `path`: a Unix path is under the Elfo folder, which stands for the root
@@ -400,9 +406,14 @@ pub fn prepare_guest(m: &Manifest, argv: &[String], envp: &[String], hostname: &
     if !notes.is_empty() {
         config["annotations"] = object(&notes);
     }
+    let id = std::env::var(VAR_ID).unwrap_or_default();
+    // Below a Job alone there is nobody to ask: this process has the files of the host.
+    HOST.lock()
+        .expect("hooks mutex poisoned")
+        .get_or_insert_with(|| Host::new(m, &id));
     *GUEST.lock().expect("hooks mutex poisoned") = Some(std::sync::Arc::new(Guest {
         hooks: m.hooks.clone(),
-        id: std::env::var(VAR_ID).unwrap_or_default(),
+        id,
         annotations: notes,
         config,
     }));
