@@ -44,6 +44,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const ERROR_ACCESS: i32 = 5;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const ERROR_INVALID: i32 = 87;
 
 const OP_OI: u8 = 1;
@@ -726,6 +727,17 @@ fn other_name(file: &File) -> Option<PathBuf> {
 
 /// The file of number `id` in the volume where `near` is, only to ask about it.
 pub fn open_by_id(near: &File, id: i64) -> Option<File> {
+    by_id(near, id)
+        .inspect_err(|e| crate::trace!("open by file id: {e}"))
+        .ok()
+}
+
+/// Whether no file of the volume where `near` is has the number `id`, for certain.
+pub fn gone_by_id(near: &File, id: u64) -> bool {
+    by_id(near, id as i64).is_err_and(|e| e.raw_os_error() == Some(ERROR_INVALID_PARAMETER))
+}
+
+fn by_id(near: &File, id: i64) -> io::Result<File> {
     let id = FILE_ID_DESCRIPTOR {
         dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
@@ -743,10 +755,10 @@ pub fn open_by_id(near: &File, id: i64) -> Option<File> {
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        crate::trace!("open by file id: {}", io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: the handle just opened, owned by the File from here.
-    (h != INVALID_HANDLE_VALUE).then(|| unsafe { File::from_raw_handle(h.cast()) })
+    Ok(unsafe { File::from_raw_handle(h.cast()) })
 }
 
 /// `GetFinalPathNameByHandleW`, as text. Some versions of Windows do not let an AppContainer ask

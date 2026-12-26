@@ -12,7 +12,9 @@
 //! fixed 32-byte records in an alternate stream of the folder itself (`<root>:elfo.perms`),
 //! which shows up in no listing and travels with the disk. It is read when the root is registered; each
 //! change appends a record (the last one wins). A volume without alternate streams (FAT, some
-//! network shares) keeps only the in-memory table.
+//! network shares) keeps only the in-memory table. A program that makes and deletes files all day
+//! leaves a record of each: once they add up, whoever registers the root while nobody writes to its
+//! log takes out those of files that are gone (see `tidy`).
 
 use crate::hostfs::Open as OpenOptions;
 use crate::ram::common;
@@ -21,14 +23,15 @@ use crate::sys::errno::{EACCES, EPERM};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, NTSTATUS, WAIT_OBJECT_0,
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION, GetLastError, HANDLE, NTSTATUS,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, WaitForSingleObject};
@@ -43,6 +46,8 @@ const TAKEN: u32 = 8;
 /// NTFS does).
 const DISK: u32 = 4;
 const MAGIC: u32 = 0xE1F0;
+/// Of the record that ends what `tidy` left: not one of a file, versions without it skip it.
+const TIDIED: u32 = 0xE1F1;
 const SIZE: usize = 32;
 /// Required to open a stream of a directory.
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -58,6 +63,12 @@ const NUMBER: u64 = 0xFFFF_FFFF_FFFF;
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Access right to wait on a thread.
 const SYNCHRONIZE: u32 = 0x0010_0000;
+/// Records added to a log before it is worth looking at which ones still count.
+const MANY: usize = 4096;
+/// Longest a start looks for files that are gone. The next one goes on from there.
+const LOOKING: Duration = Duration::from_millis(500);
+/// Threads that look for them.
+const LOOKERS: usize = 8;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -436,13 +447,20 @@ fn root_of<'a>(roots: &'a mut [Root], path: &Path) -> Option<&'a mut Root> {
         .max_by_key(|r| r.prefix.components().count())
 }
 
-fn open_log(stream: &Path) -> Option<File> {
-    OpenOptions::new()
-        .append(true)
-        .create(true)
-        .custom_flags(BACKUP_SEMANTICS)
-        .open(stream)
-        .ok()
+/// Opens a log, which for a moment may be only of who tidies it.
+fn open_log(stream: &Path, how: &mut OpenOptions) -> io::Result<File> {
+    let since = Instant::now();
+    loop {
+        match how.custom_flags(BACKUP_SEMANTICS).open(stream) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && since.elapsed() < PATIENCE =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            r => return r,
+        }
+    }
 }
 
 /// The records of a log that still count, in its order: the last one of each file. With
@@ -460,6 +478,101 @@ fn live(log: &[u8], numbered: bool) -> Vec<Reg> {
         .collect();
     all.reverse();
     all
+}
+
+/// How many records the last [`tidy`] left at the start of a log, and the one the next goes on
+/// from (0: it saw them all).
+fn tidied(log: &[u8]) -> (usize, usize) {
+    let all = log.as_chunks::<SIZE>().0;
+    let mark = |b: &[u8; SIZE]| b[28..] == (TIDIED << 16).to_le_bytes();
+    all.iter().rposition(mark).map_or((0, 0), |n| {
+        let next = u64::from_le_bytes(all[n][..8].try_into().expect("8 bytes"));
+        (n, next as usize)
+    })
+}
+
+/// Whether so much was added to a log since it was last tidied that doing it again pays, or that
+/// was left unfinished.
+fn untidy(log: &[u8]) -> bool {
+    let (kept, next) = tidied(log);
+    let added = log.len() / SIZE - kept;
+    next != 0 || added > MANY && added > kept / 2
+}
+
+/// Drops from `live`, from `next` on, the files that are no longer on the disk of `root`, for as
+/// long as [`LOOKING`]. Returns where the next time goes on from.
+fn drop_gone(root: &File, live: &mut Vec<Reg>, next: usize) -> usize {
+    use crate::hostfs::gone_by_id;
+    // Not every way to a disk opens files by their identity.
+    if !matches!(super::disk::read_stat(root), Ok((_, id)) if !gone_by_id(root, id)) {
+        return 0;
+    }
+    let first = if next < live.len() { next } else { 0 };
+    let until = Instant::now() + LOOKING;
+    const PIECE: usize = 256;
+    let pieces: Vec<&[Reg]> = live[first..].chunks(PIECE).collect();
+    let answers: Vec<OnceLock<Vec<bool>>> = pieces.iter().map(|_| OnceLock::new()).collect();
+    let turn = AtomicU64::new(0);
+    let work = || {
+        while Instant::now() < until {
+            let n = turn.fetch_add(1, SeqCst) as usize;
+            let Some(piece) = pieces.get(n) else {
+                return;
+            };
+            let _ = answers[n].set(piece.iter().map(|r| gone_by_id(root, r.id)).collect());
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|s| {
+        for _ in 1..threads.min(LOOKERS).min(pieces.len()) {
+            // Without it the others do its part.
+            let _ = std::thread::Builder::new().spawn_scoped(s, work);
+        }
+        work();
+    });
+    // Up to the first one there was no time for.
+    let gone: Vec<bool> = answers
+        .into_iter()
+        .map_while(OnceLock::into_inner)
+        .flatten()
+        .collect();
+    let seen = first + gone.len();
+    let all = seen == live.len();
+    let mut i = 0;
+    live.retain(|_| {
+        i += 1;
+        i <= first || !gone.get(i - 1 - first).is_some_and(|&g| g)
+    });
+    if all {
+        0
+    } else {
+        seen - gone.iter().filter(|&&g| g).count()
+    }
+}
+
+/// Leaves in the log, `log` when it was read, only `live`, unless somebody has it open. Each record
+/// goes to where it was or before, in the same order: ended in the middle, it still says the same.
+fn tidy(stream: &Path, log: &[u8], live: &[Reg], next: usize) -> io::Result<()> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(stream)?;
+    let mut now = Vec::new();
+    f.read_to_end(&mut now)?;
+    // Another container wrote or tidied: the next start does it.
+    if now != log {
+        return Ok(());
+    }
+    let mut new: Vec<u8> = live.iter().flat_map(Reg::encode).collect();
+    let mut mark = [0; SIZE];
+    mark[..8].copy_from_slice(&(next as u64).to_le_bytes());
+    mark[28..].copy_from_slice(&(TIDIED << 16).to_le_bytes());
+    new.extend(mark);
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&new)?;
+    f.set_len(new.len() as u64)
 }
 
 /// Which local disk `f` is on, if its file system numbers files as NTFS does; 0 otherwise.
@@ -530,32 +643,22 @@ pub fn register_root(dir: &Path) {
         });
     }
     let mut log = Vec::new();
-    if let Ok(mut f) = OpenOptions::new()
-        .read(true)
-        .custom_flags(BACKUP_SEMANTICS)
-        .open(&stream)
-    {
+    if let Ok(mut f) = open_log(&stream, OpenOptions::new().read(true)) {
         let _ = f.read_to_end(&mut log);
     }
-    let live = live(&log, crate::hostfs::own(dir) && disk != 0);
+    let mut live = live(&log, disk != 0);
+    if untidy(&log) {
+        let next = match &here {
+            Some(f) if disk != 0 => drop_gone(f, &mut live, tidied(&log).1),
+            _ => 0,
+        };
+        let _ = tidy(&stream, &log, &live, next);
+    }
     // The lock is of every container: they do not wait for the whole of a long log.
     for some in live.chunks(1024) {
         let _t = lock();
         for &r in some {
             put(r, disk, true);
-        }
-    }
-    // Too many stale records in the log: rewrite with only those that still count.
-    let read = log.len() / SIZE;
-    if read > 4096 && read > 4 * live.len() {
-        let new: Vec<u8> = live.iter().flat_map(Reg::encode).collect();
-        if let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .custom_flags(BACKUP_SEMANTICS)
-            .open(&stream)
-        {
-            let _ = f.write_all(&new);
         }
     }
 }
@@ -591,7 +694,9 @@ pub fn define(path: &Path, id: u64, mode: Option<u32>, uid: Option<u32>, gid: Op
     };
     let self_pid = std::process::id();
     if root.file.as_ref().is_none_or(|(p, _)| *p != self_pid) {
-        root.file = Some((self_pid, open_log(&root.stream)));
+        let mut how = OpenOptions::new();
+        let log = open_log(&root.stream, how.append(true).create(true));
+        root.file = Some((self_pid, log.ok()));
     }
     if let Some((_, Some(f))) = root.file.as_mut() {
         let _ = f.write_all(&reg.encode());
@@ -686,6 +791,52 @@ mod tests {
         assert!((0..N).all(|i| mode(id(i)) == Some(i as u32)));
         // In order, each one moved a megabyte or two of the others.
         assert!(took < Duration::from_secs(5), "{took:?}");
+    }
+
+    #[test]
+    fn a_log_is_tidied_when_nobody_writes_to_it() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("target/perm-tidy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let here = || open_folder(&dir);
+        let id = |name: &str| {
+            let f = File::create(dir.join(name)).expect("file");
+            super::super::disk::read_stat(&f).expect("identity").1
+        };
+        let (kept, gone) = (id("kept"), id("gone"));
+        std::fs::remove_file(dir.join("gone")).expect("delete");
+        let mut log = vec![reg(kept, 0o600), reg(gone, 0o600)];
+        // One file made again and again, and its last one.
+        log.extend((1..=MANY as u64).map(|t| reg((t & 0xFFF) << 48 | 0x7003_0000_0000, 1)));
+        let log = bytes(&log);
+        assert!(untidy(&log) && !untidy(&log[..MANY * SIZE]));
+        let stream = PathBuf::from(format!("{}{STREAM}", dir.display()));
+        std::fs::write(&stream, &log).expect("log");
+
+        let mut live = live(&log, true);
+        assert_eq!(live.len(), 3);
+        assert_eq!(drop_gone(&here(), &mut live, 0), 0);
+        assert_eq!(live, [reg(kept, 0o600)]);
+        // From the last one on: the others are not looked at.
+        let mut rest = [reg(gone, 1), reg(gone, 2)].to_vec();
+        assert_eq!(drop_gone(&here(), &mut rest, 1), 0);
+        assert_eq!(rest, [reg(gone, 1)]);
+
+        let writer = open_log(&stream, OpenOptions::new().append(true)).expect("writer");
+        assert!(tidy(&stream, &log, &live, 0).is_err());
+        assert_eq!(std::fs::read(&stream).expect("log"), log);
+        drop(writer);
+        tidy(&stream, &log, &live, 0).expect("nobody has it");
+        let now = std::fs::read(&stream).expect("log");
+        assert_eq!(now.len(), 2 * SIZE);
+        assert_eq!((super::live(&now, true), tidied(&now)), (live, (1, 0)));
+        assert!(!untidy(&now));
+        // One that was not finished goes on at the next start.
+        tidy(&stream, &now, &[reg(kept, 1), reg(gone, 1)], 1).expect("nobody has it");
+        let now = std::fs::read(&stream).expect("log");
+        assert!(untidy(&now) && tidied(&now) == (2, 1));
+        std::fs::remove_dir_all(&dir).expect("remove");
     }
 
     fn open_folder(dir: &Path) -> File {

@@ -169,6 +169,9 @@ All notable changes to this project are written here. The format follows
   as its own kernel has it, which may last minutes, and then the old file goes aside first.
 - A program that receives an `inotify` descriptor through a socket while it watches a volume itself no longer hangs now
   and then: two of its threads waited for each other.
+- What Elfo keeps of the modes and owners in a bind mount no longer grows with every file ever made there: a start that
+  finds nobody writing to it drops the files that are gone, also from the records of 0.2.4 and before. One of 22 MB, of
+  700,000 files, came down to 41 kB. Such a start may take half a second more for each folder.
 
 ## [0.2.4] - 2026-12-25
 

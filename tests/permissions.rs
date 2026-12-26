@@ -58,6 +58,62 @@ fn modes_persist_across_runs_without_ea() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A folder where files were made and deleted for months, as a version before the tidying left it.
+#[test]
+fn a_long_log_shrinks_at_the_next_start() {
+    const OLD: u64 = 700_000;
+    const RECORD: usize = 32;
+    let root = root_new("long");
+    run(&root, "create");
+    let expected = run(&root, "read");
+    let stream = format!("{}:elfo.perms", root.display());
+    let alive = std::fs::read(&stream).expect("the log");
+    let start = std::time::Instant::now();
+    assert_eq!(run(&root, "read"), expected);
+    let short = start.elapsed();
+
+    // Those of the files that live, spread among those of the deleted ones: many uses of the same
+    // 50,000 numbers, and some used once, which are in no other record.
+    let mut log = Vec::new();
+    let mut alive_ones = alive.chunks(RECORD);
+    for i in 0..OLD {
+        let (times, number) = if i % 70 == 0 {
+            (60_000, 0x4000_0000 + i)
+        } else {
+            (1 + i / 50_000, 0x2000_0000 + i * 7919 % 50_000)
+        };
+        let mut r = [0; RECORD];
+        r[..8].copy_from_slice(&(times << 48 | number).to_le_bytes());
+        r[16..20].copy_from_slice(&0o100_600_u32.to_le_bytes());
+        r[28..].copy_from_slice(&0xE1F0_0001_u32.to_le_bytes());
+        log.extend(r);
+        if i % 1000 == 0 {
+            log.extend(alive_ones.next().unwrap_or_default());
+        }
+    }
+    assert_eq!(alive_ones.next(), None);
+    std::fs::write(&stream, &log).expect("the long log");
+
+    // Each start looks for the deleted ones for a moment only.
+    for _ in 0..20 {
+        assert_eq!(run(&root, "read"), expected);
+        if std::fs::read(&stream).expect("the log").len() <= alive.len() + RECORD {
+            break;
+        }
+    }
+    let left = std::fs::read(&stream).expect("the log").len() / RECORD;
+    assert!(left <= alive.len() / RECORD + 1, "{left} records left");
+    let start = std::time::Instant::now();
+    assert_eq!(run(&root, "read"), expected);
+    let after = start.elapsed();
+    // Generous: other tests run meanwhile.
+    assert!(
+        after < short * 3 + std::time::Duration::from_secs(1),
+        "{after:?}, {short:?} before"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn child_sees_and_sets_tree_permissions() {
     let root = root_new("fork");
