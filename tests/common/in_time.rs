@@ -215,7 +215,7 @@ fn started(pid: u32) -> Option<u64> {
 }
 
 /// `root` and what it started, and what those did, each one after who started it.
-fn tree(root: u32) -> Vec<u32> {
+pub fn tree(root: u32) -> Vec<u32> {
     let mut all = Vec::new();
     // SAFETY: a structure of integers that carries its size; the handle is closed once.
     unsafe {

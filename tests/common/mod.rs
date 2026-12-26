@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 pub mod console;
 #[allow(dead_code)]
-mod in_time;
+pub mod in_time;
 #[allow(unused_imports)]
 pub use in_time::{InTime, bound_commit};
 

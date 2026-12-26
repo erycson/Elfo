@@ -70,10 +70,9 @@ fn files_that_are_not_open_take_nothing_in_a_fork() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
-/// A living process: its pid, that of its parent, its threads and its handles.
+/// A living process: its pid, its threads and its handles.
 struct Living {
     pid: u32,
-    parent: u32,
     threads: u32,
     handles: u32,
 }
@@ -90,7 +89,6 @@ fn tree(pid: u32) -> Vec<Living> {
         while more != 0 {
             all.push(Living {
                 pid: e.th32ProcessID,
-                parent: e.th32ParentProcessID,
                 threads: e.cntThreads,
                 handles: 0,
             });
@@ -98,13 +96,7 @@ fn tree(pid: u32) -> Vec<Living> {
         }
         CloseHandle(list);
     }
-    let mut mine = vec![pid];
-    while let Some(p) = all
-        .iter()
-        .find(|p| mine.contains(&p.parent) && !mine.contains(&p.pid))
-    {
-        mine.push(p.pid);
-    }
+    let mine = common::in_time::tree(pid);
     all.retain(|p| mine.contains(&p.pid));
     all.retain_mut(|p| {
         // SAFETY: the handle is closed here.
