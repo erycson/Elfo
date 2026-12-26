@@ -19,6 +19,8 @@ Commands: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `s
 
 Global flags that take a value: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Switches: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colors the service prefix of `up` and `logs`, `--compatibility` names containers with `_`, `--parallel` limits how many images are pulled at once and `--all-resources` includes unused networks and volumes (see [Containers](containers.md)). An unknown flag fails with `unknown flag: X`.
 
+`run` passes its input to the container (`--interactive=false` does not), gives it a terminal when the output goes to one (`-T` does not), and passes every signal on. With `--rm` the container goes away when it ends, also with `-d`.
+
 ## Finding files
 
 Without `-f`, Elfo searches the current folder and its parents for `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml`, plus an override file (`compose.override.*` or `docker-compose.override.*`).

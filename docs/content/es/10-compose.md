@@ -19,6 +19,8 @@ Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `s
 
 Opciones globales que reciben un valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Interruptores: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colorea el prefijo del servicio en `up` y `logs`, `--compatibility` nombra los contenedores con `_`, `--parallel` limita cuántas imágenes se descargan a la vez y `--all-resources` incluye las redes y volúmenes sin uso (véase [Contenedores](containers.md)). Una opción desconocida falla con `unknown flag: X`.
 
+`run` pasa su entrada al contenedor (con `--interactive=false`, no), le da un terminal cuando la salida va a uno (con `-T`, no) y reenvía todas las señales. Con `--rm` el contenedor desaparece cuando termina, también con `-d`.
+
 ## Búsqueda de archivos
 
 Sin `-f`, Elfo busca en la carpeta actual y en sus carpetas padre `compose.yaml`, `compose.yml`, `docker-compose.yaml` o `docker-compose.yml`, además de un archivo de anulación (`compose.override.*` o `docker-compose.override.*`).

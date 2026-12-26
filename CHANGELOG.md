@@ -53,6 +53,8 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `compose run` passes its input to the container (`--interactive=false` does not), gives it a terminal when the output
+  goes to one, and passes the signals on.
 - `attach` takes input, as in Docker: it passes the keys to a container created with `-i`, with the terminal in raw mode,
   and has `--no-stdin`, `--sig-proxy` and `--detach-keys`. The API has the same, for several clients at once, with
   standard error apart, `StdinOnce` and the websocket (`/containers/{id}/attach/ws`).
@@ -82,6 +84,7 @@ All notable changes to this project are written here. The format follows
   and macvlan and ipvlan.
 - A container that joined the network of another and was left without it lets go of the published ports it listened
   on, so the other serves them when started again.
+- `compose run -d --rm` removes the container when it ends.
 - A start that logs to a server connects to it once. It connected first only to see whether the server was there.
 - A `poststart` hook runs to its end when the program of the container is over before it. It was killed, and the start
   was said to have failed.

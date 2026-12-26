@@ -2897,6 +2897,19 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         ));
     }
     let detach = has(&flags, &["-d", "--detach"]);
+    let input = engine::is_on(&flags, "-i", engine::is_on(&flags, "--interactive", true));
+    let given = |names: &[&str]| flags.iter().rfind(|(k, _)| names.contains(&k.as_str()));
+    let tty = match (given(&["-t", "--tty"]), given(&["-T", "--no-tty"])) {
+        (Some(_), Some(_)) => {
+            return Err("--tty and --no-TTY can't be used together".to_string());
+        }
+        (Some((k, _)), _) => engine::is_on(&flags, k, true),
+        (_, Some((k, _))) => !engine::is_on(&flags, k, true),
+        (None, None) => crate::tty::stdout_is_console(),
+    };
+    if tty && input && !crate::tty::stdin_is_console() {
+        return Err("the input device is not a TTY".to_string());
+    }
     let deps: Vec<String> = if has(&flags, &["--no-deps"]) {
         Vec::new()
     } else {
@@ -2976,6 +2989,8 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
                 Value::List(cmd.iter().map(|x| text(x)).collect()),
             );
         }
+        set(s, "tty", text(if tty { "true" } else { "false" }));
+        set(s, "stdin_open", text(if input { "true" } else { "false" }));
         if let Some(u) = val(&flags, &["-u", "--user"]) {
             set(s, "user", text(u));
         }
@@ -3075,19 +3090,19 @@ fn run(ctx: &Ctx, args: &[String]) -> Result<i32, String> {
         }
         c::set_spec(&name, "networks", &v.to_string());
     }
-    let rm_after = has(&flags, &["--rm"]);
-    let child = c::start(&name, true)?;
-    children.insert(name.clone(), child);
-    wait_registered(&name);
-    if detach {
-        println!("{name}");
-        return Ok(0);
+    if input {
+        c::set_spec(&name, "stdin", "1");
+        c::set_spec(&name, "stdin_once", "1");
     }
-    let code = engine::follow_until_exit(&name);
-    if rm_after {
-        c::remove(&name);
+    if has(&flags, &["--rm"]) {
+        c::set_spec(&name, "rm", "1");
     }
-    Ok(code)
+    if !detach {
+        return engine::start_with_client(&name, tty, input);
+    }
+    c::start(&name, true)?;
+    println!("{name}");
+    Ok(0)
 }
 
 fn port(ctx: &Ctx, args: &[String]) -> Result<i32, String> {

@@ -19,6 +19,8 @@ Comandos: `up`, `down`, `ps`, `logs`, `exec`, `run`, `config`, `ls`, `start`, `s
 
 Flags globais que recebem um valor: `-f/--file`, `-p/--project-name`, `--env-file`, `--profile`, `--project-directory`, `--ansi`, `--progress`, `--parallel`. Chaves sem valor: `--dry-run`, `--compatibility`, `--all-resources`, `--verbose`, `--no-ansi`. `--ansi` colore o prefixo do serviço em `up` e `logs`, `--compatibility` nomeia os contêineres com `_`, `--parallel` limita quantas imagens são baixadas de uma vez e `--all-resources` inclui redes e volumes sem uso (veja [Contêineres](containers.md)). Uma flag desconhecida falha com `unknown flag: X`.
 
+O `run` passa a sua entrada ao contêiner (com `--interactive=false`, não), dá a ele um terminal quando a saída vai para um (com `-T`, não) e repassa todos os sinais. Com `--rm` o contêiner some quando termina, também com `-d`.
+
 ## Localização de arquivos
 
 Sem `-f`, o Elfo procura na pasta atual e em seus pais por `compose.yaml`, `compose.yml`, `docker-compose.yaml` ou `docker-compose.yml`, além de um arquivo de override (`compose.override.*` ou `docker-compose.override.*`).

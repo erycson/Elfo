@@ -223,6 +223,38 @@ fn networks_depends_on_run_and_wait() {
         "exit 3",
     ]);
     assert_eq!(o.status.code(), Some(3), "{}", describe(&o));
+    // Its input is that of the command, and `--rm` leaves nothing behind.
+    let piped = |args: &[&str]| {
+        let script = "read a; echo got=$a; echo err >&2; exit 4";
+        let mut child = Command::new(env!("CARGO_BIN_EXE_elfo"))
+            .args([
+                "compose",
+                "-f",
+                &f,
+                "run",
+                "--rm",
+                "--no-deps",
+                "--name",
+                "one",
+            ])
+            .args(args)
+            .args(["job", "sh", "-c", script])
+            .env("ELFO_HOME", &e.home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_in_time()
+            .expect("compose run");
+        std::io::Write::write_all(&mut child.stdin.take().expect("stdin"), b"piped\n")
+            .expect("write to stdin");
+        let o = child.wait_with_output().expect("compose run");
+        assert!(text(&o.stderr).ends_with("err\n"), "{}", describe(&o));
+        assert!(!e.home.join("containers").join("one").exists());
+        (o.status.code(), text(&o.stdout))
+    };
+    assert_eq!(piped(&[]), (Some(4), "got=piped\n".to_string()));
+    let without = piped(&["--interactive=false"]);
+    assert_eq!(without, (Some(4), "got=\n".to_string()));
     // wait for a service that finishes.
     e.ok(&["-f", &f, "up", "-d", "--no-deps", "job"]);
     let deadline = Instant::now() + Duration::from_secs(30);

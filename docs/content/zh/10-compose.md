@@ -19,6 +19,8 @@ elfo compose [-f FILE]... [-p NAME] [--env-file F] [--profile P] [--project-dire
 
 带值的全局标志：`-f/--file`、`-p/--project-name`、`--env-file`、`--profile`、`--project-directory`、`--ansi`、`--progress`、`--parallel`。开关：`--dry-run`、`--compatibility`、`--all-resources`、`--verbose`、`--no-ansi`。`--ansi` 为 `up` 和 `logs` 的服务前缀着色，`--compatibility` 用 `_` 命名容器，`--parallel` 限制同时拉取的镜像数量，`--all-resources` 包含未使用的网络和卷（见[容器](containers.md)）。未知标志会以 `unknown flag: X` 失败。
 
+`run` 把自己的输入传给容器（使用 `--interactive=false` 时不传），输出到终端时为容器分配终端（使用 `-T` 时不分配），并转发所有信号。使用 `--rm` 时，容器结束后会被删除，与 `-d` 一起使用时也是如此。
+
 ## 查找文件
 
 没有 `-f` 时，Elfo 会在当前文件夹及其父文件夹中搜索 `compose.yaml`、`compose.yml`、`docker-compose.yaml` 或 `docker-compose.yml`，以及覆盖文件（`compose.override.*` 或 `docker-compose.override.*`）。

@@ -388,6 +388,19 @@ pub fn run_attached(args: &[String]) -> i32 {
     })
 }
 
+/// Starts the container `name` with this client attached and sends every signal on, as
+/// `compose run` does. Returns the status it ended with, or 0 if the keys detached the client.
+pub fn start_with_client(name: &str, tty: bool, input: bool) -> Result<i32, String> {
+    let session = Session {
+        name: name.to_string(),
+        tty,
+        input,
+        proxy: true,
+        keys: detach_keys("")?,
+    };
+    session.start()
+}
+
 /// Whether `run`'s arguments are Docker's: options before the image, or an image by name, as in
 /// `run alpine sh`. A file given in place of the image, or followed by `-f`, is Elfo's own form.
 pub fn docker_style(args: &[String]) -> bool {
@@ -405,7 +418,7 @@ pub fn detach_requested(args: &[String]) -> bool {
 // ---- start / stop / ... --------------------------------------------------------------------
 
 /// A flag that `--flag` turns on and `--flag=false` off.
-fn is_on(flags: &Flags, name: &str, default: bool) -> bool {
+pub fn is_on(flags: &Flags, name: &str, default: bool) -> bool {
     (flags.iter().rfind(|(k, _)| k == name)).map_or(default, |(_, v)| {
         !matches!(v.as_deref(), Some("false" | "0"))
     })
@@ -780,39 +793,6 @@ fn attach_output(name: &str, proxy: bool, mut attached: Attached) -> i32 {
             return 130;
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-pub fn follow_until_exit(name: &str) -> i32 {
-    follow(name, true)
-}
-
-/// Prints the container's output until it ends. Ctrl+C goes to the container as SIGINT while
-/// `proxy` is on (Docker's `--sig-proxy`, the default); without it, the follower lets go and
-/// leaves the container running, with status 130.
-pub fn follow(name: &str, proxy: bool) -> i32 {
-    catch_ctrl_c();
-    let mut off = 0u64;
-    loop {
-        print_log(name, &mut off, false, Window::default());
-        if proxy
-            && interrupted()
-            && let Some(pid) = c::running(name)
-        {
-            INTERRUPTED.store(false, SeqCst);
-            status::signal_id(pid, 2);
-        }
-        if !proxy && interrupted() {
-            return 130;
-        }
-        if c::running(name).is_none() {
-            print_log(name, &mut off, false, Window::default());
-            return c::read(name)
-                .get("exit")
-                .and_then(|e| e.parse().ok())
-                .unwrap_or(0);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
