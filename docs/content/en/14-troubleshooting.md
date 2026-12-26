@@ -84,6 +84,8 @@ Whether a folder is left out of the scan, or the volumes are kept on a Dev Drive
 
 A guest that touches memory past the end of a mapped file or outside any mapping receives `SIGBUS` or `SIGSEGV`, as on Linux; without a handler it dies with exit code 135 or 139. Run with `LOADER_TRACE` to find the access. In a container with a memory limit, a process that dies with 137 was killed by the OOM killer.
 
+A program that is told there is no memory (`ENOMEM`, or `EAGAIN` for a new thread) with no limit of its own is at the limit of a Windows Job around Elfo or of the page file of the machine.
+
 ## A container with a memory limit dies with 137 while writing files
 
 The files a container writes in its own root do not count against `--memory`, as page cache does not on Linux: they take RAM and page file of Windows, so a container can write files larger than its limit for as long as Windows has room. What does count, as on Linux, is what is in a `tmpfs` mount, in `/dev/shm` or in a memfd, along with shared anonymous memory: a process that writes more there than fits in the limit is killed with exit code 137. A program that writes large temporary files to one of those needs a higher limit, or its files in the container's root or in a volume.

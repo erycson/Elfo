@@ -77,6 +77,11 @@ pub fn install() {
     });
 }
 
+/// Does this process run a program?
+pub fn installed() -> bool {
+    INSTALL.is_completed()
+}
+
 thread_local! {
     static TOLERATE_INVALID_HANDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

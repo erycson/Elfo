@@ -84,6 +84,8 @@ Deixar uma pasta fora da verificação, ou manter os volumes em um Dev Drive, é
 
 Um convidado que acessa memória além do fim de um arquivo mapeado ou fora de qualquer mapeamento recebe `SIGBUS` ou `SIGSEGV`, como no Linux; sem handler, morre com código de saída 135 ou 139. Execute com `LOADER_TRACE` para encontrar o acesso. Em um contêiner com limite de memória, um processo que morre com 137 foi morto pelo OOM killer.
 
+Um programa que recebe a resposta de que não há memória (`ENOMEM`, ou `EAGAIN` para uma thread nova) sem ter limite próprio está no limite de um Job do Windows em volta do Elfo ou no do arquivo de paginação da máquina.
+
 ## Um contêiner com limite de memória morre com 137 ao gravar arquivos
 
 Os arquivos que um contêiner grava na própria raiz não contam no `--memory`, como o cache de páginas não conta no Linux: eles ocupam RAM e arquivo de paginação do Windows, então um contêiner pode gravar arquivos maiores que o limite enquanto o Windows tiver espaço. O que conta, como no Linux, é o conteúdo de um `tmpfs`, de `/dev/shm` ou de um memfd, além da memória anônima compartilhada: um processo que grava ali mais do que cabe no limite é morto com código de saída 137. Um programa que grava arquivos temporários grandes em um desses lugares precisa de um limite maior, ou dos arquivos na raiz do contêiner ou em um volume.

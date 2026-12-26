@@ -16,9 +16,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     GetProcessId, GetProcessTimes, OpenProcess, PROCESS_ALL_ACCESS,
@@ -40,6 +40,9 @@ pub trait InTime {
     fn output_in_time(&mut self) -> io::Result<Output>;
     /// Like `output_in_time`, for what takes all the memory it can: see [`bound_commit`].
     fn output_within(&mut self, bytes: usize) -> io::Result<Output>;
+    /// Like `output_within`, with `bytes` for all its processes together: a machine that has no
+    /// more, or the limit of a service.
+    fn output_sharing(&mut self, bytes: usize) -> io::Result<Output>;
     /// Like `status`, the same way.
     fn status_in_time(&mut self) -> io::Result<ExitStatus>;
     /// Like `spawn`; past the deadline the program ends, and whoever waits for it or for its
@@ -49,11 +52,15 @@ pub trait InTime {
 
 impl InTime for Command {
     fn output_in_time(&mut self) -> io::Result<Output> {
-        output(self, None)
+        output(self, |_| ())
     }
 
     fn output_within(&mut self, bytes: usize) -> io::Result<Output> {
-        output(self, Some(bytes))
+        output(self, |child| bound_commit(child, bytes))
+    }
+
+    fn output_sharing(&mut self, bytes: usize) -> io::Result<Output> {
+        output(self, |child| bound(child, None, Some(bytes)))
     }
 
     fn status_in_time(&mut self) -> io::Result<ExitStatus> {
@@ -91,11 +98,21 @@ impl InTime for Command {
 /// Puts `child` under a Job that lets it, and each process that it starts, commit `bytes`, instead
 /// of all that the machine has. The Job is gone with the last of them.
 pub fn bound_commit(child: &Child, bytes: usize) {
+    bound(child, Some(bytes), None);
+}
+
+fn bound(child: &Child, each: Option<usize>, all: Option<usize>) {
     // SAFETY: plain data of the size passed and valid handles.
     unsafe {
         let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        l.ProcessMemoryLimit = bytes;
+        if let Some(bytes) = each {
+            l.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            l.ProcessMemoryLimit = bytes;
+        }
+        if let Some(bytes) = all {
+            l.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            l.JobMemoryLimit = bytes;
+        }
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         let size = size_of_val(&l) as u32;
         let info = (&raw const l).cast();
@@ -105,16 +122,14 @@ pub fn bound_commit(child: &Child, bytes: usize) {
     }
 }
 
-fn output(command: &mut Command, bytes: Option<usize>) -> io::Result<Output> {
+fn output(command: &mut Command, started: impl FnOnce(&Child)) -> io::Result<Output> {
     // As `output` does when it is not told of an input; here there is never one.
     command.stdin(Stdio::null());
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    if let Some(bytes) = bytes {
-        bound_commit(&child, bytes);
-    }
+    started(&child);
     let end = Instant::now() + deadline();
     let out = collect(child.stdout.take().expect("piped"));
     let err = collect(child.stderr.take().expect("piped"));

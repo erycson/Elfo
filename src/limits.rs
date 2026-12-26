@@ -589,6 +589,13 @@ pub fn reach_oom_killer() -> bool {
     true
 }
 
+/// `--oom-kill-disable`. Asked where the lock may be this very thread's: then it is not known.
+pub fn waits_for_memory() -> bool {
+    (RT.try_lock().ok())
+        .and_then(|r| Some(r.as_ref()?.kv.get("oom_kill_disable")? == "true"))
+        .unwrap_or(false)
+}
+
 fn publish_oom_score_adj(real: u32) {
     if std::env::var_os(crate::status::VAR_CTL).is_some()
         && let Some(v) = crate::tree::oom_score_adj(real)

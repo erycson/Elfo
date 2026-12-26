@@ -54,6 +54,12 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- Programs no longer die where Windows gives no more memory: inside a Job with a limit of commit (a service, a
+  build agent) or on a machine short of it. Only the innermost Job was looked at, and the stacks of
+  threads took all their size at once, so that a program with a thousand threads left nothing for the loader, which
+  ended with a stack overflow or an abort. Now the limit around the container applies as the one of a parent cgroup: the
+  stacks take what is touched, a refusal is `ENOMEM` or `EAGAIN`, or the OOM killer makes room, and the loader keeps a
+  reserve for itself.
 - A thread that a program may not make (`EAGAIN` for the limit of processes of its user) no longer takes a
   place among the threads and the `--pids-limit` of the container for good.
 - `stats` and the stats of the API count the `PIDS` of a container in the sandbox, the default: they

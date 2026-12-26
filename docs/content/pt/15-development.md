@@ -58,6 +58,7 @@ Uma linha por módulo em `src\`.
 | `fsemu` | Emulação de instruções com prefixo `fs` |
 | `futex` | Filas de espera de futex |
 | `health` | Health checks, políticas de reinício e supervisor |
+| `heap` | Memória do próprio loader, com uma reserva para quando o Windows não dá mais |
 | `hostfs` | Acesso ao disco do host e broker de arquivos |
 | `acl` | As permissões que deixam o convidado abrir os próprios volumes |
 | `image` | Leitura, build e execução de imagens OCI |

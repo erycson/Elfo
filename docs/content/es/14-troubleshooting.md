@@ -84,6 +84,8 @@ Dejar una carpeta fuera del análisis, o tener los volúmenes en un Dev Drive, e
 
 Un invitado que accede a memoria más allá del final de un archivo mapeado o fuera de cualquier mapeo recibe `SIGBUS` o `SIGSEGV`, como en Linux; sin manejador, muere con código de salida 135 o 139. Ejecuta con `LOADER_TRACE` para encontrar el acceso. En un contenedor con límite de memoria, un proceso que muere con 137 fue terminado por el OOM killer.
 
+Un programa al que se le responde que no hay memoria (`ENOMEM`, o `EAGAIN` para un hilo nuevo) sin tener un límite propio está en el límite de un Job de Windows que rodea a Elfo o en el del archivo de paginación de la máquina.
+
 ## Un contenedor con límite de memoria muere con 137 al escribir archivos
 
 Los archivos que un contenedor escribe en su propia raíz no cuentan para `--memory`, como no cuenta la caché de páginas en Linux: ocupan RAM y archivo de paginación de Windows, así que un contenedor puede escribir archivos mayores que su límite mientras Windows tenga espacio. Lo que sí cuenta, como en Linux, es el contenido de un `tmpfs`, de `/dev/shm` o de un memfd, además de la memoria anónima compartida: un proceso que escribe ahí más de lo que cabe en el límite es terminado con código de salida 137. Un programa que escribe archivos temporales grandes en uno de esos lugares necesita un límite mayor, o sus archivos en la raíz del contenedor o en un volumen.

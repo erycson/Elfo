@@ -1354,12 +1354,13 @@ fn decode(code: u32) -> (u32, u32) {
         return (code & 0x7f, 0);
     }
     match code {
-        0xC000_013A => (2, 0),  // Ctrl+C: SIGINT
-        0xC000_001D => (4, 0),  // illegal instruction: SIGILL
-        0x8000_0003 => (5, 0),  // breakpoint: SIGTRAP
-        0xC000_0409 => (6, 0),  // abort: SIGABRT
-        0xC000_0094 => (8, 0),  // division by zero: SIGFPE
-        0xC000_0005 => (11, 0), // access violation: SIGSEGV
+        0xC000_013A => (2, 0), // Ctrl+C: SIGINT
+        0xC000_001D => (4, 0), // illegal instruction: SIGILL
+        0x8000_0003 => (5, 0), // breakpoint: SIGTRAP
+        0xC000_0409 => (6, 0), // abort: SIGABRT
+        0xC000_0094 => (8, 0), // division by zero: SIGFPE
+        // Access violation, or a stack that could not grow: SIGSEGV.
+        0xC000_0005 | 0xC000_00FD => (11, 0),
         c if c >= 0xC000_0000 => (9, 0),
         c => (0, c & 0xff),
     }

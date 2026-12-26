@@ -58,6 +58,7 @@ One line per module in `src\`.
 | `fsemu` | Emulation of `fs`-prefixed instructions |
 | `futex` | Futex wait queues |
 | `health` | Health checks, restart policies and supervisor |
+| `heap` | Memory of the loader itself, with a reserve for when Windows gives no more |
 | `hostfs` | Host disk access and the file broker |
 | `acl` | The permissions that let the guest open its volumes itself |
 | `image` | OCI image read, build and run |

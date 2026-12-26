@@ -1939,15 +1939,22 @@ pub fn show_patched(
     })
 }
 
+/// Commits a reserved range with the protection `win`. Failure has no effect.
+fn commit(a: u64, n: u64, win: u32) -> Result<(), i64> {
+    // SAFETY: a range inside a reservation of the guest; VirtualAlloc fails if it is not valid.
+    let ok = || unsafe { !VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, win).is_null() };
+    if ok() {
+        return Ok(());
+    }
+    // `room` takes what is left for an instant, to see how much it is: here or in a neighbour.
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    if ok() { Ok(()) } else { Err(-ENOMEM) }
+}
+
 /// RW commit of `addr..addr+len`, which must be inside private reservations.
 pub fn commit_rw(addr: u64, len: u64) -> Result<(), String> {
     // The range may join more than one reservation, and VirtualAlloc does not cross the seam.
-    section::regions(addr, len, |a, n, _| {
-        // SAFETY: reserved range; VirtualAlloc fails with no effect if it is not valid.
-        let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, PAGE_READWRITE) };
-        if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
-    })
-    .map_err(|_| {
+    section::regions(addr, len, |a, n, _| commit(a, n, PAGE_READWRITE)).map_err(|_| {
         format!(
             "commit failed at 0x{addr:x}: {}",
             std::io::Error::last_os_error()
@@ -2796,17 +2803,12 @@ fn open_closed(st: &mut State, k: u64, end: u64, prot: u64) -> Result<(), i64> {
     }
     let code = prot & PROT_EXEC != 0 && !rwx(prot);
     let win = if code { PAGE_NOACCESS } else { win_anon(prot) };
-    let open = |a: u64, n: u64| {
-        // SAFETY: reserved range of the guest arena; failure has no effect.
-        let p = unsafe { VirtualAlloc(a as *const c_void, n as usize, MEM_COMMIT, win) };
-        if p.is_null() { Err(-ENOMEM) } else { Ok(()) }
-    };
     // The range may join more than one reservation, and one call does not cross the seam.
     if spares(prot, end - k) {
         return reserve(st);
     }
-    if open(k, end - k).is_err()
-        && let Err(e) = section::regions(k, end - k, |a, n, _| open(a, n))
+    if commit(k, end - k, win).is_err()
+        && let Err(e) = section::regions(k, end - k, |a, n, _| commit(a, n, win))
     {
         return if may_wait(prot, end - k) {
             reserve(st)

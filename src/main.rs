@@ -36,6 +36,7 @@ mod futex;
 mod gpu;
 mod gui;
 mod health;
+mod heap;
 mod help;
 mod hostfs;
 mod hostinfo;

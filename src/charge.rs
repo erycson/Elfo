@@ -429,10 +429,9 @@ pub fn starved(again: impl Fn() -> bool) -> bool {
     if !crate::limits::reach_oom_killer() {
         return false;
     }
-    let waits = crate::limits::get("oom_kill_disable").is_some_and(|v| v == "true");
     let wake = WAKE.load(SeqCst) as HANDLE;
     let ack = ACCOUNT.ack.load(SeqCst) as HANDLE;
-    while waits || Instant::now() < until {
+    while Instant::now() < until || crate::limits::waits_for_memory() {
         ACCOUNT.refused.fetch_add(1, SeqCst);
         // The answer comes after the kill; 200 ms if it is lost.
         let timeout = -2_000_000i64;
