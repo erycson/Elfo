@@ -173,7 +173,7 @@ struct Other {
     zombie: bool,
 }
 
-const OTHER_FILES: [&str; 20] = [
+const OTHER_FILES: [&str; 21] = [
     "auxv",
     "cgroup",
     "cmdline",
@@ -188,6 +188,7 @@ const OTHER_FILES: [&str; 20] = [
     "oom_adj",
     "oom_score",
     "oom_score_adj",
+    "personality",
     "sched",
     "smaps",
     "smaps_rollup",
@@ -284,7 +285,7 @@ pub fn permission(guest: &str) -> Option<(u32, u32, u32)> {
         [] | ["task" | "fdinfo"] | ["net", ..] => (true, OPEN),
         ["fd"] => (true, 0o500),
         ["ns"] => (true, 0o511),
-        ["auxv" | "environ" | "io"] => (false, 0o400),
+        ["auxv" | "environ" | "io" | "personality"] => (false, 0o400),
         ["mem"] => (false, 0o600),
         ["comm" | "oom_adj" | "oom_score_adj" | "sched"] => (false, 0o644),
         _ => (false, 0o444),
@@ -333,7 +334,7 @@ pub fn open_denied(guest: &str) -> bool {
     match p.as_slice() {
         [
             pid,
-            "auxv" | "environ" | "io" | "maps" | "mem" | "smaps" | "smaps_rollup",
+            "auxv" | "environ" | "io" | "maps" | "mem" | "personality" | "smaps" | "smaps_rollup",
         ]
         | [pid, "fdinfo", _]
             if other(pid).is_some_and(|o| !may_inspect(&o)) =>
@@ -866,6 +867,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "oom_adj",
         "oom_score",
         "oom_score_adj",
+        "personality",
         "root",
         "sched",
         "smaps",
@@ -967,6 +969,7 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
         ["auxv"] => Entry::File(AUXV.lock().expect("auxv").clone()),
         ["cgroup"] => Entry::File(CGROUP_OF_PROCESS.into()),
         ["io"] => Entry::File(crate::iocount::text().into_bytes()),
+        ["personality"] => Entry::File(crate::sys::proc::personality_text().into_bytes()),
         ["net", rest @ ..] => return net(rest),
         ["ns"] => Entry::Dir(
             procns::NAMES

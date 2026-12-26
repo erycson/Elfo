@@ -44,16 +44,20 @@ pub fn release() {
 const GUARD: usize = 64 << 10;
 
 /// Reserves the stack. Returns the base address and the slice covering it (valid until `release`).
-pub fn alloc() -> Result<(u64, &'static mut [u8]), String> {
+/// `fixed`: at the same address in every run, if it is free.
+pub fn alloc(fixed: bool) -> Result<(u64, &'static mut [u8]), String> {
     // SAFETY: asks the system for a new region, with no overlap with anything existing, and
     // commits a part of it.
     let (whole, p) = unsafe {
-        let whole = VirtualAlloc(
-            ptr::null(),
-            STACK_SIZE + 2 * GUARD,
-            MEM_RESERVE,
-            PAGE_NOACCESS,
-        );
+        const WHOLE: usize = STACK_SIZE + 2 * GUARD;
+        let reserve = |at| VirtualAlloc(at, WHOLE, MEM_RESERVE, PAGE_NOACCESS);
+        let mut whole = ptr::null_mut();
+        if fixed {
+            whole = reserve(crate::mm::below_the_fixed(WHOLE));
+        }
+        if whole.is_null() {
+            whole = reserve(ptr::null());
+        }
         let at = whole.wrapping_byte_add(GUARD);
         let p = match whole.is_null() {
             true => whole,
@@ -224,7 +228,7 @@ mod tests {
             VirtualQuery(at as *const _, &mut info, size_of_val(&info));
             info.State
         };
-        let (base, region) = alloc().unwrap();
+        let (base, region) = alloc(false).unwrap();
         let end = base + region.len() as u64;
         assert_eq!([base, end - 1].map(state), [MEM_COMMIT; 2]);
         let around = [base - GUARD as u64, base - 1, end, end + GUARD as u64 - 1];

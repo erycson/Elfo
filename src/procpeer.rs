@@ -36,6 +36,7 @@ pub fn asked(rest: &[&str]) -> bool {
                 | "limits"
                 | "maps"
                 | "ns"
+                | "personality"
                 | "smaps"
                 | "smaps_rollup"
                 | "stat"

@@ -128,6 +128,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 - `/proc/self` 和 `/proc/<pid>`：`auxv`、`cgroup`、`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`fdinfo/`、`io`、`limits`、`maps`、`mountinfo`、`ns/`、`oom_score`、`root`、`smaps`、`smaps_rollup`、`stat`、`statm`、`status`、`task/`
 - `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`、`/proc/version`
 - 进程和每个线程的名称（`prctl(PR_SET_NAME)`、`pthread_setname_np`）显示在 `comm`、`Name` 和 `stat` 中，其他进程也能看到。同一进程的线程可以写彼此的 `task/<tid>/comm`；`execve` 使用新程序的名称
+- `personality(2)` 按线程保存，并由其子进程和新程序继承；可在 `/proc/<pid>/personality` 中看到。设置 `ADDR_NO_RANDOMIZE`（调试器会这样做）后，下一次 `execve` 会让程序、堆、映射和栈在每次运行时都位于相同的地址；否则由 Windows 选择。`PER_LINUX32` 和 `UNAME26` 会改变 `uname` 的结果，`STICKY_TIMEOUTS` 和 `READ_IMPLIES_EXEC` 与 Linux 行为一致，其余标志仅被保存
 - 在 `task/<tid>` 中，`Pid` 和 `stat` 的第 1 个字段是线程号，`Tgid` 是所属进程。非首线程的 `/proc/<tid>` 可以打开，但 `/proc` 不列出它
 - 由 `exec` 启动的进程，其父进程在容器之外：`PPid` 和 `getppid()` 为 0，与 Docker 一致
 - `status` 包含 `FDSize`（描述符表的容量）、`SigQ`（该用户排队的信号数 / `RLIMIT_SIGPENDING`）、`VmPin`（0：没有任何东西固定内存）、`VmLck`（`mlock`、`mlock2`、`MAP_LOCKED` 和 `mlockall` 锁定的内存，受 `RLIMIT_MEMLOCK` 限制，错误与 Linux 相同；它们不会让任何内容常驻 RAM）和 `VmPTE`（Linux 为已映射页面会使用的页表）。`/proc/thread-self` 指向调用线程的目录

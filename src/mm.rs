@@ -265,7 +265,17 @@ struct Vma {
     locked: bool,
 }
 
+/// Where the arena goes for a program that asked for no random addresses (`ADDR_NO_RANDOMIZE`):
+/// where Linux puts its image, which is also far from everything that Windows places.
+const FIXED_ARENA: u64 = 0x5555_5555_0000;
+/// The bytes below it are the stack's (see [`below_the_fixed`]).
+pub fn below_the_fixed(len: usize) -> *const c_void {
+    (FIXED_ARENA - len as u64) as *const c_void
+}
+
 struct State {
+    /// The start of the arena that Windows chose the place of.
+    home: u64,
     heap_base: u64,
     brk: u64,
     heap_committed: u64,
@@ -1724,6 +1734,7 @@ pub fn init() -> Result<(), String> {
     let base = section::reserve_placeholder(None, ARENA_SIZE)
         .map_err(|e| format!("could not reserve the arena (errno {e})"))?;
     let mut st = State {
+        home: base,
         heap_base: base,
         brk: base,
         heap_committed: base,
@@ -1754,8 +1765,10 @@ pub fn init() -> Result<(), String> {
 }
 
 /// execve: undoes all of the program's mappings and leaves a new heap. The images named in
-/// `keep` that are still as they were loaded stay where they are; returns their names.
-pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
+/// `keep` that are still as they were loaded stay where they are; returns their names. `fixed`: the
+/// new program finds everything where any other run of it does.
+pub fn reset(keep: &[u64], fixed: bool) -> Result<Vec<u64>, String> {
+    let keep = if fixed { &[] } else { keep };
     state(|st| {
         if crate::trace::enabled() {
             tell_arrivals(st);
@@ -1789,6 +1802,8 @@ pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
         st.copied.clear();
         st.spare.clear();
         arrive::forget();
+        let there = fixed && ensure_managed(st, FIXED_ARENA, FIXED_ARENA + ARENA_SIZE).is_ok();
+        st.heap_base = if there { FIXED_ARENA } else { st.home };
         let base = st.heap_base;
         allocate_anon(st, base, HEAP_RESERVE)
             .map_err(|e| format!("could not reserve the heap (errno {e})"))?;

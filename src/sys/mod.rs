@@ -136,6 +136,7 @@ const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_SENDFILE: u64 = 40;
 const SYS_UNAME: u64 = 63;
+const SYS_PERSONALITY: u64 = 135;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
@@ -659,6 +660,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_CLOCK_GETRES => proc::clock_getres(a[0], a[1]),
         SYS_SENDFILE => fs::sendfile(a[0], a[1], a[2], a[3]),
         SYS_UNAME => proc::uname(a[0]),
+        SYS_PERSONALITY => proc::personality(a[0]),
         SYS_OPEN => fs::openat(AT_FDCWD, a[0], a[1], a[2]),
         SYS_OPENAT => fs::openat(a[0], a[1], a[2], a[3]),
         SYS_CLOSE => fs::close(a[0]),
@@ -675,7 +677,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_DUP3 => fs::dup3(a[0], a[1], a[2]),
         SYS_GETCWD => fs::getcwd(a[0], a[1]),
         SYS_BRK => mm::brk(a[0]),
-        SYS_MMAP => mm::mmap(a[0], a[1], a[2], a[3], a[4], a[5]),
+        SYS_MMAP => mm::mmap(a[0], a[1], proc::protection(a[2]), a[3], a[4], a[5]),
         SYS_READLINK => fs::readlinkat(AT_FDCWD, a[0], a[1], a[2]),
         SYS_READLINKAT => fs::readlinkat(a[0], a[1], a[2], a[3]),
         SYS_MUNMAP => threads::munmap(a[0], a[1]),
@@ -688,7 +690,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_FTRUNCATE => fs::ftruncate(a[0], a[1]),
         SYS_UNLINK => fs::unlinkat(AT_FDCWD, a[0], 0),
         SYS_UNLINKAT => fs::unlinkat(a[0], a[1], a[2]),
-        SYS_MPROTECT => mm::mprotect(a[0], a[1], a[2]),
+        SYS_MPROTECT => mm::mprotect(a[0], a[1], proc::protection(a[2])),
         SYS_WRITEV => io::writev(a[0], a[1], a[2]),
         SYS_PREADV => fs::vector_at(a[0], a[1], a[2], a[3], 0, false, false),
         SYS_PWRITEV => fs::vector_at(a[0], a[1], a[2], a[3], 0, true, false),

@@ -4,7 +4,7 @@ use super::errno::{EFAULT, EINVAL, EPERM};
 use crate::fsemu;
 use crate::mem;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::procfs;
 use crate::threads;
@@ -21,6 +21,88 @@ const ARCH_GET_FS: u64 = 0x1003;
 
 thread_local! {
     static SLACK: Cell<u64> = const { Cell::new(DEFAULT_SLACK) };
+    /// `personality(2)`: of the thread, which its children and its new programs take.
+    static PERSONALITY: Cell<u32> = const { Cell::new(0) };
+}
+/// That of the first thread, for `/proc/<pid>/personality`.
+static OF_THE_PROCESS: AtomicU32 = AtomicU32::new(0);
+const ADDR_NO_RANDOMIZE: u32 = 0x4_0000;
+const UNAME26: u32 = 0x2_0000;
+const READ_IMPLIES_EXEC: u32 = 0x40_0000;
+const STICKY_TIMEOUTS: u32 = 0x400_0000;
+/// The execution domain, in the low byte.
+const PER_MASK: u32 = 0xff;
+const PER_LINUX32: u32 = 8;
+
+/// `personality(persona)`: the one it had; all ones only asks.
+pub fn personality(new: u64) -> i64 {
+    let old = PERSONALITY.get();
+    if new as u32 != u32::MAX {
+        set_personality(new as u32);
+    }
+    i64::from(old)
+}
+
+/// For a new thread, that of its maker.
+pub fn set_personality(new: u32) {
+    PERSONALITY.set(new);
+    if i64::from(threads::gettid()) == getpid() {
+        OF_THE_PROCESS.store(new, Relaxed);
+    }
+}
+
+pub fn own_personality() -> u32 {
+    PERSONALITY.get()
+}
+
+pub fn personality_text() -> String {
+    format!("{:08x}\n", OF_THE_PROCESS.load(Relaxed))
+}
+
+/// A new 64-bit program does not keep `READ_IMPLIES_EXEC` (`set_personality_64bit`).
+pub fn personality_in_exec() {
+    PERSONALITY.set(PERSONALITY.get() & !READ_IMPLIES_EXEC);
+    personality_of_the_leader();
+}
+
+/// The thread that calls is now the first of its process: it forked or did `execve`.
+pub fn personality_of_the_leader() {
+    OF_THE_PROCESS.store(PERSONALITY.get(), Relaxed);
+}
+
+/// `execve` puts the program at addresses that do not change between runs.
+pub fn fixed_addresses() -> bool {
+    PERSONALITY.get() & ADDR_NO_RANDOMIZE != 0
+}
+
+/// The timeout of `select` and `ppoll` stays as the program wrote it.
+pub fn sticky_timeouts() -> bool {
+    PERSONALITY.get() & STICKY_TIMEOUTS != 0
+}
+
+/// The protection `mmap` and `mprotect` were asked for, with what the personality adds.
+pub fn protection(prot: u64) -> u64 {
+    const PROT_READ: u64 = 1;
+    const PROT_EXEC: u64 = 4;
+    if prot & PROT_READ != 0 && PERSONALITY.get() & READ_IMPLIES_EXEC != 0 {
+        prot | PROT_EXEC
+    } else {
+        prot
+    }
+}
+
+/// The release a program that knows no version past 2.6 is told (`override_release`).
+fn release() -> String {
+    let release = super::KERNEL_RELEASE;
+    if PERSONALITY.get() & UNAME26 == 0 {
+        return release.to_string();
+    }
+    let minor: u32 = (release.split('.').nth(1))
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    // What comes after `x.y.z`.
+    let rest = release.find(|c: char| !c.is_ascii_digit() && c != '.');
+    format!("2.6.{}{}", minor + 60, rest.map_or("", |i| &release[i..]))
 }
 const DEFAULT_SLACK: u64 = 50_000;
 
@@ -204,12 +286,18 @@ pub fn uname(buf: u64) -> i64 {
     }
     let host = crate::sysv::uts(false);
     let domain = crate::sysv::uts(true);
+    let release = release();
+    let machine = if PERSONALITY.get() & PER_MASK == PER_LINUX32 {
+        "i686"
+    } else {
+        "x86_64"
+    };
     let fields = [
         "Linux",
         host.as_str(),
-        super::KERNEL_RELEASE,
+        release.as_str(),
         super::KERNEL_VERSION,
-        "x86_64",
+        machine,
         domain.as_str(),
     ];
     // SAFETY: buf points to a struct utsname of 6 * 65 bytes in the guest.

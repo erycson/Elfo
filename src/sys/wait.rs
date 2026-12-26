@@ -276,7 +276,9 @@ fn select_sets(n: u64, sets: [u64; 3], deadline: Option<Duration>) -> i64 {
 
 /// Linux returns the remaining time in the timeout itself.
 fn leftover(ts: u64, deadline: Option<Duration>, start: Instant, fraction: u64) {
-    if let Some(p) = deadline {
+    if let Some(p) = deadline
+        && !super::proc::sticky_timeouts()
+    {
         let rest = p.saturating_sub(start.elapsed());
         let f = u64::from(rest.subsec_nanos()) / (1_000_000_000 / fraction);
         // SAFETY: same struct the deadline was read from.

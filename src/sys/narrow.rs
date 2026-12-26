@@ -57,6 +57,8 @@ const fn mask(nr: u64) -> u8 {
         117 | 119 => A | B | C,
         // mknod.
         133 => B | C,
+        // personality.
+        135 => A,
         // fstatfs; getpriority; setpriority.
         138 => A,
         140 => A | B,

@@ -918,6 +918,7 @@ pub fn alone() -> bool {
 
 pub fn in_child() {
     crate::ptrace::tracee::in_child();
+    crate::sys::proc::personality_of_the_leader();
     for (i, l) in lines().iter().enumerate() {
         if i != EU.get() && l.id.load(SeqCst) != 0 {
             release_slot(l);
@@ -1024,6 +1025,7 @@ pub fn create(
         fsemu::base()
     };
     let mask = signals::mask();
+    let personality = crate::sys::proc::own_personality();
     if crate::sys::sched::may_not_fork() {
         return -EAGAIN;
     }
@@ -1044,6 +1046,7 @@ pub fn create(
             }
             fsemu::set_base(base);
             signals::define_mask(mask);
+            crate::sys::proc::set_personality(personality);
             let tid = gettid();
             if flags & CLONE_CHILD_CLEARTID != 0 {
                 CLEAR_TID.set(ctid);

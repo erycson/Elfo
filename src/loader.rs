@@ -554,7 +554,8 @@ pub fn replace(p: Program) -> ! {
     stack::release();
     fsemu::set_base(0);
     signals::no_exec();
-    let installed = mm::reset(&names).and_then(|kept| {
+    crate::sys::proc::personality_in_exec();
+    let installed = mm::reset(&names, crate::sys::proc::fixed_addresses()).and_then(|kept| {
         loaded.retain(|l| kept.contains(&l.name()));
         let ranges: Vec<(u64, u64)> = loaded.iter().flat_map(|l| l.ranges.clone()).collect();
         veh::keep_sites(&ranges);
@@ -669,7 +670,7 @@ fn install(p: Program, mut kept: Vec<Loaded>) -> Result<(u64, u64), String> {
         }
     };
 
-    let (stack_base, stack_region) = stack::alloc()?;
+    let (stack_base, stack_region) = stack::alloc(crate::sys::proc::fixed_addresses())?;
     mm::record(
         stack_base,
         stack_region.len() as u64,

@@ -12,6 +12,7 @@ All notable changes to this project are written here. The format follows
 
 ### Added
 
+- `personality`, and `/proc/<pid>/personality`: it answered `ENOSYS`, which debuggers warn about. After `ADDR_NO_RANDOMIZE` the next program is at the same addresses in every run.
 - `ptrace`: `PTRACE_TRACEME`, `ATTACH`, `SEIZE`, `INTERRUPT`, `LISTEN`, `CONT`, `DETACH`, `KILL`, `GETSIGINFO` and `SETSIGINFO`; `wait4` and `waitid` tell the tracer of the stops, also of a process that is not its child.
 - `ptrace`: the registers and the memory of a stopped thread (`PEEKTEXT`, `POKETEXT`, `PEEKUSER`, `POKEUSER`, `GETREGS`, `GETFPREGS`, `GETREGSET` and the ones that write), and `/proc/<pid>/mem`. The tracer sees the code as the program has it.
 - `ptrace`: `PTRACE_SYSCALL`, `SYSEMU`, `GET_SYSCALL_INFO` and `PTRACE_O_TRACESYSGOOD`: a thread stops at the start and at the end of its system calls, and its tracer may change the call and its result.
