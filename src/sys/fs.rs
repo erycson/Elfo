@@ -846,9 +846,6 @@ pub fn ioctl(fd: u64, request: u64, arg: u64) -> i64 {
     if let Some(r) = crate::input::ioctl(fd, request, arg) {
         return r;
     }
-    if let Some(r) = crate::tty::ioctl(fd, request, arg) {
-        return r;
-    }
     const FIOASYNC: u64 = 0x5452;
     const FIOSETOWN: u64 = 0x8901;
     const SIOCSPGRP: u64 = 0x8902;

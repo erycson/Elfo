@@ -177,6 +177,8 @@ pub struct Manifest {
     pub read_only: bool,
     /// `tty`: the guest sees a terminal on descriptors 0, 1 and 2.
     pub tty: bool,
+    /// `stdin_open`: with a terminal, what is typed here is typed on it.
+    pub stdin_open: bool,
     /// `x-elfo-gui` (`--gui`): graphical programs open windows on the Windows desktop.
     pub gui: bool,
     /// The sound devices of the host were asked for (`/dev/snd`): the microphone too.
@@ -1769,9 +1771,7 @@ fn service(m: &[(String, Value)]) -> Result<Manifest, String> {
             }
             "read_only" => r.read_only = boolean(scalar(v, k)?)?,
             "tty" => r.tty = boolean(scalar(v, k)?)?,
-            "stdin_open" => {
-                boolean(scalar(v, k)?)?;
-            }
+            "stdin_open" => r.stdin_open = boolean(scalar(v, k)?)?,
             "build" => r.build = Some(build_of(v)?),
             "profiles" => r.profiles = strings_of(v, k)?,
             "scale" => {

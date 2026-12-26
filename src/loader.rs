@@ -520,6 +520,7 @@ fn part_final(program: Program) -> Result<Infallible, String> {
     if crate::limits::get("init_cmd").is_some() {
         crate::tree::enable_init();
     }
+    crate::tty::start();
     veh::install();
     crate::oci_hooks::before_start()?;
     if let Some(tmpfs) = READ_ONLY.lock().expect("read-only").take() {

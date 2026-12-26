@@ -14,6 +14,7 @@ use crate::signals::{
 use crate::sys::errno::{EAGAIN, EPERM, ESRCH};
 use crate::{process, threads};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{
     AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst,
@@ -52,6 +53,8 @@ const ADJ: i64 = 1001;
 /// Like Linux's `pid_max`: virtual pids wrap around here.
 const PID_MAX: u32 = 4_194_304;
 const SI_USER: i32 = 0;
+/// Sent by the kernel itself, as the driver of a terminal does.
+const SI_KERNEL: i32 = 0x80;
 const TIME_REAL: u32 = 32;
 const EVENT_MODIFY_STATE: u32 = 2;
 /// Room for the other containers of a shared PID namespace.
@@ -527,6 +530,8 @@ pub fn enable_init() {
         return;
     }
     t.slots[0].vpid.store(2, SeqCst);
+    // tini gives the program a group of its own, in its session.
+    t.slots[0].pgid.store(2, SeqCst);
     t.next.store(2, SeqCst);
     register(self_pid(), 2);
     MY_VIRTUAL.store(2, SeqCst);
@@ -666,6 +671,16 @@ unsafe extern "system" fn console(event: u32) -> BOOL {
         _ => SIGTERM,
     };
     let _p = threads::port_host();
+    if signal == SIGHUP && crate::tty::hang_up() {
+        // What the program does about it, until Windows ends this.
+        if is_init() && signals::takes_default(SIGHUP) {
+            process::die_by_signal(SIGHUP);
+        }
+        drop(_p);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
     // Ctrl+C and the like are the user's terminal ending the run, as it ends a Docker client: an
     // init without a handler would drop them as signals and, with no other process of Elfo
     // above it, nothing would end it.
@@ -1607,6 +1622,83 @@ pub fn session(pid: u32) -> Option<u32> {
     (find(pid).map(|(t, v)| shown(t, v.sid.load(SeqCst)))).or_else(|| zombie(pid).map(|z| z.sid))
 }
 
+/// The session of the group `g`, or, with nobody in it, that of the process `g`.
+pub fn session_of_group(g: u32) -> Option<u32> {
+    (visible().into_iter())
+        .find(|&p| group(p) == Some(g))
+        .and_then(session)
+        .or_else(|| zombies().iter().find(|z| z.pgid == g).map(|z| z.sid))
+        .or_else(|| session(real(g)?))
+}
+
+/// Whether nobody of the session is left to look after the group `g` (`is_orphaned_pgrp`): no
+/// member has a parent in another group of its session. `without`: as if that process had ended.
+pub fn orphaned(g: u32, without: Option<u32>) -> bool {
+    let looked_after = |p: u32| {
+        let above = match ppid_real(p) {
+            0 | 1 => root(),
+            r if Some(r) == without => root(),
+            r => r,
+        };
+        // docker-init has a group of its own.
+        (above == p && has_init())
+            || (above != p && group(above) != Some(g) && session(above) == session(p))
+    };
+    !(visible().into_iter())
+        .filter(|&p| Some(p) != without && group(p) == Some(g) && !apart(p))
+        .any(looked_after)
+}
+
+/// This process is past the point where a signal does something to it.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// The kernel's own signal to every process of the group `g`.
+pub fn signal_group(g: u32, signal: u32) {
+    let mut targets = visible();
+    targets.retain(|&p| group(p) == Some(g));
+    if LEAVING.load(SeqCst) {
+        targets.retain(|&p| p != self_pid());
+    }
+    // The process itself last: the signal may kill it.
+    targets.sort_by_key(|&p| p == self_pid());
+    for p in targets {
+        send_signal(p, Info::new(signal, SI_KERNEL, 0));
+    }
+}
+
+/// The same to one process.
+pub fn signal_process(virt: u32, signal: u32) {
+    if let Some(p) = real(virt) {
+        send_signal(p, Info::new(signal, SI_KERNEL, 0));
+    }
+}
+
+/// This process is ending (`exit_notify`): its terminal is let go if it led a session, and the
+/// groups with stopped processes that lose who looked after them are told to go on and end.
+pub fn leave_groups() {
+    LEAVING.store(true, SeqCst);
+    let me = self_pid();
+    crate::files::pty::leader_ends(my(), session(me).unwrap_or(0));
+    let mut told = BTreeSet::new();
+    let stopped = |p: u32| {
+        find(p).is_some_and(
+            |(_, v)| matches!(v.stop.load(SeqCst) & !ASKED, s if s != 0 && s & CONTINUED == 0),
+        )
+    };
+    let mine = group(me);
+    for p in visible() {
+        if p == me || !stopped(p) {
+            continue;
+        }
+        let Some(g) = group(p) else { continue };
+        let was_ours = mine == Some(g) || ppid_real(p) == me;
+        if was_ours && !orphaned(g, None) && orphaned(g, Some(me)) && told.insert(g) {
+            signal_group(g, SIGHUP);
+            signal_group(g, SIGCONT);
+        }
+    }
+}
+
 /// setpgid(pid, pgid): the process itself or a child.
 pub fn define_group(pid: u32, pgid: u32) -> i64 {
     let pid = if pid == 0 { my() } else { pid };
@@ -1847,9 +1939,13 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
                     send_to(pid, info);
                     WaitForSingleObject(h, 5000);
                 }
+                let led = (virt(pid), session(pid).unwrap_or(0));
                 crate::charge::about_to_kill(pid);
                 crate::files::socket::closing::close_of(h);
                 TerminateProcess(h, process::code_by_signal(SIGKILL, root));
+                if !root {
+                    crate::files::pty::leader_ends(led.0, led.1);
+                }
                 CloseHandle(h);
             }
             0

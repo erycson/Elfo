@@ -77,6 +77,7 @@ Diferencias con Docker:
 
 - `top` y `attach` necesitan un contenedor en ejecución, como en Docker. La capa escribible se guarda en el registro del contenedor (`layer.tar` y `layer.changes`): al terminar, cada pocos segundos mientras corre y antes de que `stop` o `kill` lo terminen a la fuerza.
 - `exec -i` y `exec -t` funcionan como en Docker: `-i` transmite la entrada mientras el comando se ejecuta, `-t` le da un terminal simulado (con `-it` la entrada debe ser una consola, si no: `the input device is not a TTY`).
+- El terminal de `-t` (`run`, `exec`, `start -ai`, Compose y la API) es un solo objeto del contenedor, compartido por sus procesos. Los ajustes (`stty`), el tamaño, la sesión y el grupo en primer plano son del terminal: un hijo lee las teclas, y un editor devuelve al shell los ajustes que tenía. `^C`, `^\` y `^Z` llegan al grupo en primer plano aunque nadie esté leyendo, un proceso en segundo plano que lee se detiene con `SIGTTIN`, y un nuevo tamaño de ventana llega como `SIGWINCH`. Dos cosas difieren de Docker: cerrar la ventana de un `run -it` en primer plano cuelga el terminal (`SIGHUP`), lo que suele terminar el contenedor, y no hay teclas para desacoplarse (`ctrl-p,ctrl-q`).
 - `rm` conserva los volúmenes anónimos; `rm -v` y `--rm` los eliminan.
 
 ## Opciones de seguridad, espacios de nombres y dispositivos

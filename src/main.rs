@@ -251,21 +251,13 @@ fn main() {
             }
         }
     }
-    if env::var_os("ELFO_TTY").is_some_and(|v| v == "1") {
-        tty::enable();
-        tty::grab_console();
-        tty::watch_size(|| {
-            let _p = threads::port_host();
-            let group = -i64::from(tty::foreground());
-            let _ = signals::kill(group as u64, u64::from(signals::SIGWINCH));
-        });
-    }
     process::die_on_panic();
     // `run` only returns on error (Ok carries Infallible), so the only case is Err.
     let Err(e) = match &image {
         Some((img, m, extra)) => loader::run_image(img, m, extra),
         None => loader::run(Path::new(program), &args),
     };
+    tty::finish();
     eprintln!("[loader] {e}");
     exit(start_failed(&e));
 }
@@ -620,6 +612,8 @@ fn prepare_image(a: &[String]) -> Result<(image::Image, compose::Manifest, Vec<S
             env::set_var(sandbox::VAR_NETWORK, sandbox::network_name(c.network));
             if c.tty {
                 env::set_var("ELFO_TTY", "1");
+                let input = if c.stdin_open { "1" } else { "0" };
+                env::set_var(tty::VAR_INPUT, input);
             }
         }
     }

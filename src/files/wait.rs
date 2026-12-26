@@ -221,6 +221,7 @@ impl Watched {
                 return false;
             }
             Some(Fd::Pipe { ino, .. }) => bell::of(*ino),
+            Some(Fd::Pty(p)) => p.bell(),
             Some(Fd::Object(o)) => {
                 let mask = o.bell();
                 self.deaf |= mask == 0;

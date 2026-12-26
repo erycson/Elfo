@@ -119,7 +119,7 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 1:1 的操作直接交给 Windows。管道使用 NT 管道。套接字使用 Winsock；`AF_UNIX` 数据报套接字通过 UDP loopback 承载，`SOCK_SEQPACKET` 是带长度前缀的流。在通过 `AF_UNIX` 流套接字发送描述符（`SCM_RIGHTS`）之前，其数据传输不使用任何共享锁。`poll`、`select` 和 `epoll` 通过 NTDLL 的 AFD poll（`afd.rs`）在套接字上睡眠，一有流量即被唤醒；Windows 没有可用来等待管道数据的对象，因此容器内任何写入、读取或关闭管道、FIFO、`eventfd` 或消息队列的一方都会触发一个命名事件，等待者就睡在该事件上（`bell.rs`）；无人等待时，触发只需一次内存读取。从容器外部写入的数据、控制台和文件仍定期检查。Linux 原生 AIO 在提交时执行每个请求。以 `O_SYNC` 或 `O_DSYNC` 打开的文件会直写（write-through）到磁盘。符号链接在可能时使用原生相对链接，否则使用 WSL 风格的重解析点。Unix 权限保存在一张虚拟表中，以 NTFS 文件 ID 为键，并由 `cred.rs` 执行用户和组检查。新建的名称从一开始就带有其属主和权限：如果某项检查在另一个进程仍在创建它时会拒绝访问，则重新检查一次。
 
-其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列、网络适配器的 `netlink` 视图，以及伪终端（`/dev/ptmx`、`/dev/pts/N`），行规程由加载器实现。
+其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列、网络适配器的 `netlink` 视图，以及伪终端（`/dev/ptmx`、`/dev/pts/N`），行规程由加载器实现。 `-t` 的终端也是其中之一，其状态保存在容器的共享内存中；另一端是控制台，对 `exec -t` 则是文件。
 
 ## /proc
 

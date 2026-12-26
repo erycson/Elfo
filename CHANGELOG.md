@@ -27,6 +27,13 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- The terminal of `run -it`, `exec -it` and `start -ai` is one, shared by the processes of the container.
+  A program that a shell started could not read it (`cat`, `vi`, `less`, `read` in a subshell), what
+  `stty` or an editor set was seen by no other process, and the shell had no job control: `^C`, `^\` and
+  `^Z` were noticed only while something read the terminal. They go to the foreground group, `fg` and
+  `bg` work, a process of the background that reads stops with `SIGTTIN`, `SIGWINCH` follows the
+  window, and closing it sends `SIGHUP`.
+- `-t` without `-i` no longer passes the keys to the container, and `exec -dt` has its terminal.
 - Containers started by 0.2.4 or before and still running: `unpause` and `stop` resume one that was paused, and `--pid container:` on one is refused with a message instead of reading its process table, whose layout changed. `pid: host` leaves them out.
 - A signal that comes as a thread leaves a system call, or on a busy machine, no longer waits for the next system call of a program that only computes.
 - After `execve`, and after a library is unloaded, code loaded where the old one had been rewritten is no longer taken for the old rewriting, which could hold a traced program forever.

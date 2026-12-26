@@ -32,7 +32,9 @@ use windows_sys::Win32::Security::Isolation::{
 };
 use windows_sys::Win32::Security::{FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::GetFileSizeEx;
-use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleWindow};
+use windows_sys::Win32::System::Console::{
+    CTRL_CLOSE_EVENT, GetConsoleCP, GetConsoleWindow, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
@@ -348,6 +350,18 @@ struct Launch {
     /// The control folder. Not asked of the registry: a container whose folder is not known has no
     /// limit of memory.
     ctl: PathBuf,
+}
+
+/// `^C` and the closing of the window are for the program in the child, which hears of them too: this
+/// process ends when that does, and with it the Job.
+unsafe extern "system" fn of_the_child(event: u32) -> i32 {
+    if event == CTRL_CLOSE_EVENT {
+        // Windows ends the process when this returns, and by itself after some seconds.
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    1
 }
 
 fn create_and_wait(l: Launch) -> Result<u32, String> {
@@ -750,6 +764,9 @@ fn create_in_job(job: HANDLE, l: Launch) -> Result<u32, String> {
         flags |= DETACHED_PROCESS;
     } else if unsafe { GetConsoleWindow() }.is_null() {
         flags |= 0x0800_0000; // CREATE_NO_WINDOW
+    } else {
+        // SAFETY: a function with the signature of a console handler.
+        unsafe { SetConsoleCtrlHandler(Some(of_the_child), 1) };
     }
 
     // The attribute list only exists with an AppContainer; without it the child is an ordinary process in the Job.

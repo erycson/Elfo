@@ -21,7 +21,7 @@ Algunos archivos fuente usan finales de línea CRLF. Conserva los finales de lí
 
 Las pruebas unitarias viven junto al código. Las pruebas de integración viven en `tests\`; ejecutan el binario real de `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra los fixtures y definen `ELFO_HOME` como una carpeta temporal. Los ayudantes compartidos están en `tests\common\mod.rs`: `fixture`, `run_loader` y `describe`.
 
-Los archivos de prueba cubren las áreas principales: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `forkmany`, `jobs` y `cut`.
+Los archivos de prueba cubren las áreas principales: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `forkmany`, `jobs` y `cut`.
 
 ## Fixtures
 

@@ -1420,9 +1420,6 @@ fn dev_stat(guest: &str) -> Option<Stat> {
     if guest == "/dev/pts" {
         return Some(Stat::simple(S_IFDIR | 0o755, 0, ident(Path::new(guest))));
     }
-    if crate::tty::on() && (guest == "/dev/pts/0" || guest == "/dev/tty") {
-        return Some(tty_stat());
-    }
     if matches!(name, "ptmx" | "pts/ptmx") {
         return Some(pty_stat(0, true));
     }
@@ -1457,20 +1454,12 @@ fn input_rdev(node: crate::input::Node) -> u64 {
     u64::from(13 << 8 | node.minor())
 }
 
-/// Metadata of the simulated terminal (pts 0: major 136); ttyname compares it with the descriptor's.
-pub fn tty_stat() -> Stat {
-    let mut s = Stat::simple(S_IFCHR | 0o620, 0, ident(Path::new("/dev/pts/0")));
-    s.rdev = 136 << 8;
-    s
-}
-
 /// What the folder `guest` of /dev has. `None`: it is none.
 fn device_folder(guest: &str) -> Option<Vec<Listed>> {
     let mut entries = points();
     if guest == "/dev/pts" {
         entries.push(("ptmx".to_string(), DT_CHR));
-        let console = crate::tty::on().then_some(0);
-        for n in console.into_iter().chain(pty::numbers()) {
+        for n in pty::numbers() {
             entries.push((n.to_string(), DT_CHR));
         }
     } else if guest == "/dev/input" && crate::input::enabled() {
@@ -1527,7 +1516,6 @@ fn open_device(guest: &str, flags: u64) -> Option<i64> {
             "stdin" => return Some(dup(0, 0)),
             "stdout" => return Some(dup(1, 0)),
             "stderr" => return Some(dup(2, 0)),
-            "tty" | "pts/0" if crate::tty::on() => return Some(dup(0, 0)),
             "tty" => return Some(-ENXIO),
             _ => {}
         }
@@ -2752,6 +2740,46 @@ pub fn pty_of(fd: u64) -> Option<Arc<pty::End>> {
     .flatten()
 }
 
+/// The terminal of `-t`, as the descriptors 0, 1 and 2 of this process.
+pub fn on_terminal(end: &Arc<pty::End>) {
+    let before: Vec<_> = with(|t| {
+        if t.fds.len() < 3 {
+            t.fds.resize_with(3, || None);
+        }
+        let ours = t.fds[..3].iter_mut();
+        ours.map(|slot| slot.replace(Fd::Pty(Arc::clone(end))))
+            .collect()
+    });
+    drop(before);
+}
+
+/// The masters open here, each once: those of the descriptors and of what the epolls carry.
+fn each_master(t: &Table, carried: &[Arc<Fd>], mut f: impl FnMut(&pty::End)) {
+    let mut seen: Vec<*const pty::End> = Vec::new();
+    for e in t
+        .fds
+        .iter()
+        .flatten()
+        .chain(carried.iter().map(Arc::as_ref))
+    {
+        if let Fd::Pty(p) = e
+            && p.master
+            && !seen.contains(&Arc::as_ptr(p))
+        {
+            seen.push(Arc::as_ptr(p));
+            f(p);
+        }
+    }
+}
+
+/// Before a fork: the child holds the masters from its first moment. `no_child`: there was none.
+pub fn share_masters(no_child: bool) {
+    with(|t| {
+        let carried = wait::carried(&t.fds);
+        each_master(t, &carried, |p| p.shared(no_child));
+    });
+}
+
 /// The slave of pty `n` this process already has open.
 fn held_slave(n: u32) -> Option<Arc<pty::End>> {
     with(|t| {
@@ -2781,9 +2809,6 @@ fn open_pty(guest: &str, flags: u64) -> Option<i64> {
         "/dev/tty" => slave(pty::controlling()?),
         _ => {
             let n: u32 = guest.strip_prefix("/dev/pts/")?.parse().ok()?;
-            if n == 0 && crate::tty::on() {
-                return None;
-            }
             slave(n)
         }
     };
@@ -2906,19 +2931,12 @@ pub fn in_child() {
                 .flatten()
                 .chain(carried.iter().map(Arc::as_ref))
         };
-        let mut masters: Vec<&Arc<pty::End>> = Vec::new();
         let ptys: Vec<&Arc<pty::End>> = files()
             .filter_map(|e| match e {
                 Fd::Pty(p) => Some(p),
                 _ => None,
             })
             .collect();
-        for p in &ptys {
-            if !masters.iter().any(|m| Arc::ptr_eq(m, p)) {
-                masters.push(p);
-                pty::inherited(p);
-            }
-        }
         adjust(ptys);
         let pipes = files().filter_map(|e| match e {
             Fd::Pipe { f, .. } => Some(f),
@@ -3650,8 +3668,6 @@ fn name_guest(guest: &str) -> String {
 /// Guest name of an open descriptor (what readlink of /proc/<pid>/fd/N shows).
 fn name_of(e: &Fd) -> String {
     match e {
-        Fd::Stdin if crate::tty::on() => "/dev/pts/0".into(),
-        Fd::Stdout | Fd::Stderr if crate::tty::on() => "/dev/pts/0".into(),
         Fd::Stdin => "/dev/stdin".into(),
         Fd::Stdout => "/dev/stdout".into(),
         Fd::Stderr => "/dev/stderr".into(),
@@ -3679,9 +3695,6 @@ pub fn fd_guest_name(n: u64) -> Option<String> {
     with(|t| {
         follow::settle_fd(t, n);
         match t.fds.get(n as usize) {
-            Some(Some(e)) if n <= 2 && crate::tty::on() && !matches!(e, Fd::Pty(_)) => {
-                Some("/dev/pts/0".into())
-            }
             Some(Some(Fd::Dir { name, anchor, .. })) if anchor.gone() => {
                 Some(format!("{} (deleted)", t.root_outside(name)))
             }
@@ -4114,12 +4127,6 @@ fn reopen(n: u64, flags: u64) -> i64 {
 
 /// fstat: metadata of a descriptor.
 pub fn fstat(fd: u64) -> Result<Stat, i64> {
-    if fd <= 2 && crate::tty::on() && with_fd(fd, |e| !matches!(e, Fd::Pty(_))) == Ok(true) {
-        return Ok(Stat {
-            dev: mounts::dev("/dev/pts/0"),
-            ..tty_stat()
-        });
-    }
     enum Where {
         Ready(Stat),
         Path(String),
@@ -4177,7 +4184,6 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             }
             None => Stat::simple(S_IFIFO | 0o600, 0, *ino),
         }),
-        Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => Where::Ready(tty_stat()),
         Fd::Stdin => Where::Ready(pipe::stat_default(STD_INPUT_HANDLE, 1)),
         Fd::Stdout => Where::Ready(pipe::stat_default(STD_OUTPUT_HANDLE, 2)),
         Fd::Stderr => Where::Ready(pipe::stat_default(STD_ERROR_HANDLE, 3)),
@@ -4191,9 +4197,6 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
             // The same device `stat` of the name gives: `ttyname` compares the two.
             Fd::Pty(p) if p.master => dev = mounts::dev("/dev/ptmx"),
             Fd::Pty(_) => dev = mounts::dev("/dev/pts/0"),
-            Fd::Stdin | Fd::Stdout | Fd::Stderr if crate::tty::on() => {
-                dev = mounts::dev("/dev/pts/0");
-            }
             _ => {}
         }
     });

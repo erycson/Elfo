@@ -20,7 +20,9 @@ use windows_sys::Win32::System::Console::{
     KEY_EVENT, KEY_EVENT_RECORD, PeekConsoleInputW, ReadConsoleW, STD_INPUT_HANDLE,
     WriteConsoleInputW,
 };
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT, VkKeyScanW};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -337,5 +339,50 @@ pub fn interrupt(over: impl Fn() -> bool) {
     if opened != INVALID_HANDLE_VALUE {
         // SAFETY: opened above.
         unsafe { CloseHandle(opened) };
+    }
+}
+
+/// Hands `typed` the keys of a console in raw VT mode as they come, in UTF-8, until it says to
+/// stop (false) or the console is gone. For a thread of the loader, the only one to read it.
+pub fn keys(h: HANDLE, mut typed: impl FnMut(&[u8]) -> bool) {
+    let mut text = vec![0u16; LONGEST];
+    // Half of a character outside the first 64 Ki, whose other half is yet to come.
+    let mut half = 0;
+    loop {
+        // SAFETY: a handle of the process.
+        unsafe { WaitForSingleObject(h, INFINITE) };
+        if mode(h).is_none() {
+            return;
+        }
+        let events = queued(h);
+        let others = events.iter().take_while(|e| !is_character(e)).count();
+        if others > 0 {
+            discard(h, others);
+        }
+        if others == events.len() {
+            continue;
+        }
+        let mut n = 0;
+        // `ReadFile` would take a `^Z` for the end of the input.
+        // SAFETY: a buffer of LONGEST characters.
+        let ok = unsafe {
+            ReadConsoleW(
+                h,
+                text[half..].as_mut_ptr().cast(),
+                (LONGEST - half) as u32,
+                &mut n,
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return;
+        }
+        let n = half + n as usize;
+        let whole = n - usize::from(n > 0 && matches!(text[n - 1], 0xd800..0xdc00));
+        if whole > 0 && !typed(String::from_utf16_lossy(&text[..whole]).as_bytes()) {
+            return;
+        }
+        text.copy_within(whole..n, 0);
+        half = n - whole;
     }
 }

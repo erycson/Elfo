@@ -281,6 +281,7 @@ fn clone_process(
         .flatten();
     // Also before it: the child holds what is open, and the last to close it is told apart.
     let open = crate::files::share_descriptions();
+    crate::files::share_masters(false);
     // And the epoll sets, which parent and child go on sharing.
     crate::files::wait::before_fork();
     // The temp FS lock covers the clone and the child's registration (memory is created before it).
@@ -420,6 +421,7 @@ fn clone_process(
     drop(held);
     if st < 0 {
         open.iter().for_each(|&at| locks::handed(at, 0));
+        crate::files::share_masters(true);
     }
     drop(temp_fs);
     // A guest thread holds back the next fork by itself; a loader one (health check, `docker
@@ -1176,9 +1178,10 @@ fn end(code: u32) -> ! {
             },
         }
         crate::charge::leaving();
-        crate::tty::restore();
         // Before anything of the container is written back or saved: the others could still write.
         tree::end_others();
+        // What they wrote on the terminal is all there now.
+        crate::tty::finish();
         tree::bequeath(code_by_signal(signals::SIGKILL, false));
     }
     if !CLONED.load(Ordering::Relaxed) {
@@ -1217,6 +1220,9 @@ fn end(code: u32) -> ! {
         {
             crate::layer::collect(id);
         }
+    }
+    if CLONED.load(Ordering::Relaxed) {
+        tree::leave_groups();
     }
     crate::ptrace::tracee::process_ends(status_of(code));
     // Whoever finds it gone from the table finds its code.

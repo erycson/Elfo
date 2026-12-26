@@ -855,12 +855,15 @@ fn write(
         }
         Fd::Pty(p) => {
             s.n(PTY);
-            let (rx, tx) = p.handles();
-            handle(s, copies, rx);
-            handle(s, copies, tx);
-            s.n(u64::from(p.n));
-            s.n(u64::from(p.master));
-            s.n(u64::from(p.without_wait.load(Relaxed)));
+            let (parts, link) = p.parts();
+            s.n(u64::from(link.is_some()));
+            if let Some(link) = link {
+                handle(s, copies, link);
+            }
+            s.n(u64::from(parts.n));
+            s.n(u64::from(parts.generation));
+            s.n(u64::from(parts.master));
+            s.n(u64::from(parts.without_wait));
         }
         // The set stays one: the receiver gets it and the files it watches.
         Fd::Epoll(set) => {
@@ -917,9 +920,14 @@ fn read(e: &mut Input, h: &mut impl FnMut(u64) -> HANDLE) -> Fd {
             Fd::Object(super::Object::import(v, p))
         }
         PTY => {
-            let (rx, tx) = (file(h(e.n())), file(h(e.n())));
-            let (n, master) = (e.n() as u32, yes(e.n()));
-            Fd::Pty(super::pty::End::received(n, master, rx, tx, yes(e.n())))
+            let link = yes(e.n()).then(|| file(h(e.n())));
+            let parts = super::pty::Parts {
+                n: e.n() as u32,
+                generation: e.n() as u32,
+                master: yes(e.n()),
+                without_wait: yes(e.n()),
+            };
+            Fd::Pty(super::pty::End::received(&parts, link))
         }
         STDIN => Fd::Stdin,
         STDOUT => Fd::Stdout,

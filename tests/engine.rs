@@ -450,6 +450,23 @@ fn terminal_is_simulated_only_with_t() {
         text.contains("intr = ^C") && text.contains("icanon"),
         "{text}"
     );
+    // Also with nobody to look at it.
+    let script = "/bin/busybox tty > /tty.new; /bin/busybox mv /tty.new /tty";
+    let o = elfo(
+        &home,
+        &["exec", "-dt", "tt", "/bin/busybox", "sh", "-c", script],
+    );
+    assert!(o.status.success(), "{}", describe(&o));
+    let begin = std::time::Instant::now();
+    loop {
+        let o = elfo(&home, &["exec", "tt", "/bin/busybox", "cat", "/tty"]);
+        if o.status.success() {
+            assert_eq!(o.stdout.trim_ascii(), b"/dev/pts/0");
+            break;
+        }
+        assert!(begin.elapsed().as_secs() < 60, "{}", describe(&o));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     let without = elfo(&home, &["exec", "tt", "/bin/busybox", "tty"]);
     assert!(!without.status.success());
     // Docker: -it needs a terminal on the input.
@@ -505,9 +522,9 @@ fn stopped_container_keeps_its_layer() {
     assert!(ready, "the container never wrote the file");
     assert!(elfo(&home, &["stop", "-t", "1", "l"]).status.success());
     // Stopped: the layer is read from the record.
-    let diff = text(&elfo(&home, &["diff", "l"]));
-    assert!(diff.contains("A /data/f"), "{diff}");
-    assert!(diff.contains("D /opt/gone"), "{diff}");
+    let diff = elfo(&home, &["diff", "l"]);
+    assert!(text(&diff).contains("A /data/f"), "{}", describe(&diff));
+    assert!(text(&diff).contains("D /opt/gone"), "{}", describe(&diff));
     let out = elfo(&home, &["cp", "l:/data/f", "-"]);
     assert!(text(&out).contains("kept"), "{}", describe(&out));
     let tar = elfo(&home, &["export", "l"]).stdout;

@@ -500,6 +500,7 @@ fn other_task(o: &Other, tid: u32, rest: &[&str]) -> Option<Entry> {
             f[3] = ppid.to_string();
             f[4] = crate::tree::group(o.real).unwrap_or(0).to_string();
             f[5] = crate::tree::session(o.real).unwrap_or(0).to_string();
+            fill_terminal(&mut f, crate::tree::session(o.real));
             fill_usage(&mut f, times, vsize, rss);
             return Some(Entry::File(stat_line(&f, &o.comm)));
         }
@@ -1481,6 +1482,16 @@ fn sched_text(tid: u32) -> Vec<u8> {
     [threads::comm_of(tid), text.into_bytes()].concat()
 }
 
+/// `tty_nr` and `tpgid`: the controlling terminal of the session and the group in front on it.
+fn fill_terminal(f: &mut [String], session: Option<u32>) {
+    let (number, group) = match session.and_then(crate::files::pty::of_session) {
+        Some((n, group)) => (136 << 8 | n, group.to_string()),
+        None => (0, "-1".into()),
+    };
+    f[6] = number.to_string();
+    f[7] = group;
+}
+
 /// /proc/self/stat in Linux format (52 fields), of the thread `tid`. Unmodeled fields stay zero.
 fn stat(tid: u32) -> Vec<u8> {
     let mut f: Vec<String> = vec!["0".into(); STAT_FIELDS];
@@ -1499,6 +1510,7 @@ fn stat(tid: u32) -> Vec<u8> {
         6,
         crate::tree::session(self_pid).unwrap_or(0).to_string(),
     );
+    fill_terminal(&mut f, crate::tree::session(self_pid));
     let m = smaps::memory();
     fill_usage(&mut f, times(), m.size, m.resident());
     let (user, kernel, _) = crate::iocount::children(&crate::iocount::own());

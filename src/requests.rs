@@ -255,11 +255,9 @@ fn exec(req: &Value, base: &Path) -> i32 {
         return 1;
     };
     let (out_fd, err_fd) = (files::adopt(o, true), files::adopt(e, true));
-    let tty = req["tty"]
-        .as_bool()
-        .unwrap_or(false)
-        .then(|| base.to_path_buf());
-    let stdin = if req["stdin"].as_bool().unwrap_or(false) {
+    let tty = req["tty"].as_bool().unwrap_or(false);
+    let remote = tty.then(|| crate::tty::Remote::open(base)).flatten();
+    let stdin = if req["stdin"].as_bool().unwrap_or(false) && !tty {
         files::create_pipe(0).ok()
     } else {
         None
@@ -274,13 +272,17 @@ fn exec(req: &Value, base: &Path) -> i32 {
             (&workdir, &user),
             stdin,
             (out_fd, err_fd),
-            tty,
+            remote,
         );
     }
     let gate = crate::threads::port_host();
     if pid < 0 {
         files::close(out_fd as u64);
         files::close(err_fd as u64);
+        drop(gate);
+        if let Some(terminal) = remote {
+            terminal.close();
+        }
         return fail(
             &base.with_extension("err"),
             "exec: could not start the process",
@@ -289,33 +291,8 @@ fn exec(req: &Value, base: &Path) -> i32 {
     files::close(out_fd as u64);
     files::close(err_fd as u64);
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if req["tty"].as_bool().unwrap_or(false) {
-        // The client's terminal driver sends the signals (`^C`...) as bytes of `sig`.
-        let (base, done) = (base.to_path_buf(), done.clone());
-        let _ = std::thread::Builder::new()
-            .name("exec-sig".into())
-            .stack_size(256 << 10)
-            .spawn(move || {
-                let mut seen = 0usize;
-                let mut size = None;
-                while !done.load(std::sync::atomic::Ordering::Acquire) {
-                    let data = std::fs::read(base.with_extension("sig")).unwrap_or_default();
-                    for s in data.iter().skip(seen) {
-                        let _p = crate::threads::port_host();
-                        let _ = crate::signals::kill(pid as u64, u64::from(*s));
-                    }
-                    seen = seen.max(data.len());
-                    // A new window size is told as a terminal does.
-                    let now = std::fs::read(base.with_extension("size")).ok();
-                    if now != size {
-                        size = now;
-                        let _p = crate::threads::port_host();
-                        let winch = u64::from(crate::signals::SIGWINCH);
-                        let _ = crate::signals::kill(pid as u64, winch);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-            });
+    if let Some(terminal) = &remote {
+        terminal.serve(base);
     }
     if let Some((r, w)) = stdin {
         files::close(r);
@@ -364,6 +341,9 @@ fn exec(req: &Value, base: &Path) -> i32 {
     // SAFETY: as above, closed once.
     unsafe { CloseHandle(h) };
     done.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(terminal) = remote {
+        terminal.close();
+    }
     if req["detach"].as_bool().unwrap_or(false) {
         for x in ["out", "err", "exit"] {
             let _ = std::fs::remove_file(base.with_extension(x));
@@ -378,12 +358,11 @@ fn child(
     (workdir, user): (&str, &str),
     stdin: Option<(u64, u64)>,
     (out, err): (i64, i64),
-    tty: Option<std::path::PathBuf>,
+    terminal: Option<crate::tty::Remote>,
 ) -> ! {
     crate::threads::register_main();
-    if let Some(base) = tty {
-        crate::tty::enable_remote(base);
-    }
+    // As runc: a session of its own, whose terminal is the one of `-t`.
+    crate::tree::new_session();
     match stdin {
         Some((r, w)) => {
             files::dup2(r, 0);
@@ -402,6 +381,9 @@ fn child(
     files::dup2(err as u64, 2);
     files::close(out as u64);
     files::close(err as u64);
+    if let Some(terminal) = terminal {
+        terminal.take();
+    }
     become_process(workdir, user);
     let mut envp = envp.to_vec();
     crate::loader::add_home(&mut envp);

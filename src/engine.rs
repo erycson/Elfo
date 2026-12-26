@@ -427,14 +427,31 @@ fn start_attached(n: &str, input: bool, proxy: bool) -> i32 {
     };
     match c::start_with(&name, true, stdin) {
         Ok(mut child) => {
-            // Without `-i` an open input stays open, and nothing is written to it.
-            if input && let Some(mut pipe) = child.stdin.take() {
-                std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut pipe);
+            let tty = service_doc(&name)["tty"].as_bool().unwrap_or(false);
+            if tty {
+                let (name, size) = (name.clone(), crate::tty::window_size());
+                resize(&name, size.0.into(), size.1.into());
+                crate::tty::watch_size(size, move |(rows, cols)| {
+                    resize(&name, rows.into(), cols.into());
                 });
             }
+            // Without `-i` an open input stays open, and nothing is written to it.
+            if input && let Some(mut pipe) = child.stdin.take() {
+                if tty {
+                    crate::tty::grab_console(true);
+                    std::thread::spawn(move || {
+                        crate::tty::read_keyboard(|keys| pipe.write_all(keys).is_ok());
+                    });
+                } else {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut pipe);
+                    });
+                }
+            }
             attached.child = Some(child);
-            attach_output(&name, proxy, attached)
+            let code = attach_output(&name, proxy, attached);
+            crate::tty::restore();
+            code
         }
         Err(e) => fail(e),
     }
@@ -2055,7 +2072,7 @@ impl Pending {
 
     pub fn clean(&self) {
         for e in [
-            "out", "err", "exit", "in", "ineof", "tty", "ttyt", "size", "sig", "req", "run", "tmp",
+            "out", "err", "exit", "in", "ineof", "size", "req", "run", "tmp",
         ] {
             let _ = std::fs::remove_file(self.path(e));
         }
@@ -2236,7 +2253,7 @@ pub fn exec(args: &[String]) -> i32 {
     let detach = has(&flags, &["-d", "--detach"]);
     // `-i`: the input is streamed while the command runs (see `feed_stdin`).
     let interactive = has(&flags, &["-i", "--interactive"]) && !detach;
-    let tty = has(&flags, &["-t", "--tty"]) && !detach;
+    let tty = has(&flags, &["-t", "--tty"]);
     // `ELFO_TTY=1`: the caller is the terminal, over pipes (a gateway frontend).
     let piped = std::env::var_os("ELFO_TTY").is_some_and(|v| v == "1");
     if tty && interactive && !piped && !crate::tty::stdin_is_console() {
@@ -2260,13 +2277,15 @@ pub fn exec(args: &[String]) -> i32 {
         return 0;
     }
     if tty {
-        crate::tty::grab_console();
-        // Watched first: a size written between the two is published by the watch.
-        let size = p.path("size");
-        crate::tty::watch_size(move || crate::tty::publish_size(&size));
-        crate::tty::publish_size(&p.path("size"));
+        let (file, size) = (p.path("size"), crate::tty::window_size());
+        let publish = move |(rows, cols)| {
+            let _ = std::fs::write(&file, format!("{rows} {cols}"));
+        };
+        publish(size);
+        crate::tty::watch_size(size, publish);
     }
     if tty && interactive {
+        crate::tty::grab_console(true);
         let base = p.path("in");
         std::thread::spawn(move || feed_terminal(&base));
     } else if interactive {
@@ -2278,82 +2297,11 @@ pub fn exec(args: &[String]) -> i32 {
     code
 }
 
-/// The line discipline of an `exec -t`, on the side that has the keys: what is typed goes
-/// through it with the settings the guest published; what it hands over is appended to `in`,
-/// signals to `sig`.
-pub struct Terminal {
-    base: PathBuf,
-    input: File,
-    signals: Option<File>,
-    discipline: crate::tty::Discipline,
-}
-
-impl Terminal {
-    pub fn open(base: &std::path::Path) -> Option<Terminal> {
-        let append = || {
-            let mut o = std::fs::OpenOptions::new();
-            o.append(true);
-            o
-        };
-        Some(Terminal {
-            base: base.to_path_buf(),
-            input: append().open(base).ok()?,
-            signals: append().create(true).open(base.with_extension("sig")).ok(),
-            discipline: crate::tty::Discipline::default(),
-        })
-    }
-
-    /// Takes keys (none: the input is over). Returns what to echo and whether it ended
-    /// (`^D` on an empty line does it too).
-    pub fn feed(&mut self, keys: &[u8]) -> (Vec<u8>, bool) {
-        let mut echo = Vec::new();
-        if keys.is_empty() {
-            self.discipline.flush();
-        } else {
-            let fed = self
-                .discipline
-                .feed(keys, crate::tty::published(&self.base));
-            echo = fed.echo;
-            if let Some(s) = self.signals.as_mut() {
-                for g in fed.signals {
-                    let _ = s.write_all(&[g as u8]);
-                }
-            }
-        }
-        let mut ended = keys.is_empty();
-        let mut data = vec![0u8; 8192];
-        while let Some(k) = self.discipline.take(&mut data) {
-            if k == 0 || self.input.write_all(&data[..k]).is_err() {
-                ended = true;
-                break;
-            }
-        }
-        (echo, ended)
-    }
-}
-
-/// `exec -it`: the keys come from this console, which the client owns.
+/// `exec -it`: the keys of this console, for the terminal in the container.
 fn feed_terminal(file: &std::path::Path) {
-    let Some(mut terminal) = Terminal::open(file) else {
-        return;
-    };
-    let mut buf = vec![0u8; 4096];
-    let mut stdin = std::io::stdin().lock();
-    let mut last_size = (0, 0);
-    loop {
-        let n = stdin.read(&mut buf).unwrap_or(0);
-        let size = crate::tty::window_size();
-        if size != last_size {
-            last_size = size;
-            crate::tty::publish_size(&file.with_extension("size"));
-        }
-        let (echo, ended) = terminal.feed(&buf[..n]);
-        crate::tty::show_bytes(&echo);
-        if ended {
-            break;
-        }
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(file) {
+        crate::tty::read_keyboard(|keys| f.write_all(keys).is_ok());
     }
-    let _ = std::fs::write(file.with_extension("ineof"), b"");
 }
 
 /// Copies our stdin to the container's `exec -i` as it arrives: chunks are appended to the `in`

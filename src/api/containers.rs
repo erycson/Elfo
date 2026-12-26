@@ -1,7 +1,7 @@
 //! `/containers/*` and `/exec/*`.
 
 use super::http::{self, Chunked, Connection, Request};
-use super::net::{Stream, Writer};
+use super::net::Stream;
 use super::{Failure, Reply, State, command, json_body, run, strings, watch};
 use crate::containers as c;
 use crate::{engine, images};
@@ -997,12 +997,7 @@ fn logs(req: &Request, name: &str, s: &Stream) -> Reply {
             } else {
                 String::new()
             };
-            let end = if tty { "\r\n" } else { "\n" };
-            piece.extend(http::frame(
-                tty,
-                1,
-                format!("{stamp}{text}{end}").as_bytes(),
-            ));
+            piece.extend(http::frame(tty, 1, format!("{stamp}{text}\n").as_bytes()));
         }
         out.send(&piece)?;
         if !req.flag("follow") || !alive {
@@ -1421,7 +1416,7 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
         "workdir": exec.workdir,
         "user": exec.user,
         "stdin": exec.stdin && !detach,
-        "tty": exec.tty && !detach,
+        "tty": exec.tty,
         "detach": detach,
     });
     let pending = engine::ask(&exec.container, request, exec.stdin.then_some(&[][..]))?;
@@ -1438,7 +1433,6 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
     let over = Arc::new(AtomicBool::new(false));
     let printer = {
         let (s, over, exec) = (s.clone(), over.clone(), exec.clone());
-        let base = pending.path("in");
         let (mut out, mut err) = (
             Tail::new(pending.path("out"), 0),
             Tail::new(pending.path("err"), 0),
@@ -1454,14 +1448,11 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
                 let alive = c::running(&exec.container) == Some(pid);
                 let mut quiet = true;
                 for (stream, tail) in [(1, &mut out), (2, &mut err)] {
-                    let mut data = tail.read();
+                    let data = tail.read();
                     if data.is_empty() {
                         continue;
                     }
                     quiet = false;
-                    if exec.tty {
-                        data = crate::tty::output_bytes(&base, &data);
-                    }
                     if exec.output && s.send(&http::frame(exec.tty, stream, &data)).is_err() {
                         break;
                     }
@@ -1493,10 +1484,6 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
         })
     };
     if exec.stdin {
-        let mut terminal = exec
-            .tty
-            .then(|| engine::Terminal::open(&pending.path("in")))
-            .flatten();
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .open(pending.path("in"))
@@ -1507,17 +1494,10 @@ fn exec_start(req: &Request, conn: &mut Connection, s: &Stream, exec: &Arc<Exec>
             if over.load(SeqCst) {
                 break;
             }
-            let ended = match (terminal.as_mut(), file.as_mut()) {
-                (Some(t), _) => {
-                    let (echo, ended) = t.feed(&buf[..n]);
-                    if !echo.is_empty() {
-                        let _ = Writer(s.clone()).write_all(&echo);
-                    }
-                    ended
-                }
-                (None, Some(f)) => n == 0 || f.write_all(&buf[..n]).is_err(),
-                (None, None) => true,
-            };
+            let ended = n == 0
+                || file
+                    .as_mut()
+                    .is_none_or(|f| f.write_all(&buf[..n]).is_err());
             if ended {
                 let _ = std::fs::write(pending.path("ineof"), b"");
                 break;
