@@ -6,6 +6,7 @@
 //! from inside the VEH: the context is saved, and assembly happens on the Windows thread's stack.
 
 use super::{Info, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART};
+use crate::ptrace::tracee;
 use crate::sys::errno::{EINTR, EINVAL, ENOMEM, EPERM, ERESTART};
 use crate::{mem, process, threads};
 use std::cell::{Cell, UnsafeCell};
@@ -223,7 +224,12 @@ pub fn fail(ctx: &mut CONTEXT, info: Info) {
         info.value,
         action[0]
     );
-    if action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0 {
+    let forced = action[0] <= super::SIG_IGN || super::mask() & super::bit(info.signal) != 0;
+    if forced && tracee::active() && tracee::me() {
+        // It dies of it all the same (`force_sig_info`), once its tracer has seen it.
+        super::forget_action(info.signal);
+        super::define_mask(super::mask() & !super::bit(info.signal));
+    } else if forced {
         crate::trace!(
             "{} {} dies of signal {} at rip 0x{:x} rsp 0x{:x}, address 0x{:x}: {}",
             if process::cloned() {
@@ -252,12 +258,34 @@ extern "win64" fn dispatch() -> ! {
         let _d = threads::enter();
         mount_pending(&mut r.0);
     }
+    // It may have been let go in a stop of the process.
+    drop(threads::enter());
     crate::breakpoints::heed(&mut r.0);
     if threads::end_now() {
         threads::goes_for_host(threads::end);
     }
     // The handler starts and the program continues with these registers.
     restore(&r)
+}
+
+/// Starts a program at `entry`, with its stack at `sp`, once what is pending is delivered. Off the
+/// guest's stack.
+pub fn begin(entry: u64, sp: u64) -> ! {
+    // SAFETY: a zeroed CONTEXT is a valid value.
+    let mut r: Records = unsafe { std::mem::zeroed() };
+    r.0.ContextFlags = CONTEXT_FULL;
+    (r.0.Rip, r.0.Rsp, r.0.EFlags) = (entry, sp, 0x202);
+    (r.0.SegCs, r.0.SegSs) = (0x33, 0x2b);
+    r.0.MxCsr = 0x1F80;
+    // SAFETY: the state is only integers.
+    let state = unsafe { &mut r.0.Anonymous.FltSave };
+    (state.ControlWord, state.MxCsr, state.MxCsr_Mask) = (0x37F, 0x1F80, 0xFFFF);
+    RESTART.set(None);
+    HIGH.set(None);
+    mark(false);
+    // SAFETY: only this thread touches its own buffer.
+    STORED.with(|g| unsafe { *g.get() = r });
+    threads::goes_for_host(dispatch)
 }
 
 /// Return from rt_sigreturn with AVX: already on the host stack, restores everything.
@@ -282,15 +310,28 @@ fn mount_pending(ctx: &mut CONTEXT) {
     let mut restore = super::mask_previous();
     let mut fail = FAIL.take();
     loop {
-        let info = match fail.take() {
+        if tracee::active() && tracee::stop_for_traps() {
+            continue;
+        }
+        let forced = fail.is_some();
+        let mut info = match fail.take() {
             Some(i) => i,
             None => match super::next() {
                 Some(i) => i,
                 None => break,
             },
         };
+        if tracee::active() {
+            match tracee::stop_for_signal(info) {
+                Some(i) => info = i,
+                None => continue,
+            }
+        }
         let action = super::action(info.signal);
         if action[0] <= super::SIG_IGN {
+            if forced {
+                process::die_by_signal(info.signal);
+            }
             super::without_handler(info, action[0]);
             continue;
         }
@@ -385,7 +426,7 @@ fn mount(ctx: &mut CONTEXT, info: Info, handler: u64, flags: u64, restorer: u64,
     }
     put(uc + 224, fp);
     put(uc + 296, mask_old);
-    for (i, v) in info.bytes().as_chunks::<8>().0.iter().enumerate() {
+    for (i, v) in tracee::info_of(&info).as_chunks::<8>().0.iter().enumerate() {
         put(si + 8 * i as u64, u64::from_le_bytes(*v));
     }
     // SAFETY: FltSave has the 512 bytes of the fxsave format.

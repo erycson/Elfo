@@ -1417,15 +1417,20 @@ fn status(tid: u32) -> Vec<u8> {
         )
     });
     let i = crate::cred::ids();
-    let (state, mut cpus) = state_and_mask();
+    let (mut state, mut cpus) = state_and_mask();
+    let traced = crate::ptrace::table::of(tid);
+    if traced.is_some_and(|e| e.stopped()) {
+        state = "t (tracing stop)";
+    }
     if let Some(h) = threads::handle(tid) {
         cpus = crate::sys::info::thread_mask(h);
     }
     let text = format!(
-        "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t0\n\
+        "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t{}\n\
          Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\n{}Threads:\t{}\nSigQ:\t{}/{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
         files::ops::umask_now(),
         ppid(),
+        traced.map_or(0, |e| e.tracer()),
         i[0],
         i[1],
         i[2],

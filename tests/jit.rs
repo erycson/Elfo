@@ -116,7 +116,7 @@ fn a_program_sees_its_own_traps_and_none_of_the_loader() {
         if mode == "own" {
             // The first is not there; the second is as in a container without its capability.
             for said in [
-                "ptrace: Function not implemented",
+                "ptrace: No such process",
                 "perf_event_open: Operation not permitted",
             ] {
                 assert!(text.contains(said), "{}", describe(&out));

@@ -36,7 +36,7 @@ owners: . 0:0 555 environ 0:0 400 status 0:0 444 comm 0:0 644 fd 0:0 500 exe 0:0
 itself 11
 dumpable on 0
 parent: reach 4 {ALL}
-trace: me -38 attach -1 seize -38 nobody -3 cont -3
+trace: attach -1 seize 0 nobody -3 cont -3 detach 0
 setuid 0 dumpable 0
 owners: . 1000:1000 555 environ 0:0 400 status 0:0 444 comm 0:0 644 fd 0:0 500 exe 0:0 777
 same user: {DENIED}

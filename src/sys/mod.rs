@@ -698,7 +698,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_SCHED_GETATTR => sched::sched_getattr(a[0], a[1], a[2], a[3]),
         SYS_PKEY_ALLOC => misc::pkey_alloc(a[0], a[1]),
         SYS_NAME_TO_HANDLE_AT => -errno::EOPNOTSUPP,
-        SYS_PTRACE => crate::ptrace::ptrace(a[0], a[1]),
+        SYS_PTRACE => crate::ptrace::tracer::ptrace(a[0], a[1], a[2], a[3]),
         // Like a Docker container without CAP_PERFMON: it exists and is denied.
         SYS_PERF_EVENT_OPEN => -errno::EPERM,
         SYS_FUTEX => futex::futex(a[0], a[1], a[2], a[3], a[4], a[5]),

@@ -4,6 +4,7 @@
 
 use crate::files::locks;
 use crate::fsemu;
+use crate::ptrace::tracer;
 use crate::signals::Info;
 use crate::sys::errno::{ECHILD, EFAULT, EINVAL, ENOMEM, ENOSYS, ERESTART};
 use crate::{futex, mem, signals, threads, trace, tree};
@@ -49,6 +50,7 @@ const P_PID: u64 = 1;
 const P_PGID: u64 = 2;
 const CLD_EXITED: u32 = 1;
 const CLD_KILLED: u32 = 2;
+const CLD_TRAPPED: u32 = 4;
 const CLD_STOPPED: u32 = 5;
 const CLD_CONTINUED: u32 = 6;
 
@@ -681,6 +683,10 @@ fn watch(child: &Child) {
             if signals::collect_alone() {
                 collect_finished();
             }
+            // Whoever traces it hears first.
+            while tracer::elsewhere(child.virt) {
+                threads::run_blocking(|| std::thread::sleep(std::time::Duration::from_millis(5)));
+            }
             // `wait4` with too many children to watch their events.
             threads::wake_all();
             tell_of(&child.told, child.pid, child.virt, code);
@@ -1209,6 +1215,7 @@ fn end(code: u32) -> ! {
             crate::layer::collect(id);
         }
     }
+    crate::ptrace::tracee::process_ends(status_of(code));
     // Whoever finds it gone from the table finds its code.
     let recorded = CLONED.load(Ordering::Relaxed) && tree::ended(code);
     // Only now: the sweep of another process takes what a process outside the table holds in the
@@ -1324,6 +1331,12 @@ pub fn code_by_signal(signal: u32, root: bool) -> u32 {
     }
 }
 
+/// The status `wait4` gives for a process that ended with `code`.
+pub fn status_of(code: u32) -> u32 {
+    let (signal, exit) = decode(code);
+    exit << 8 | signal
+}
+
 /// State in the wait format: (signal or 0, exit code).
 fn decode(code: u32) -> (u32, u32) {
     if code & 0xFFFF_FF00 == BY_SIGNAL {
@@ -1352,24 +1365,46 @@ struct Wants {
 }
 
 /// Child that `serve` accepts and whose state changed. `None` with WNOHANG.
-fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
+fn wait(serve: impl Fn(u32, u32) -> bool, q: Wants) -> Result<Option<Collected>, i64> {
     'again: loop {
         adopt_given();
         // `SIGCHLD` ignored: no child is left to be waited for.
         if signals::collect_alone() {
             collect_finished();
         }
+        // The threads this process traces, then its children.
+        let (traces, found) = tracer::found(&serve, q.finished, q.collect);
+        if let Some((virt, what)) = found {
+            let state = match what {
+                tracer::What::Stopped(code) => State::Trapped(code),
+                tracer::What::Ended(status) if status & 0x7f != 0 => State::Dead(status & 0x7f),
+                tracer::What::Ended(status) => State::Left(status >> 8),
+            };
+            return Ok(Some(Collected {
+                virt,
+                state,
+                spent: Spent::default(),
+            }));
+        }
+        let mut hidden = false;
         let handles: Vec<HANDLE> = {
             let mut list = children();
-            let candidates: Vec<usize> = (0..list.len()).filter(|&i| serve(&list[i])).collect();
-            if candidates.is_empty() {
+            let mut candidates: Vec<usize> = (0..list.len())
+                .filter(|&i| serve(list[i].virt, list[i].pid))
+                .collect();
+            if candidates.is_empty() && !traces {
                 return Err(-ECHILD);
             }
             for &i in &candidates {
                 let (pid, virt) = (list[i].pid, list[i].virt);
                 if q.finished
+                    && !tracer::elsewhere(virt)
                     && let Some(code) = exit_code(&list[i])
                 {
+                    if traces && tracer::threads_wait(pid, status_of(code)) {
+                        drop(list);
+                        continue 'again;
+                    }
                     if signals::collect_alone() {
                         // It ended since the look above, and is nobody's to wait for.
                         drop(list);
@@ -1384,6 +1419,7 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                     } else {
                         let f = list.remove(i);
                         drop(list);
+                        tracer::forget(pid);
                         tell_of(&told, pid, virt, code);
                         if fell(&f) {
                             settle(pid);
@@ -1392,6 +1428,10 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                         retire(f);
                     }
                     return Ok(Some(collected));
+                }
+                // Of one it traces, it sees the stops of the tracing.
+                if traces && tracer::mine(virt) {
+                    continue;
                 }
                 if let Some(stopped) = tree::change(pid, q.stopped, q.continued, q.collect) {
                     return Ok(Some(Collected {
@@ -1404,6 +1444,12 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
                     }));
                 }
             }
+            // The end of one that another process traces is not to be seen yet.
+            candidates.retain(|&i| {
+                let other = tracer::elsewhere(list[i].virt);
+                hidden |= other;
+                !other
+            });
             // Up to 31 children, both ways of ending fit in one wait.
             let events = candidates.len() <= 31;
             candidates
@@ -1424,7 +1470,7 @@ fn wait(serve: impl Fn(&Child) -> bool, q: Wants) -> Result<Option<Collected>, i
         // Stops do not signal the handle; SIGCHLD wakes the event, with a safety margin.
         let ms = if handles.len() > n {
             10
-        } else if q.stopped || q.continued {
+        } else if q.stopped || q.continued || traces || hidden {
             50
         } else {
             INFINITE
@@ -1444,6 +1490,8 @@ enum State {
     Left(u32),
     Dead(u32),
     Stopped(u32),
+    /// Stopped for its tracer.
+    Trapped(u32),
     Continued,
 }
 
@@ -1545,9 +1593,9 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
     adopt_given();
     let target = pid as i32;
     let self_pid = std::process::id();
-    let serve = |f: &Child| match target {
+    let serve = |virt: u32, real: u32| match target {
         -1 => true,
-        a if a > 0 => f.virt == a as u32,
+        a if a > 0 => virt == a as u32,
         // 0 is the process's own group; < -1, the group -pid. Without a record (already dead) it counts.
         a => {
             let g = if a == 0 {
@@ -1555,7 +1603,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
             } else {
                 Some(a.unsigned_abs())
             };
-            tree::group(f.pid).is_none_or(|x| Some(x) == g)
+            tree::group(real).is_none_or(|x| Some(x) == g)
         }
     };
     let wants = Wants {
@@ -1571,7 +1619,7 @@ pub fn wait4(pid: u64, status: u64, options: u64, rusage: u64) -> i64 {
                 let v = match c.state {
                     State::Left(code) => code << 8,
                     State::Dead(signal) => signal,
-                    State::Stopped(signal) => signal << 8 | 0x7f,
+                    State::Stopped(code) | State::Trapped(code) => code << 8 | 0x7f,
                     State::Continued => 0xffff,
                 };
                 // SAFETY: guest int.
@@ -1595,9 +1643,9 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
     if info == 0 {
         return -EFAULT;
     }
-    let serve = |f: &Child| match kind {
-        P_PID => f.virt == id as u32,
-        P_PGID => tree::group(f.pid).is_none_or(|g| g == id as u32),
+    let serve = |virt: u32, real: u32| match kind {
+        P_PID => virt == id as u32,
+        P_PGID => tree::group(real).is_none_or(|g| g == id as u32),
         _ => true,
     };
     let wants = Wants {
@@ -1618,6 +1666,7 @@ pub fn waitid(kind: u64, id: u64, info: u64, options: u64, rusage: u64) -> i64 {
                     State::Left(code) => (CLD_EXITED, code),
                     State::Dead(signal) => (CLD_KILLED, signal),
                     State::Stopped(signal) => (CLD_STOPPED, signal),
+                    State::Trapped(code) => (CLD_TRAPPED, code),
                     State::Continued => (CLD_CONTINUED, signals::SIGCONT),
                 };
                 let mut si = Info::new(signals::SIGCHLD, como as i32, 0);

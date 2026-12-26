@@ -561,6 +561,9 @@ pub fn replace(p: Program) -> ! {
         install(p, loaded)
     });
     match installed {
+        Ok((entry, sp)) if crate::ptrace::tracee::new_program() => {
+            crate::signals::delivery::begin(entry, sp)
+        }
         // SAFETY: as in `run`.
         Ok((entry, sp)) => unsafe { enter(entry, sp) },
         Err(e) => {

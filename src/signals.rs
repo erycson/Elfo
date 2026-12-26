@@ -4,6 +4,7 @@
 pub mod clocks;
 pub mod delivery;
 
+use crate::ptrace::tracee as ptrace;
 use crate::sys::errno::{EAGAIN, EINTR, EINVAL, EPERM, ESRCH};
 use crate::{limits, mem, process, threads, tree};
 use std::cell::Cell;
@@ -46,6 +47,7 @@ const RLIMIT_SIGPENDING: u64 = 11;
 
 const SIG_DFL: u64 = 0;
 const SIG_IGN: u64 = 1;
+const SA_NOCLDSTOP: u64 = 1;
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
@@ -220,6 +222,11 @@ fn enqueue(target: Option<usize>, mut info: Info) -> bool {
     true
 }
 
+/// Queues `info` for thread `target`, without a word to it.
+pub fn queue_for(target: usize, info: Info) {
+    enqueue(Some(target), info);
+}
+
 /// Position of this thread's next pending signal in `serve`: its own before the process's, the lowest
 /// number first.
 fn position(f: &[Pending], serve: u64) -> Option<usize> {
@@ -285,6 +292,10 @@ pub fn collect_alone() -> bool {
 
 /// Is there a signal with a handler to run on this thread? Those without a handler already take effect here.
 pub fn delivery() -> bool {
+    // A tracer sees every signal, whatever becomes of it.
+    if ptrace::active() && ptrace::me() {
+        return ptrace::due() || position(&queue(), !mask()).is_some();
+    }
     loop {
         let signal = {
             let f = queue();
@@ -308,11 +319,35 @@ fn send_to(target: Option<usize>, info: Info) -> bool {
     if signal == 0 || u64::from(signal) > MAX {
         return true;
     }
-    let a = action(signal)[0];
+    let [a, flags, ..] = action(signal);
+    if signal == SIGCHLD && matches!(info.code, 4..=6) && flags & SA_NOCLDSTOP != 0 {
+        threads::wake_all();
+        return true;
+    }
     let accepted = match target {
         Some(i) => threads::accept(i, bit(signal)).then_some(i),
         None => threads::choose(bit(signal)),
     };
+    if ptrace::active() && signal != SIGKILL {
+        // One that stops and one that goes on do not wait together.
+        let stops = |s| matches!(s, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU);
+        if signal == SIGCONT || stops(signal) {
+            let undone = |s| {
+                if signal == SIGCONT {
+                    stops(s)
+                } else {
+                    s == SIGCONT
+                }
+            };
+            queue().retain(|p| !undone(p.info.signal));
+        }
+        let queued = enqueue(target, info);
+        threads::wake_all();
+        if let Some(i) = accepted {
+            threads::poke(i);
+        }
+        return queued;
+    }
     match accepted {
         // While the process is stopped only SIGKILL takes effect; the rest waits for SIGCONT.
         _ if threads::halted() && signal != SIGKILL => return enqueue(target, info),

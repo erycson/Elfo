@@ -1,14 +1,33 @@
 //! Who may look into another process: `ptrace_may_access` of Linux (kernel/ptrace.c), the
 //! capabilities it compares (security/commoncap.c) and Yama's `ptrace_scope` 1
-//! (security/yama/yama_lsm.c). `ptrace` itself is not here.
+//! (security/yama/yama_lsm.c). `ptrace` itself is in [`tracer`], and what it does to the threads it
+//! traces in [`tracee`].
+
+pub mod table;
+pub mod tracee;
+pub mod tracer;
 
 use crate::{caps, cred, procfs, tree};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
+const EIO: i64 = 5;
 const EINVAL: i64 = 22;
-const ENOSYS: i64 = 38;
+
+/// The options of `PTRACE_SETOPTIONS`: those there are, and those this knows how to do.
+const O_EXITKILL: u32 = 1 << 20;
+const O_MASK: u32 = 0xff | O_EXITKILL | 1 << 21;
+const O_KNOWN: u32 = O_EXITKILL;
+/// `PTRACE_EVENT_STOP`: what a seized thread stops for without a signal.
+const EVENT_STOP: u32 = 128;
+
+/// How a stopped thread goes on.
+mod code {
+    pub const CONT: u32 = 1;
+    pub const LISTEN: u32 = 2;
+    pub const DETACH: u32 = 3;
+}
 
 const CAP_SYS_PTRACE: usize = 19;
 
@@ -146,25 +165,4 @@ pub fn may_attach(real: u32, o: Option<&Seen>) -> bool {
             ANYONE => true,
             pid => tree::real(pid).is_some_and(|t| tree::descends(me, t)),
         }
-}
-
-/// ptrace(request, pid): who may trace is answered as on Linux, but no process is traced here.
-pub fn ptrace(request: u64, pid: u64) -> i64 {
-    const PTRACE_TRACEME: u64 = 0;
-    const PTRACE_ATTACH: u64 = 16;
-    const PTRACE_SEIZE: u64 = 0x4206;
-    if request == PTRACE_TRACEME {
-        return -ENOSYS;
-    }
-    let Some(real) = u32::try_from(pid).ok().and_then(tree::real) else {
-        return -ESRCH;
-    };
-    if !matches!(request, PTRACE_ATTACH | PTRACE_SEIZE) {
-        // It is not traced by the caller.
-        return -ESRCH;
-    }
-    if real == std::process::id() || !procfs::may_attach(real) {
-        return -EPERM;
-    }
-    -ENOSYS
 }

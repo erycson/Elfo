@@ -11,6 +11,7 @@ All notable changes to this project are written here. The format follows
 - The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
 ### Added
 
+- `ptrace`: `PTRACE_TRACEME`, `ATTACH`, `SEIZE`, `INTERRUPT`, `LISTEN`, `CONT`, `DETACH`, `KILL`, `GETSIGINFO` and `SETSIGINFO`; `wait4` and `waitid` tell the tracer of the stops, also of a process that is not its child.
 - `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
 - `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
   `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.

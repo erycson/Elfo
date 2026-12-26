@@ -161,12 +161,14 @@ int main(int argc, char **argv) {
     printf("dumpable on %ld\n", tell('d', 1));
     look("parent", t);
 
-    printf("trace: me %ld attach %ld seize %ld nobody %ld cont %ld\n",
-           done(syscall(SYS_ptrace, PTRACE_TRACEME, 0, 0, 0)),
+    printf("trace: attach %ld seize %ld nobody %ld cont %ld",
            done(syscall(SYS_ptrace, PTRACE_ATTACH, 1, 0, 0)),
            done(syscall(SYS_ptrace, PTRACE_SEIZE, t, 0, 0)),
            done(syscall(SYS_ptrace, PTRACE_ATTACH, 999999, 0, 0)),
            done(syscall(SYS_ptrace, PTRACE_CONT, t, 0, 0)));
+    syscall(SYS_ptrace, PTRACE_INTERRUPT, t, 0, 0);
+    waitpid(t, 0, 0);
+    printf(" detach %ld\n", done(syscall(SYS_ptrace, PTRACE_DETACH, t, 0, 0)));
 
     // It took the ids of another user: also those of that user are kept out.
     printf("setuid %ld", tell('u', 1000));

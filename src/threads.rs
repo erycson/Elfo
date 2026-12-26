@@ -92,6 +92,9 @@ pub struct Line {
     held: AtomicU32,
     /// The name of a thread other than the leader (see [`name_of`]).
     name: Name,
+    /// The entry of `ptrace::table` that traces it, plus one, and what it has to stop for.
+    tracee: AtomicU32,
+    traps: AtomicU32,
 }
 
 impl Line {
@@ -113,6 +116,8 @@ impl Line {
             waiting: AtomicBool::new(false),
             held: AtomicU32::new(0),
             name: [AtomicU64::new(0), AtomicU64::new(0)],
+            tracee: AtomicU32::new(0),
+            traps: AtomicU32::new(0),
         }
     }
 }
@@ -201,6 +206,8 @@ fn occupy(i: usize, leader: bool) {
     l.sched.store(0, SeqCst);
     l.mask.store(0, SeqCst);
     l.hijacked_rip.store(0, SeqCst);
+    l.tracee.store(0, SeqCst);
+    l.traps.store(0, SeqCst);
     l.host.store(host_top(RSP_HOST.get()), SeqCst);
     l.inside.store(false, SeqCst);
     l.waiting.store(false, SeqCst);
@@ -511,7 +518,7 @@ fn close(l: &Line) {
         }
         loop {
             let held = STOPPED.load(SeqCst);
-            if held == 0 {
+            if !holds(l, held) {
                 break;
             }
             // SAFETY: the address of a static, compared with a local of the same size.
@@ -525,7 +532,7 @@ fn close(l: &Line) {
             };
         }
         l.inside.store(true, SeqCst);
-        if !STOPPING.load(SeqCst) && !halted() {
+        if !STOPPING.load(SeqCst) && !holds(l, STOPPED.load(SeqCst)) {
             break;
         }
         l.inside.store(false, SeqCst);
@@ -536,6 +543,42 @@ fn close(l: &Line) {
 /// What holds the guest threads, a bit each in `STOPPED`: a stop signal, and `docker pause`.
 const BY_SIGNAL: u32 = 1;
 const BY_FREEZER: u32 = 2;
+
+/// Does `by`, of [`STOPPED`], hold this thread? A traced one stops for its tracer instead.
+fn holds(l: &Line, by: u32) -> bool {
+    by & !BY_SIGNAL != 0 || by != 0 && !crate::ptrace::tracee::traced(place(l))
+}
+
+fn place(l: &Line) -> usize {
+    (std::ptr::from_ref(l) as usize - LINES.as_ptr() as usize) / size_of::<Line>()
+}
+
+pub fn tracee_of(i: usize) -> &'static AtomicU32 {
+    &LINES[i].tracee
+}
+
+/// See `ptrace::tracee`.
+pub fn traps_of(i: usize) -> &'static AtomicU32 {
+    &LINES[i].traps
+}
+
+/// Thread `i` is traced from now on: the stop of the process lets go of it.
+pub fn release(i: usize) {
+    // SAFETY: only wakes the threads waiting on this address.
+    unsafe { WakeByAddressAll(STOPPED.as_ptr() as *const c_void) };
+    if !frozen() {
+        resume(&LINES[i]);
+    }
+}
+
+/// Undoes [`hold`].
+fn resume(l: &Line) {
+    let held = l.held.swap(0, SeqCst);
+    if held != 0 && held == l.id.load(SeqCst) {
+        // SAFETY: the thread suspended there, which cannot have ended.
+        unsafe { ResumeThread(l.handle.load(SeqCst) as HANDLE) };
+    }
+}
 
 /// Whether a signal has the process stopped.
 pub fn stopped() -> bool {
@@ -570,7 +613,11 @@ fn hold_all(by: u32) {
     /// gate stops it then.
     const LOOKS: u32 = 1000;
     STOPPED.fetch_or(by, SeqCst);
-    for l in lines() {
+    for (i, l) in lines().iter().enumerate() {
+        if by == BY_SIGNAL && crate::ptrace::tracee::traced(i) {
+            crate::ptrace::tracee::trap(i, crate::ptrace::tracee::GROUP);
+            continue;
+        }
         let (mut turns, mut looks) = (0, 0);
         while l.id.load(SeqCst) != 0 && looks < LOOKS {
             if l.id.load(SeqCst) == BEING_BORN || l.inside.load(SeqCst) {
@@ -630,17 +677,16 @@ pub fn thaw() {
 
 /// Lets the guest threads run again, unless something else holds them.
 fn let_go(by: u32) {
-    if STOPPED.fetch_and(!by, SeqCst) & !by != 0 {
-        return;
-    }
+    let left = STOPPED.fetch_and(!by, SeqCst) & !by;
     // SAFETY: only wakes the threads waiting on this address.
     unsafe { WakeByAddressAll(STOPPED.as_ptr() as *const c_void) };
     let _p = port_host();
-    for l in lines() {
-        let held = l.held.swap(0, SeqCst);
-        if held != 0 && held == l.id.load(SeqCst) {
-            // SAFETY: the thread suspended above, which cannot have ended.
-            unsafe { ResumeThread(l.handle.load(SeqCst) as HANDLE) };
+    for (i, l) in lines().iter().enumerate() {
+        if !holds(l, left) {
+            resume(l);
+        }
+        if by == BY_SIGNAL && crate::ptrace::tracee::traced(i) {
+            crate::ptrace::tracee::goes_on(i);
         }
     }
 }
@@ -751,6 +797,7 @@ pub fn alone() -> bool {
 }
 
 pub fn in_child() {
+    crate::ptrace::tracee::in_child();
     for (i, l) in lines().iter().enumerate() {
         if i != EU.get() && l.id.load(SeqCst) != 0 {
             release_slot(l);
@@ -917,6 +964,7 @@ pub fn exit(code: u64) -> i64 {
     if !my().is_some_and(|l| l.leader.load(SeqCst)) {
         tree::drop_task();
     }
+    crate::ptrace::tracee::thread_ends(code as u32);
     LEAVING.set(true);
     0
 }
@@ -938,6 +986,7 @@ pub extern "win64" fn end() -> ! {
     {
         let _d = enter();
         let tid = gettid();
+        crate::ptrace::tracer::thread_ends(tid);
         for (addr, len) in DEFERRED.take() {
             crate::mm::munmap(addr, len);
         }

@@ -180,6 +180,8 @@ struct Table {
     /// used.
     unreaped: [unreaped::Entry; SLOTS],
     unreaped_top: AtomicUsize,
+    /// Who traces whom.
+    tracees: crate::ptrace::table::Table,
     /// Children on their way to a subreaper, whose parent is ending.
     adoptions: [Adoption; ADOPTIONS],
     slots: [Slot; SLOTS],
@@ -667,6 +669,7 @@ static RECEIVING: Mutex<()> = Mutex::new(());
 /// counting a child's end: what it sent before exiting arrives first, as on Linux.
 pub fn receive() {
     let Some(t) = table() else { return };
+    crate::ptrace::tracee::look();
     receive_signals(t);
     if t.slots[MY.load(SeqCst)].warning_mq.swap(0, SeqCst) != 0 {
         crate::sysv::delivery_warnings_mq();
@@ -713,6 +716,26 @@ pub fn wake(pid: u32) {
 }
 
 /// Wakes the thread that brings in the signals of process `pid`, of table `t`.
+pub fn tracees() -> Option<&'static crate::ptrace::table::Table> {
+    table().map(|t| &t.tracees)
+}
+
+/// The name of the event of an entry of [`tracees`]. No process has such a pid.
+pub fn event_of_tracee(k: u32) -> Vec<u16> {
+    name_event(table().map_or(0, |t| t.root.load(SeqCst)), 1 << 31 | k)
+}
+
+/// Tells process `pid` what happened to a thread it traces.
+pub fn notify(pid: u32, info: Info) {
+    send_to(pid, info);
+}
+
+/// The signal that has this process stopped.
+pub fn stopped_by() -> Option<u32> {
+    let s = slot(self_pid())?.stop.load(SeqCst);
+    (s & !CONTINUED != 0).then_some(s & 0xff)
+}
+
 fn ring(t: &Table, pid: u32) {
     // SAFETY: NUL-terminated name; handle opened and closed here.
     unsafe {
@@ -1809,6 +1832,8 @@ pub fn send_signal(pid: u32, info: Info) -> i64 {
             }
             0
         }
+        // Who traces it has a say.
+        SIGSTOP if crate::ptrace::table::traced(pid) => send_to(pid, info),
         SIGSTOP => {
             stop(pid, SIGSTOP);
             0

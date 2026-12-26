@@ -148,9 +148,9 @@ static int own(void) {
     }
     check("reached at any time", ok && !got);
 
-    // As in a container, that has no such privilege: nobody else can set those registers.
+    // Only a tracer sets those registers, and nobody traces itself.
     errno = 0;
-    check("ptrace", ptrace(PTRACE_TRACEME, 0, 0, 0) == -1);
+    check("ptrace", ptrace(PTRACE_POKEUSER, getpid(), 848, own) == -1);
     printf("ptrace: %s\n", strerror(errno));
     // struct perf_event_attr of a breakpoint: type 5, size, ..., bp_type, bp_addr, bp_len.
     unsigned int attr[32] = {5, 128};
