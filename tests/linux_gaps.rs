@@ -127,3 +127,9 @@ off: waitpid=-1 No child process
 ";
     assert_eq!(out, expected);
 }
+
+#[test]
+fn locked_memory_page_tables_and_thread_self() {
+    let (stdout, _) = output("musl/memlock", &[], &[]);
+    assert_eq!(stdout, "end 0\n");
+}

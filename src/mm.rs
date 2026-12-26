@@ -23,12 +23,15 @@
 //!
 //! Lock order: file table -> STATE -> temp FS node.
 
+mod lock;
+pub use lock::{locked_bytes, mlock, mlockall, munlock, munlockall};
+
 use crate::files::{MapSrc, Source};
 use crate::maps::{self, Behind};
 use crate::ram::RamNode;
 use crate::rewrite::{Points, arrive};
 use crate::section::{self, Section};
-use crate::sys::errno::{EACCES, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
+use crate::sys::errno::{EACCES, EAGAIN, EEXIST, EFAULT, EINVAL, ENOMEM, ENXIO, EOPNOTSUPP, EPERM};
 use crate::{breakpoints, files, rewrite, room, trace, veh};
 use iced_x86::{Code, Decoder, DecoderOptions};
 use std::cell::Cell;
@@ -257,6 +260,8 @@ struct Vma {
     /// Where it starts in the file of a program copied when it was loaded.
     program: Option<u64>,
     obj: Obj,
+    /// `VM_LOCKED` (see [`lock`]).
+    locked: bool,
 }
 
 struct State {
@@ -294,6 +299,9 @@ struct State {
     arrivals: BTreeMap<u64, u64>,
     /// Loaded images the next execve may take over, as long as nothing here touches them.
     images: Vec<Watched>,
+    /// `mlockall(MCL_FUTURE)`: new mappings are locked, and without `MCL_ONFAULT` populated.
+    lock_future: bool,
+    populate_future: bool,
 }
 
 /// A page with bytes of a `syscall` that may be one or not.
@@ -670,6 +678,7 @@ fn join_vmas(st: &mut State, a: u64, b: u64) {
         if x.end == k
             && x.prot == y.prot
             && x.name == y.name
+            && x.locked == y.locked
             && x.obj.follow(&y.obj, k - current)
             && x.program.map(|o| o + (k - current)) == y.program
         {
@@ -698,6 +707,7 @@ fn register(st: &mut State, addr: u64, len: u64, prot: u64, name: &str, obj: Obj
             name: name.to_string(),
             program: None,
             obj,
+            locked: st.lock_future,
         },
     );
     join_vmas(st, addr, end);
@@ -1339,6 +1349,7 @@ pub fn thread_born() {
 
 /// In the child of a `fork`, whose thread is new to Windows.
 pub fn in_child() {
+    lock::in_child();
     crate::others::in_child();
     thread_born();
 }
@@ -1715,6 +1726,8 @@ pub fn init() -> Result<(), String> {
         spare: Vec::new(),
         arrivals: BTreeMap::new(),
         images: Vec::new(),
+        lock_future: false,
+        populate_future: false,
     };
     allocate_anon(&mut st, base, HEAP_RESERVE)
         .map_err(|e| format!("could not reserve the heap (errno {e})"))?;
@@ -1741,6 +1754,7 @@ pub fn reset(keep: &[u64]) -> Result<Vec<u64>, String> {
         }
         st.vmas.clear();
         st.dirty.clear();
+        (st.lock_future, st.populate_future) = (false, false);
         if !st.stops.is_empty() {
             for o in std::mem::take(&mut st.stops) {
                 section::protect(o.page, PAGE, o.gate.closed())
@@ -2024,6 +2038,10 @@ fn patch_views(a: u64, b: u64) -> Result<(), i64> {
 /// of its section (shared, or copy-on-write when private). Executable and loader-generated
 /// files become a copy in private memory.
 pub fn mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
+    lock::mapping(len, flags, || map_new(addr, len, prot, flags, fd, off))
+}
+
+fn map_new(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
     if len == 0 || !off.is_multiple_of(PAGE) {
         return -EINVAL;
     }
@@ -2374,6 +2392,9 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
             e => return e,
         }
     }
+    if new_len > old_len && !lock::may_grow(old, new_len - old_len) {
+        return -EAGAIN;
+    }
     // Where there is code to patch.
     let mut code = None;
     let r = state(|st| -> Result<u64, i64> {
@@ -2471,6 +2492,8 @@ pub fn mremap(old: u64, old_len: u64, new_len: u64, flags: u64, destination: u64
             }
         }
         code = code.filter(|_| matches!(v.obj, Obj::File(_)));
+        // What moves or grows stays as locked as it was.
+        lock::mark(st, new, new + new_len, v.locked);
         Ok(new)
     });
     match (r, code) {
@@ -2878,6 +2901,9 @@ pub fn madvise(addr: u64, len: u64, advice: u64) -> i64 {
         if spans.iter().map(|t| t.1 - t.0).sum::<u64>() < len {
             return Err(-ENOMEM);
         }
+        if matches!(advice, MADV_DONTNEED | MADV_FREE) && lock::any(st, addr, end) {
+            return Err(-EINVAL);
+        }
         for (a, b, obj) in spans {
             if advice == MADV_DONTNEED && !(matches!(obj, Obj::File(_)) && runs(st, a)) {
                 restore_points(st, a, b)?;
@@ -2986,6 +3012,7 @@ fn give_back(addr: u64, len: u64, lazy: bool) -> Result<(), i64> {
 
 /// brk(addr): addr == 0 queries the current break; failure returns the current break (Linux semantics).
 pub fn brk(addr: u64) -> i64 {
+    let limit = lock::future_limit();
     state(|st| {
         if addr == 0 || addr < st.heap_base || addr > st.heap_base + HEAP_RESERVE {
             return st.brk as i64;
@@ -2993,7 +3020,7 @@ pub fn brk(addr: u64) -> i64 {
         let want = align_up(addr, PAGE);
         if want > st.heap_committed {
             let (from, n) = (st.heap_committed, want - st.heap_committed);
-            if commit_rw(from, n).is_err() {
+            if st.lock_future && lock::over(st, n, limit) || commit_rw(from, n).is_err() {
                 return st.brk as i64;
             }
             st.heap_committed = want;
@@ -3355,6 +3382,7 @@ pub struct Region {
     pub line: String,
     /// The `VmFlags` of smaps.
     pub flags: String,
+    pub locked: bool,
 }
 
 /// What the pages of a mapping are counted as.
@@ -3455,7 +3483,11 @@ fn region(start: u64, r: &Vma) -> Region {
     if r.name == "[stack]" {
         flags.push_str("gd ");
     }
+    if r.locked {
+        flags.push_str("lo ");
+    }
     Region {
+        locked: r.locked,
         start,
         end: r.end,
         kind: r.kind(),

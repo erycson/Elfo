@@ -561,6 +561,17 @@ fn parts(guest: &str) -> Option<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
+    // `thread-self` is the folder of the calling thread.
+    if v.first().is_some_and(|f| f == "thread-self") {
+        v.splice(
+            ..1,
+            [
+                "self".into(),
+                "task".into(),
+                crate::threads::gettid().to_string(),
+            ],
+        );
+    }
     let me = pid_text();
     if let Some(first) = v.first_mut() {
         if *first == me {
@@ -764,6 +775,9 @@ Gid:	0	0	0	0
 
 /// Readlink target for entries that are links in /proc.
 pub fn link(guest: &str) -> Option<String> {
+    if guest.trim_end_matches('/') == "/proc/thread-self" {
+        return Some(format!("{}/task/{}", pid_text(), crate::threads::gettid()));
+    }
     let p = parts(guest)?;
     let p: Vec<&str> = p.iter().map(String::as_str).collect();
     match p.as_slice() {
@@ -795,7 +809,7 @@ pub fn link(guest: &str) -> Option<String> {
 
 /// /proc entries at the root: the process itself (self and pid), and the system files.
 fn root_entries() -> Vec<(String, u8)> {
-    let mut v = vec![("self".into(), DT_LNK)];
+    let mut v = vec![("self".into(), DT_LNK), ("thread-self".into(), DT_LNK)];
     if crate::tree::has_init() {
         v.push(("1".into(), DT_DIR));
     }
@@ -1360,9 +1374,11 @@ fn cpu_list(mask: u64) -> String {
 }
 
 fn memory_lines(m: &smaps::Memory, peak_size: u64, peak_rss: u64) -> String {
+    let locked = mm::locked_bytes();
     [
         ("VmPeak", peak_size),
         ("VmSize", m.size),
+        ("VmLck", locked),
         // Nothing here pins pages (`pinned_vm`, for devices).
         ("VmPin", 0),
         ("VmHWM", peak_rss),
@@ -1374,6 +1390,7 @@ fn memory_lines(m: &smaps::Memory, peak_size: u64, peak_rss: u64) -> String {
         ("VmStk", m.stack),
         ("VmExe", m.text),
         ("VmLib", m.library),
+        ("VmPTE", m.page_tables),
         ("VmSwap", m.swap),
     ]
     .iter()

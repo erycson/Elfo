@@ -7,6 +7,7 @@
 //! own is still resident, but not `Referenced`, until it is only in the page file (`Swap`).
 
 use crate::mm::{self, Kind};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -66,7 +67,6 @@ struct Sums {
     private_clean: u64,
     private_dirty: u64,
     anonymous: u64,
-    locked: u64,
     pss_shared: u64,
     referenced: u64,
     swap: u64,
@@ -115,9 +115,6 @@ impl Sums {
         if anonymous {
             self.anonymous += PAGE;
         }
-        if attributes >> 22 & 1 != 0 {
-            self.locked += PAGE;
-        }
     }
 
     fn add(&mut self, o: &Sums) {
@@ -130,14 +127,14 @@ impl Sums {
         self.private_clean += o.private_clean;
         self.private_dirty += o.private_dirty;
         self.anonymous += o.anonymous;
-        self.locked += o.locked;
         self.pss_shared += o.pss_shared;
         self.referenced += o.referenced;
         self.swap += o.swap;
     }
 }
 
-fn measure(start: u64, end: u64, kind: Kind) -> Sums {
+/// `mapped`: told of the pages that have an entry in the page tables.
+fn measure(start: u64, end: u64, kind: Kind, mut mapped: impl FnMut(u64)) -> Sums {
     let mut sums = Sums::default();
     let mut pages = [Page {
         address: 0,
@@ -183,7 +180,11 @@ fn measure(start: u64, end: u64, kind: Kind) -> Sums {
             };
             if status >= 0 {
                 for p in &pages[..n] {
+                    let before = sums.rss + sums.swap;
                     sums.page(kind, p.attributes);
+                    if sums.rss + sums.swap != before {
+                        mapped(p.address);
+                    }
                 }
             }
             at += n as u64 * PAGE;
@@ -191,6 +192,15 @@ fn measure(start: u64, end: u64, kind: Kind) -> Sums {
         at = next;
     }
     sums
+}
+
+/// The first page of `[start, end)` that has an entry in the page tables.
+pub fn lowest_mapped(start: u64, end: u64) -> Option<u64> {
+    let mut lowest = None;
+    measure(start, end, Kind::Anonymous, |page| {
+        lowest.get_or_insert(page);
+    });
+    lowest
 }
 
 fn line(s: &mut String, name: &str, bytes: u64) {
@@ -202,7 +212,7 @@ fn line(s: &mut String, name: &str, bytes: u64) {
 }
 
 /// The lines smaps and smaps_rollup share.
-fn residency(s: &mut String, m: &Sums, rollup: bool) {
+fn residency(s: &mut String, m: &Sums, rollup: bool, locked: u64) {
     line(s, "Rss", m.rss);
     line(s, "Pss", m.pss / 8);
     if rollup {
@@ -230,7 +240,7 @@ fn residency(s: &mut String, m: &Sums, rollup: bool) {
     line(s, "Swap", m.swap);
     // What is paged out is of this process alone.
     line(s, "SwapPss", m.swap);
-    line(s, "Locked", m.locked);
+    line(s, "Locked", locked / 8);
 }
 
 /// The memory of the process in `status`, `stat` and `statm`, in bytes.
@@ -247,11 +257,33 @@ pub struct Memory {
     /// Code of the program, and other code.
     pub text: u64,
     pub library: u64,
+    pub page_tables: u64,
 }
 
 impl Memory {
     pub fn resident(&self) -> u64 {
         self.anonymous + self.file + self.shared
+    }
+}
+
+/// The page tables x86-64 takes to map pages, but for the top one, which `mm_pgtables_bytes`
+/// does not count: a table of 4 KB for each 2 MB with a page mapped, one above for each 1 GB and
+/// one for each 512 GB.
+#[derive(Default)]
+struct Tables([BTreeSet<u64>; 3]);
+
+impl Tables {
+    fn map(&mut self, page: u64) {
+        let [pte, pmd, pud] = &mut self.0;
+        // Pages come in order: most are under the table of the one before.
+        if pte.last() != Some(&(page >> 21)) && pte.insert(page >> 21) {
+            pmd.insert(page >> 30);
+            pud.insert(page >> 39);
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.iter().map(|t| t.len() as u64 * PAGE).sum()
     }
 }
 
@@ -277,9 +309,10 @@ pub fn memory() -> Memory {
     }
     let start = Instant::now();
     let mut m = Memory::default();
+    let mut tables = Tables::default();
     for e in mm::extents() {
         let size = e.end - e.start;
-        let s = measure(e.start, e.end, e.kind);
+        let s = measure(e.start, e.end, e.kind, |page| tables.map(page));
         m.size += size;
         m.swap += s.swap;
         if e.kind == Kind::Shared {
@@ -301,6 +334,7 @@ pub fn memory() -> Memory {
             } += size;
         }
     }
+    m.page_tables = tables.bytes();
     *last = Some((m, Instant::now(), start.elapsed()));
     m
 }
@@ -308,12 +342,12 @@ pub fn memory() -> Memory {
 pub fn smaps() -> String {
     let mut s = String::new();
     for r in mm::regions() {
-        let m = measure(r.start, r.end, r.kind);
+        let m = measure(r.start, r.end, r.kind, |_| {});
         s.push_str(&r.line);
         line(&mut s, "Size", r.end - r.start);
         line(&mut s, "KernelPageSize", PAGE);
         line(&mut s, "MMUPageSize", PAGE);
-        residency(&mut s, &m, false);
+        residency(&mut s, &m, false, if r.locked { m.pss } else { 0 });
         s.push_str("THPeligible:    0\nVmFlags: ");
         s.push_str(&r.flags);
         s.push('\n');
@@ -324,8 +358,11 @@ pub fn smaps() -> String {
 pub fn rollup() -> String {
     let regions = mm::regions();
     let mut all = Sums::default();
+    let mut locked = 0;
     for r in &regions {
-        all.add(&measure(r.start, r.end, r.kind));
+        let sums = measure(r.start, r.end, r.kind, |_| {});
+        locked += if r.locked { sums.pss } else { 0 };
+        all.add(&sums);
     }
     let (first, last) = regions
         .iter()
@@ -334,6 +371,6 @@ pub fn rollup() -> String {
         "{:08x}-{last:08x} ---p 00000000 00:00 0                          [rollup]\n",
         first.min(last)
     );
-    residency(&mut s, &all, true);
+    residency(&mut s, &all, true, locked);
     s
 }

@@ -9,6 +9,11 @@ All notable changes to this project are written here. The format follows
 ### Changed
 
 - The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
+### Added
+
+- `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
+- `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
+  `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.
 
 ## [0.2.4] - 2026-12-25
 

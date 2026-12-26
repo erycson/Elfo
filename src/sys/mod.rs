@@ -608,8 +608,13 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         275 => misc::splice(a),
         310 => misc::process_vm(a, false),
         311 => misc::process_vm(a, true),
-        // mlock, munlock, mlockall, munlockall and mlock2: nothing leaves memory because of them.
-        149..=152 | 325 => 0,
+        // mlock, munlock, mlockall, munlockall and mlock2: nothing leaves memory because of them,
+        // but what is locked is kept and shown.
+        149 => mm::mlock(a[0], a[1], 0),
+        325 => mm::mlock(a[0], a[1], a[2]),
+        150 => mm::munlock(a[0], a[1]),
+        151 => mm::mlockall(a[0]),
+        152 => mm::munlockall(),
         SYS_EPOLL_CREATE => crate::files::wait::create(0),
         SYS_EPOLL_CREATE1 => crate::files::wait::create(a[0]),
         SYS_EPOLL_CTL => wait::epoll_ctl(a[0], a[1], a[2], a[3]),
