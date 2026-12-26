@@ -3,6 +3,7 @@
 
 use super::fifo::{self, Fifo};
 use super::inotify::Inotify;
+use super::memory::Memory;
 use super::meta::{S_IFIFO, Stat};
 use crate::audio::alsa::Sound;
 use crate::ram::{RamNode, common};
@@ -25,6 +26,7 @@ const QUEUE: u64 = 4;
 const WATCH: u64 = 5;
 const QUEUE_MQ: u64 = 6;
 const SOUND: u64 = 7;
+const MEMORY: u64 = 8;
 const TFD_TIMER_ABSTIME: u64 = 1;
 
 enum Kind {
@@ -48,6 +50,8 @@ enum Kind {
     Mq(QueueMq),
     /// A device of the sound card.
     Sound(Sound),
+    /// `/proc/<pid>/mem`.
+    Memory(Memory),
 }
 
 pub struct Object {
@@ -142,6 +146,18 @@ impl Object {
         Object::new(Kind::Sound(s), without_wait)
     }
 
+    pub fn of_memory(m: Memory) -> Arc<Object> {
+        Object::new(Kind::Memory(m), false)
+    }
+
+    /// The memory of a process, if it is that.
+    pub fn memory(&self) -> Option<&Memory> {
+        match &self.kind {
+            Kind::Memory(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// The sound device, if it is one.
     pub fn device(&self) -> Option<&Sound> {
         match &self.kind {
@@ -203,6 +219,10 @@ impl Object {
                 let (what, no) = s.export();
                 ([SOUND, esp | what, no], None)
             }
+            Kind::Memory(m) => {
+                let (mode, real) = m.export();
+                ([MEMORY, esp | mode, real], None)
+            }
             Kind::Mq(q) => {
                 let mode = u64::from(q.read) | u64::from(q.write) << 1;
                 ([QUEUE_MQ, esp | mode, q.in_flight()], None)
@@ -223,6 +243,7 @@ impl Object {
                 node: RamNode::receive(x),
                 semaphore: data & 0xff != 0,
             },
+            MEMORY => Kind::Memory(Memory::import(data & 0xff, x)),
             SOUND => Kind::Sound(Sound::import(data & 0xff, x)),
             CLOCK => Kind::Clock {
                 node: RamNode::receive(x),
@@ -245,6 +266,7 @@ impl Object {
             Kind::Inotify(_) => "anon_inode:inotify".into(),
             Kind::Mq(_) => "anon_inode:[mqueue]".into(),
             Kind::Sound(s) => s.name(),
+            Kind::Memory(m) => m.name().into(),
         }
     }
 
@@ -273,6 +295,7 @@ impl Object {
             Kind::Fifo(f) => (f.read, f.write),
             Kind::Inotify(_) => (true, false),
             Kind::Mq(q) => (q.read, q.write),
+            Kind::Memory(m) => m.access(),
             _ => (true, true),
         }
     }
@@ -321,6 +344,7 @@ impl Object {
             Kind::Fifo(f) => f.ready(),
             Kind::Inotify(i) => (i.ready(), false),
             Kind::Mq(q) => q.ready(),
+            Kind::Memory(_) => (true, true),
             Kind::Sound(s) => {
                 // It asks Windows, which takes its time.
                 drop(_t);
@@ -388,6 +412,9 @@ impl Object {
         if let Kind::Sound(s) = &self.kind {
             return s.read(buf, self.without_wait.load(Relaxed));
         }
+        if let Kind::Memory(m) = &self.kind {
+            return m.read(buf);
+        }
         if buf.len() < 8 {
             return -EINVAL;
         }
@@ -412,6 +439,7 @@ impl Object {
             | Kind::Fifo(_)
             | Kind::Inotify(_)
             | Kind::Mq(_)
+            | Kind::Memory(_)
             | Kind::Sound(_) => {
                 return -EINVAL;
             }
@@ -430,6 +458,9 @@ impl Object {
         }
         if let Kind::Sound(s) = &self.kind {
             return s.write(data, self.without_wait.load(Relaxed));
+        }
+        if let Kind::Memory(m) = &self.kind {
+            return m.write(data);
         }
         let Kind::Event { node, .. } = &self.kind else {
             return -EINVAL;

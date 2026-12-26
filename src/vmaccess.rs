@@ -4,10 +4,15 @@
 //! decided by the mappings of the process that owns the memory, which makes it ready; the bytes
 //! then move with `Nt*VirtualMemory`, which never lifts a protection (`WriteProcessMemory` does).
 //!
+//! A tracer goes past the protections ([`peek`], [`poke`]): there the owner itself moves the bytes.
+//!
 //! Another process is asked on a pipe, which it starts to serve when first rung. One stopped by a
 //! signal answers too: only the threads of the program stop.
 
-use crate::{mm, peer, threads};
+use crate::{
+    mm::{self, outside},
+    peer, threads,
+};
 use std::ffi::c_void;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -50,10 +55,11 @@ struct Target {
 }
 
 impl Target {
-    /// How many of the `len` bytes at `addr` may be read (or written), made ready.
-    fn reach(&self, addr: u64, len: usize, write: bool) -> usize {
+    /// How many of the `len` bytes at `addr` may be read (or written), made ready, and whether
+    /// they are code that the loader changed.
+    fn reach(&self, addr: u64, len: usize, write: bool) -> (usize, bool) {
         match self.other {
-            None => mm::reach(addr, len as u64, write) as usize,
+            None => (mm::reach(addr, len as u64, write) as usize, false),
             Some(pid) => ask(pid, addr, len, write),
         }
     }
@@ -72,33 +78,103 @@ fn pipe(pid: u32) -> String {
     format!("memory-{pid}")
 }
 
+/// What is asked: an address, a length, one of these and, for the last, what to write.
+const REACH_READ: u8 = 0;
+const REACH_WRITE: u8 = 1;
+const PEEK: u8 = 2;
+const POKE: u8 = 3;
+const HEAD: usize = 17;
+
 /// Another process rang: from now on this one answers for its memory. False
 /// if it cannot.
 pub fn serve() -> bool {
     peer::serve(&pipe(std::process::id()), |asked| {
-        let Ok(asked) = <[u8; 17]>::try_from(asked) else {
+        let Some((head, data)) = asked.split_first_chunk::<HEAD>() else {
             return Vec::new();
         };
-        let number = |at: usize| u64::from_le_bytes(asked[at..at + 8].try_into().expect("8"));
+        let number = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("8"));
+        let (addr, len) = (number(0), number(8));
         // Fork waits for it: the lock of the memory must not be cloned while held.
         let _p = threads::port_host();
-        mm::reach(number(0), number(8), asked[16] != 0)
-            .to_le_bytes()
-            .to_vec()
+        match head[16] {
+            PEEK => {
+                let mut out = vec![0; (len as usize).min(CHUNK)];
+                let n = outside::peek(addr, &mut out);
+                out.truncate(n);
+                out
+            }
+            POKE => (outside::poke(addr, data) as u64).to_le_bytes().to_vec(),
+            write => {
+                let n = mm::reach(addr, len, write == REACH_WRITE);
+                let changed = write == REACH_READ && outside::changed(addr, n);
+                let mut out = n.to_le_bytes().to_vec();
+                out.push(u8::from(changed));
+                out
+            }
+        }
     })
 }
 
-/// [`mm::reach`] in process `pid`.
-fn ask(pid: u32, addr: u64, len: usize, write: bool) -> usize {
-    let mut request = [0u8; 17];
-    request[..8].copy_from_slice(&addr.to_le_bytes());
-    request[8..16].copy_from_slice(&(len as u64).to_le_bytes());
-    request[16] = u8::from(write);
-    threads::run_blocking(|| {
-        peer::ask_process(pid, &pipe(pid), &request, ANSWER)
-            .and_then(|reply| <[u8; 8]>::try_from(reply).ok())
-            .map_or(0, |reply| (u64::from_le_bytes(reply) as usize).min(len))
-    })
+fn send(pid: u32, addr: u64, len: usize, what: u8, data: &[u8]) -> Option<Vec<u8>> {
+    let mut request = Vec::with_capacity(HEAD + data.len());
+    request.extend_from_slice(&addr.to_le_bytes());
+    request.extend_from_slice(&(len as u64).to_le_bytes());
+    request.push(what);
+    request.extend_from_slice(data);
+    threads::run_blocking(|| peer::ask_process(pid, &pipe(pid), &request, ANSWER))
+}
+
+/// [`mm::reach`] in process `pid`, and whether the loader changed something there.
+fn ask(pid: u32, addr: u64, len: usize, write: bool) -> (usize, bool) {
+    let what = if write { REACH_WRITE } else { REACH_READ };
+    let reply = send(pid, addr, len, what, &[]);
+    let Some(reply) = reply.and_then(|r| <[u8; 9]>::try_from(r).ok()) else {
+        return (0, false);
+    };
+    let n = u64::from_le_bytes(reply[..8].try_into().expect("8"));
+    ((n as usize).min(len), reply[8] != 0)
+}
+
+/// The memory of process `pid` at `addr` as its program has it, whatever the protection. Returns
+/// how many bytes there were.
+pub fn peek(pid: u32, addr: u64, out: &mut [u8]) -> usize {
+    let mut done = 0;
+    for part in out.chunks_mut(CHUNK) {
+        let at = addr.wrapping_add(done as u64);
+        let n = if pid == std::process::id() {
+            outside::peek(at, part)
+        } else {
+            let got = send(pid, at, part.len(), PEEK, &[]).unwrap_or_default();
+            let n = got.len().min(part.len());
+            part[..n].copy_from_slice(&got[..n]);
+            n
+        };
+        done += n;
+        if n < part.len() {
+            break;
+        }
+    }
+    done
+}
+
+/// Writes `data` there. Returns how many bytes could be.
+pub fn poke(pid: u32, addr: u64, data: &[u8]) -> usize {
+    let mut done = 0;
+    for part in data.chunks(CHUNK) {
+        let at = addr.wrapping_add(done as u64);
+        let n = if pid == std::process::id() {
+            outside::poke(at, part)
+        } else {
+            send(pid, at, part.len(), POKE, part)
+                .and_then(|r| <[u8; 8]>::try_from(r).ok())
+                .map_or(0, |r| u64::from_le_bytes(r) as usize)
+        };
+        done += n;
+        if n < part.len() {
+            break;
+        }
+    }
+    done
 }
 
 /// Copies `buffer.len()` bytes at most from `from` in one process to `to` in another; returns how
@@ -123,6 +199,22 @@ fn transfer(from: (HANDLE, u64), to: (HANDLE, u64), buffer: &mut [u8]) -> usize 
                 &mut written,
             );
         }
+    }
+    written
+}
+
+/// Writes `data` at `to`; returns how much got there.
+fn transfer_in(data: &[u8], to: (HANDLE, u64)) -> usize {
+    let mut written = 0;
+    // SAFETY: the kernel checks the guest range.
+    unsafe {
+        NtWriteVirtualMemory(
+            to.0,
+            to.1 as *mut c_void,
+            data.as_ptr().cast(),
+            data.len(),
+            &mut written,
+        );
     }
     written
 }
@@ -159,12 +251,15 @@ pub fn copy(pid: u32, local: &[(u64, usize)], remote: &[(u64, usize)], write: bo
             if n == 0 {
                 break;
             }
-            let far = target.reach(r, n, write);
+            let (far, changed) = target.reach(r, n, write);
             let m = mm::reach(l, far as u64, !write) as usize;
             let (near, far) = ((own, l), (target.handle, r));
             let (from, to) = if write { (near, far) } else { (far, near) };
             moved = if m == 0 {
                 0
+            } else if changed {
+                let n = peek(pid, r, &mut buffer[..m]);
+                transfer_in(&buffer[..n], (own, l))
             } else {
                 transfer(from, to, &mut buffer[..m])
             };

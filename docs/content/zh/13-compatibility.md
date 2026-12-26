@@ -34,4 +34,4 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 - [CDI hook](08-containers.md#cdi-hook)：Linux hook 在容器内而不是宿主机上运行，Windows hook 操作 rootfs 的副本，`poststop` 看到的也是副本。
 - 基于 `libcudart` 的 CUDA 程序（包括 PyTorch）需要 glibc 镜像和安装了 WSL 的宿主机。
 - 当父进程已经使用过显卡时，`fork` 之后执行的程序无法通过 Vulkan 和 OpenGL 使用显卡（OpenGL 改在 CPU 上运行）：Windows 驱动无法在复制后存活。没有 glibc 的镜像或没有 WSL 的宿主机上的 CUDA 也是如此。
-- `ptrace` 可以附加、停止和释放线程（`PTRACE_TRACEME`、`ATTACH`、`SEIZE`、`INTERRUPT`、`LISTEN`、`CONT`、`DETACH`、`KILL`），并向跟踪者报告它们的信号；涉及寄存器、内存和系统调用的请求返回 `EIO`，因此 `strace` 和 `gdb` 在容器内尚无法工作。`process_vm_readv` 和 `/proc/<pid>` 可用，权限与 Linux 相同。
+- `ptrace` 可以附加、停止和释放线程（`PTRACE_TRACEME`、`ATTACH`、`SEIZE`、`INTERRUPT`、`LISTEN`、`CONT`、`DETACH`、`KILL`），并向跟踪者报告它们的信号；可以读写已停止线程的寄存器（包括扩展寄存器）和内存，看到的代码与程序自身的一致。涉及系统调用和单步执行的请求返回 `EIO`，因此 `strace` 和 `gdb` 在容器内尚无法工作。`process_vm_readv` 和 `/proc/<pid>` 可用，权限与 Linux 相同。

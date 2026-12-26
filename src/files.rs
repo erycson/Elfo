@@ -12,6 +12,7 @@ pub mod follow;
 mod hostwatch;
 pub mod inotify;
 pub mod locks;
+mod memory;
 mod meta;
 pub mod mounts;
 pub mod netlink;
@@ -3415,7 +3416,13 @@ fn write_fd(fd: u64, data: &[u8]) -> i64 {
 
 /// pwrite: writes at `off` without touching the descriptor's position.
 pub fn pwrite(fd: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
-    let r = pwrite_fd(fd, off, data);
+    let mut r = pwrite_fd(fd, off, data);
+    if r == Err(-EBADF)
+        && let Some(o) = object(fd)
+        && let Some(m) = o.memory()
+    {
+        r = m.write_at(off, data);
+    }
     if matches!(r, Ok(n) if n > 0) {
         watch_fd(fd, inotify::IN_MODIFY);
     }
@@ -3969,6 +3976,16 @@ fn open_proc(guest: &str, flags: u64) -> i64 {
     if procfs::open_denied(guest) {
         return -EACCES;
     }
+    if name.ends_with("/mem") && flags & O_PATH == 0 {
+        let Some(real) = procfs::process_of(guest) else {
+            return -ENOENT;
+        };
+        if real != std::process::id() && !procfs::may_attach(real) {
+            return -EACCES;
+        }
+        let o = Object::of_memory(memory::Memory::new(real, name, flags));
+        return with(|t| install(&mut t.fds, Fd::Object(o)));
+    }
     match procfs::lookup(guest) {
         Some(procfs::Entry::File(data)) => {
             let settable = ["/comm", "/oom_score_adj", "/oom_adj"]
@@ -4139,6 +4156,7 @@ pub fn fstat(fd: u64) -> Result<Stat, i64> {
         Fd::Dir { name, .. } | Fd::Dev { name, .. } | Fd::Path { name, .. } => {
             Where::Path(name.clone())
         }
+        Fd::Object(o) if o.memory().is_some() => Where::Path(o.name()),
         Fd::Object(o) if o.stat_fifo().is_some() => Where::Ready(o.stat_fifo().expect("fifo")),
         Fd::Object(o) if o.device().is_some() => {
             let device = o.device().expect("sound device");
@@ -4556,7 +4574,13 @@ pub fn source(fd: u64) -> Result<Source, i64> {
 
 /// pread: reads at `off` without touching the descriptor's position.
 pub fn pread(fd: u64, off: u64, buf: &mut [u8]) -> Result<usize, i64> {
-    let r = pread_fd(fd, off, buf);
+    let mut r = pread_fd(fd, off, buf);
+    if r == Err(-EBADF)
+        && let Some(o) = object(fd)
+        && let Some(m) = o.memory()
+    {
+        r = m.read_at(off, buf);
+    }
     if matches!(r, Ok(n) if n > 0) {
         watch_fd(fd, inotify::IN_ACCESS);
     }
@@ -4683,6 +4707,7 @@ pub fn lseek(fd: u64, off: i64, whence: u64) -> i64 {
             np
         }
         Fd::Dev { .. } => 0,
+        Fd::Object(o) => o.memory().map_or(-ESPIPE, |m| m.seek(off, whence)),
         _ => -ESPIPE,
     })
     .unwrap_or_else(|e| e)

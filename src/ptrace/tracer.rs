@@ -1,7 +1,7 @@
 //! The side of the tracer: `ptrace` itself, and what its `wait` sees of the threads it traces.
 
 use super::table::{self, ASKED, BOUND, ENDED, MISSING, Tracee};
-use super::{EINVAL, EIO, EPERM, ESRCH, EVENT_STOP, O_KNOWN, O_MASK, code, tracee};
+use super::{EFAULT, EINVAL, EIO, EPERM, ESRCH, EVENT_STOP, O_KNOWN, O_MASK, code, state, tracee};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL};
 use crate::{mem, process, procfs, threads, tree};
 use std::sync::atomic::Ordering::SeqCst;
@@ -11,8 +11,6 @@ use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
-
-const EFAULT: i64 = 14;
 
 const TRACEME: u64 = 0;
 const CONT: u64 = 7;
@@ -97,7 +95,7 @@ pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
                 0
             }
         },
-        _ => -EIO,
+        _ => state::state(e, request, addr, data).unwrap_or(-EIO),
     }
 }
 
@@ -107,7 +105,7 @@ fn options(data: u64) -> Option<u32> {
 }
 
 /// Writes to the memory of the tracer.
-fn put(to: u64, data: &[u8]) -> i64 {
+pub fn put(to: u64, data: &[u8]) -> i64 {
     if crate::mm::reach(to, data.len() as u64, true) < data.len() as u64 {
         return -EFAULT;
     }
@@ -116,7 +114,7 @@ fn put(to: u64, data: &[u8]) -> i64 {
     0
 }
 
-fn get<const N: usize>(from: u64) -> Option<[u8; N]> {
+pub fn get<const N: usize>(from: u64) -> Option<[u8; N]> {
     if crate::mm::reach(from, N as u64, false) < N as u64 {
         return None;
     }
@@ -290,6 +288,11 @@ fn traced() -> impl Iterator<Item = &'static Tracee> {
             && !matches!(e.tid.load(SeqCst), 0 | u32::MAX)
             && e.state.load(SeqCst) == BOUND
     })
+}
+
+/// Does this process trace some thread of `real`?
+pub fn traces(real: u32) -> bool {
+    traced().any(|e| e.real.load(SeqCst) == real)
 }
 
 /// Process `real` ended with `status`, and all its threads with it. Was one traced by this process?

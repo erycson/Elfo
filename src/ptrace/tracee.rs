@@ -1,18 +1,21 @@
 //! The side of the traced thread: it stops in the loader, on its own stack and off the guest's, and
 //! waits there for what its tracer wants. The loader's threads of its process go on meanwhile.
 
+use super::frame::{self, ORIG};
 use super::table::{self, ASKED, BOUND, ENDED, MISSING, REFUSED, Tracee};
 use super::{EVENT_STOP, O_EXITKILL, code};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
+use crate::sys::errno::ERESTART;
 use crate::{process, threads, tree};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicU32,
+    AtomicBool, AtomicU32,
     Ordering::{Relaxed, SeqCst},
 };
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -29,8 +32,12 @@ const CLD_TRAPPED: i32 = 4;
 
 /// How many threads of this process are traced.
 static ACTIVE: AtomicU32 = AtomicU32::new(0);
+/// One was, at some time.
+static EVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
+    /// The number of a system call was given back in place of its result.
+    static DEFERRED: Cell<bool> = const { Cell::new(false) };
     /// The event of the entry this thread had last, and which one that was, plus one.
     static BELL: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
     /// The `siginfo_t` the tracer left for the signal being delivered.
@@ -41,6 +48,11 @@ thread_local! {
 #[inline]
 pub fn active() -> bool {
     ACTIVE.load(Relaxed) != 0
+}
+
+/// Was one ever? Places of the program where another code runs may be on its stack since then.
+pub fn ever() -> bool {
+    EVER.load(Relaxed)
 }
 
 /// Does somebody trace the thread that has the line `i` in `threads`?
@@ -84,6 +96,7 @@ fn unbind(i: usize, k: u32) {
 fn bind(i: usize, k: usize) {
     threads::traps_of(i).store(0, SeqCst);
     threads::tracee_of(i).store(k as u32 + 1, SeqCst);
+    EVER.store(true, SeqCst);
     ACTIVE.fetch_add(1, SeqCst);
     let e = table::at(k);
     e.state.store(BOUND, SeqCst);
@@ -226,6 +239,22 @@ pub fn due() -> bool {
     mine().is_some() && threads::traps_of(threads::index()).load(SeqCst) != 0
 }
 
+/// This thread is traced and makes a system call, which waits for it to be off the program's code.
+#[cold]
+pub fn defer() -> bool {
+    let traced = me();
+    if traced {
+        DEFERRED.set(true);
+        signals::delivery::mark(true);
+    }
+    traced
+}
+
+/// Did it, and nobody took the call yet?
+pub fn deferred() -> bool {
+    DEFERRED.take()
+}
+
 /// Tells the tracer, which may be waiting.
 fn tell(e: &Tracee, code: i32, status: u32) {
     let mut info = Info::new(SIGCHLD, code, std::process::id());
@@ -254,6 +283,7 @@ fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> 
         threads::tracee_of(threads::index()).load(SeqCst),
     );
     let bell = bell(e, k);
+    frame::save(e);
     e.set_info(info);
     e.command.store(0, SeqCst);
     e.told.store(0, SeqCst);
@@ -262,6 +292,7 @@ fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> 
     let mut listening = false;
     loop {
         if threads::tracee_of(i).load(SeqCst) != k || e.tracer.load(SeqCst) == 0 {
+            frame::load(e);
             unbind(i, k);
             return None;
         }
@@ -274,10 +305,14 @@ fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> 
             code::LISTEN => listening = true,
             code::DETACH => {
                 let signal = e.data.load(SeqCst);
+                frame::load(e);
                 unbind(i, k);
                 return Some(signal);
             }
-            _ => return Some(e.data.load(SeqCst)),
+            _ => {
+                frame::load(e);
+                return Some(e.data.load(SeqCst));
+            }
         }
         if listening && threads::traps_of(i).load(SeqCst) != 0 {
             return Some(0);
@@ -347,6 +382,13 @@ pub fn stop_for_signal(info: Info) -> Option<Info> {
         return None;
     }
     Some(new)
+}
+
+/// The system call the thread did, if what it answered says to do it again: its number, and where.
+/// The tracer may have written another thing.
+pub fn again(ctx: &CONTEXT) -> Option<(u64, u64)> {
+    let nr = u64::try_from(ORIG.get()).ok()?;
+    (ctx.Rax as i64 == -ERESTART).then_some((nr, ctx.Rip.wrapping_sub(2)))
 }
 
 /// The `siginfo_t` for the handler of `info`: the tracer may have written another one.

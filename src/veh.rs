@@ -3,8 +3,10 @@
 //! On x64 Windows reports `Rip` pointing at the int3 itself.
 
 use crate::mm::Fault;
-use crate::rewrite::arrive;
-use crate::signals::{self, Info, delivery};
+use crate::ptrace::tracee;
+use crate::rewrite::{arrive, plain};
+use crate::signals::delivery::{self, SYS_RT_SIGRETURN, SYS_SIGALTSTACK};
+use crate::signals::{self, Info};
 use crate::sites::Sites;
 use crate::{breakpoints, fsemu, process, sys, threads, trace};
 use iced_x86::{Code, Instruction};
@@ -31,7 +33,6 @@ const EXCEPTION_INT_OVERFLOW: u32 = 0xC000_0095;
 const EXCEPTION_PRIV_INSTRUCTION: u32 = 0xC000_0096;
 const SSE_MULTIPLE: u32 = 0xC000_02B5;
 const SSE_MULTIPLE_2: u32 = 0xC000_02B4;
-const SYS_RT_SIGRETURN: u64 = 15;
 const SI_KERNEL: i32 = 128;
 const CONTINUE_SEARCH: i32 = 0;
 const CONTINUE_EXECUTION: i32 = -1;
@@ -58,6 +59,7 @@ pub fn site(ip: u64) -> Option<Instruction> {
 /// execve: the old program's sites cease to exist, except those of the images that stay.
 pub fn keep_sites(ranges: &[(u64, u64)]) {
     SITES.write().expect("sites table poisoned").keep(ranges);
+    crate::rewrite::plain::keep(ranges);
 }
 
 /// Installs the handler (once, before jumping into the guest).
@@ -533,7 +535,18 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         delivery::steps_again(ctx);
         if delivery::take_mark() {
             let _d = threads::enter();
-            delivery::divert(ctx, Some(restart));
+            if !tracee::ever() {
+                delivery::divert(ctx, Some(restart));
+                return Ok(());
+            }
+            // Its tracer sees the program's code, not the stub.
+            ctx.Rip = plain::guest(ctx.Rip);
+            if tracee::deferred() {
+                let nr = ctx.Rax;
+                delivery::divert_call(ctx, nr);
+            } else {
+                delivery::divert(ctx, Some((restart.0, ctx.Rip - 2)));
+            }
         }
         return Ok(());
     }
@@ -542,11 +555,22 @@ fn trap(ctx: &mut CONTEXT, ins: &Instruction) -> Result<(), String> {
         if ctx.Rsp == crate::process::host_rsp() {
             ctx.Rsp = crate::process::guest_rsp();
         }
-        const SYS_SIGALTSTACK: u64 = 131;
         let nr = ctx.Rax;
+        if tracee::active() && tracee::me() {
+            let _d = threads::enter();
+            ctx.Rip = match plain::guest(ins.ip()) {
+                at if at == ins.ip() => at + 2,
+                after => after,
+            };
+            delivery::divert_call(ctx, nr);
+            return Ok(());
+        }
         if nr == SYS_RT_SIGRETURN {
             let _d = threads::enter();
             delivery::do_return(ctx);
+            if tracee::ever() {
+                ctx.Rip = plain::enter(ctx.Rip);
+            }
             // The restored mask may release more signals.
             if signals::delivery() {
                 // `divert` reads the registers of the context itself.

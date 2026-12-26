@@ -24,6 +24,7 @@
 //! Lock order: file table -> STATE -> temp FS node.
 
 mod lock;
+pub mod outside;
 pub use lock::{locked_bytes, mlock, mlockall, munlock, munlockall};
 
 use crate::files::{MapSrc, Source};
@@ -1439,6 +1440,8 @@ fn carry_off(
         let pool = (next, at + PAGE - next);
         // Nobody runs in the page, and what is left of an instruction already begun is not read.
         if let Some((patch, end)) = rewrite::carry_off(&ins, code, from, pool) {
+            let at = (ins.ip() - from) as usize;
+            rewrite::plain::alone(ins.ip(), code[at..at + ins.len()].to_vec(), patch.clone());
             for (k, byte) in patch.into_iter().enumerate() {
                 put(st, ins.ip() + k as u64, byte)?;
             }

@@ -48,6 +48,7 @@ pub mod built;
 pub mod carry;
 #[cfg(test)]
 mod check;
+pub mod plain;
 pub mod reach;
 
 use reach::{Bits, Known, Reached};
@@ -207,6 +208,8 @@ struct Patched {
     /// The bytes written over the code: (offset, length), and all of them in a row.
     writes: Vec<(u32, u32)>,
     bytes: Vec<u8>,
+    /// What the program has there.
+    was: Vec<u8>,
     /// The int3 points, at the addresses of `addr`.
     sites: Vec<Instruction>,
     /// See [`Scan::suspects`].
@@ -1112,8 +1115,9 @@ pub fn show(
     let (from, to) = parts.next().filter(|_| parts.next().is_none())?;
     let ([at, size], skip) = (origin?, from - offset);
     let key = ([at + skip, size], (to - from) as usize);
-    let mut points =
-        known(key, env::var_os(VAR_WITHOUT_TRAMP).is_none())?.show(addr + skip, key)?;
+    let patched = known(key, env::var_os(VAR_WITHOUT_TRAMP).is_none())?;
+    let mut points = patched.show(addr + skip, key)?;
+    plain::whole(addr + skip, key.1, &patched);
     points.suspects.extend(beyond(addr, len, offset, code));
     Some(points)
 }
@@ -1158,12 +1162,18 @@ fn rewrite_from(
             p.share(addr, key);
         }
         points.read = read;
+        plain::whole(addr, len, &p);
         return points;
     }
     let (scan, all) = scan_at(code, addr, origin, offset, file);
     read |= all;
     let mut traps = scan.traps;
     let tramps = scan.tramps;
+    let part = |from: u64, to: u64| (from - addr) as usize..(to - addr) as usize;
+    let mut before = Vec::new();
+    for t in &tramps {
+        before.extend_from_slice(&code[part(t.ip, t.ret)]);
+    }
     let block = (!tramps.is_empty() && trampolines)
         .then(|| install(&tramps, addr + len as u64, code))
         .flatten();
@@ -1175,7 +1185,15 @@ fn rewrite_from(
         .map(|(_, t)| t)
         .collect();
     traps.extend(left.iter().filter(|t| needs_trap(t)).map(|t| t.sys));
+    let mut trapped = Vec::new();
     for ins in &traps {
+        // SAFETY: the same code, as the program has it there.
+        let was = unsafe { mem::slice(ins.ip(), ins.len()) }.to_vec();
+        if block.is_none() {
+            plain::trapped(ins, was);
+        } else {
+            trapped.extend_from_slice(&was);
+        }
         trap_in_place(ins.ip(), ins.len());
     }
     let mut suspects = scan.suspects;
@@ -1196,9 +1214,18 @@ fn rewrite_from(
         let windows = (tramps.iter().zip(&placed))
             .filter(|(_, at)| at.is_some())
             .map(|(t, _)| (t.ip, (t.ret - t.ip) as usize));
-        let trapped = traps.iter().map(|i| (i.ip(), i.len()));
+        let (mut was, mut from) = (Vec::new(), 0);
+        for (t, at) in tramps.iter().zip(&placed) {
+            let to = from + (t.ret - t.ip) as usize;
+            if at.is_some() {
+                was.extend_from_slice(&before[from..to]);
+            }
+            from = to;
+        }
+        was.append(&mut trapped);
+        let points = traps.iter().map(|i| (i.ip(), i.len()));
         let (mut writes, mut bytes) = (Vec::new(), Vec::new());
-        for (ip, n) in windows.chain(trapped) {
+        for (ip, n) in windows.chain(points) {
             writes.push(((ip - addr) as u32, n as u32));
             // SAFETY: just written, inside the code.
             bytes.extend_from_slice(unsafe { mem::slice(ip, n) });
@@ -1212,10 +1239,12 @@ fn rewrite_from(
             stubs: unsafe { mem::slice(pool, size as usize) }.to_vec(),
             writes,
             bytes,
+            was,
             sites: traps.clone(),
             suspects: suspects.clone(),
         });
         built::put(name, len, &patched);
+        plain::whole(addr, len, &patched);
         keep(key, patched);
     }
     Points {

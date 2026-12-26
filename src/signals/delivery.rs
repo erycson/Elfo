@@ -6,9 +6,11 @@
 //! from inside the VEH: the context is saved, and assembly happens on the Windows thread's stack.
 
 use super::{Info, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_RESTART};
+use crate::ptrace::frame::{self, ORIG};
 use crate::ptrace::tracee;
-use crate::sys::errno::{EINTR, EINVAL, ENOMEM, EPERM, ERESTART};
-use crate::{mem, process, threads};
+use crate::rewrite::plain;
+use crate::sys::errno::{EINTR, EINVAL, ENOMEM, ENOSYS, EPERM, ERESTART};
+use crate::{mem, process, sys, threads};
 use std::cell::{Cell, UnsafeCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -24,20 +26,23 @@ const FRAME: u64 = 8 + 304 + 128;
 const FPSTATE: usize = 512;
 /// Linux XSTATE area: fxsave, 64-byte header, upper halves of the YMM and the end marker.
 const YMM: usize = 256;
-const XSTATE: usize = FPSTATE + 64 + YMM;
+pub const XSTATE: usize = FPSTATE + 64 + YMM;
 const XSTATE_MARK_START: u32 = 0x4650_5853;
 const XSTATE_MARK_END: u32 = 0x4650_5845;
 /// x87 | SSE | AVX.
-const XFEATURES: u64 = 7;
+pub const XFEATURES: u64 = 7;
 const XSTATE_AVX: u32 = 2;
 const CONTEXT_XSTATE: u32 = 0x0010_0040;
+/// The system calls that need all the registers.
+pub const SYS_RT_SIGRETURN: u64 = 15;
+pub const SYS_SIGALTSTACK: u64 = 131;
 const RED_ZONE: u64 = 128;
 /// Flags the guest may change through the ucontext (the others belong to the processor/system).
-const USER_FLAGS: u32 = 0x0004_0DD5;
+pub const USER_FLAGS: u32 = 0x0004_0DD5;
 const DF: u32 = 0x400;
 /// Trap after the next instruction, and the one that lets it pass a breakpoint of the processor.
 pub const TF: u32 = 0x100;
-const RF: u32 = 0x1_0000;
+pub const RF: u32 = 0x1_0000;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -61,9 +66,11 @@ thread_local! {
     };
     /// Interrupted syscall: (number, address that runs it again).
     static RESTART: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
-    /// Signal from a synchronous fault, delivered before the pending ones.
+    /// The system call of a traced thread, still to be done.
+    static CALL: Cell<Option<u64>> = const { Cell::new(None) };
     /// The program steps through its code and made a system call, which counts as one step.
     static STEPS: Cell<bool> = const { Cell::new(false) };
+    /// Signal from a synchronous fault, delivered before the pending ones.
     static FAIL: Cell<Option<Info>> = const { Cell::new(None) };
     /// Upper halves of the guest's YMM: on delivery, the interrupted ones; on rt_sigreturn, the
     /// ones coming back. `None` without AVX.
@@ -121,8 +128,17 @@ pub fn steps_again(ctx: &mut CONTEXT) {
     }
 }
 
-fn has_avx() -> bool {
+pub fn has_avx() -> bool {
     std::arch::is_x86_feature_detected!("avx")
+}
+
+/// The upper halves of the YMM the program goes on with.
+pub fn high() -> Option<[u8; YMM]> {
+    HIGH.get()
+}
+
+pub fn set_high(v: [u8; YMM]) {
+    HIGH.set(Some(v));
 }
 
 /// Upper halves of the YMM in an exception context (zero if the processor has them in the
@@ -180,12 +196,24 @@ unsafe fn load_high(p: *const u8) {
 /// `restart` applies when the syscall returned ERESTART (in `ctx.Rax`).
 pub fn divert(ctx: &mut CONTEXT, restart: Option<(u64, u64)>) {
     mark(false);
+    ORIG.set(restart.map_or(-1, |(nr, _)| nr as i64));
     RESTART.set(restart.filter(|_| ctx.Rax as i64 == -ERESTART));
     HIGH.set(high_of(ctx));
     keep(ctx);
     // The program steps through its own code, not through the loader's.
     ctx.EFlags &= !TF;
     (ctx.Rip, ctx.Rsp) = threads::context_host(dispatch);
+}
+
+/// The same for the system call `nr` of a traced thread, which is done there, between the stops.
+/// `ctx` is as the processor leaves it, after the instruction.
+pub fn divert_call(ctx: &mut CONTEXT, nr: u64) {
+    ctx.Rcx = ctx.Rip;
+    ctx.R11 = u64::from(ctx.EFlags);
+    process::keep_guest_rsp(ctx.Rsp);
+    divert(ctx, None);
+    ORIG.set(nr as i64);
+    CALL.set(Some(nr));
 }
 
 /// Signal released by the mask that rt_sigreturn restored: the upper halves to save in the new
@@ -254,9 +282,15 @@ pub fn fail(ctx: &mut CONTEXT, info: Info) {
 extern "win64" fn dispatch() -> ! {
     // SAFETY: filled in by `divert`, on this thread.
     let mut r: Records = STORED.with(|g| unsafe { *g.get() });
+    if CALL.take().is_some() {
+        run_call(&mut r.0);
+    }
     {
         let _d = threads::enter();
         mount_pending(&mut r.0);
+        if tracee::ever() {
+            r.0.Rip = plain::enter(r.0.Rip);
+        }
     }
     // It may have been let go in a stop of the process.
     drop(threads::enter());
@@ -266,6 +300,41 @@ extern "win64" fn dispatch() -> ! {
     }
     // The handler starts and the program continues with these registers.
     restore(&r)
+}
+
+/// The system call in `orig_rax`, for a thread that is traced, or was when it made it.
+fn run_call(ctx: &mut CONTEXT) {
+    ctx.Rax = -ENOSYS as u64;
+    let Ok(nr) = u64::try_from(ORIG.get()) else {
+        return;
+    };
+    if nr == SYS_RT_SIGRETURN {
+        let _d = threads::enter();
+        do_return(ctx);
+        ctx.Rip = plain::guest(ctx.Rip);
+        ORIG.set(-1);
+    } else {
+        let mut with = Records(*ctx);
+        with.0.Rax = nr;
+        // Where a new thread starts, in the code that runs.
+        let after = plain::enter(ctx.Rip);
+        let ret = match sys::thread_clone(&with.0, after) {
+            Some(r) => r,
+            None if nr == SYS_SIGALTSTACK => sigaltstack(ctx.Rdi, ctx.Rsi, ctx.Rsp),
+            None => sys::dispatch(&with.0),
+        };
+        if let Some(destination) = sys::detour(nr, ret) {
+            threads::goes_for_host(destination);
+        }
+        let stack = process::take_stack_new();
+        if stack != 0 {
+            ctx.Rsp = stack;
+        }
+        ctx.Rax = ret as u64;
+        RESTART.set((ret == -ERESTART).then(|| (nr, ctx.Rip.wrapping_sub(2))));
+    }
+    // What the call left to be delivered is seen to right after.
+    mark(false);
 }
 
 /// Starts a program at `entry`, with its stack at `sp`, once what is pending is delivered. Off the
@@ -281,6 +350,7 @@ pub fn begin(entry: u64, sp: u64) -> ! {
     let state = unsafe { &mut r.0.Anonymous.FltSave };
     (state.ControlWord, state.MxCsr, state.MxCsr_Mask) = (0x37F, 0x1F80, 0xFFFF);
     RESTART.set(None);
+    ORIG.set(-1);
     HIGH.set(None);
     mark(false);
     // SAFETY: only this thread touches its own buffer.
@@ -310,8 +380,12 @@ fn mount_pending(ctx: &mut CONTEXT) {
     let mut restore = super::mask_previous();
     let mut fail = FAIL.take();
     loop {
-        if tracee::active() && tracee::stop_for_traps() {
-            continue;
+        if tracee::active() {
+            frame::show(ctx);
+            if tracee::stop_for_traps() {
+                restart = tracee::again(ctx);
+                continue;
+            }
         }
         let forced = fail.is_some();
         let mut info = match fail.take() {
@@ -321,8 +395,11 @@ fn mount_pending(ctx: &mut CONTEXT) {
                 None => break,
             },
         };
-        if tracee::active() {
-            match tracee::stop_for_signal(info) {
+        if tracee::active() && tracee::me() {
+            frame::show(ctx);
+            let goes_on = tracee::stop_for_signal(info);
+            restart = tracee::again(ctx);
+            match goes_on {
                 Some(i) => info = i,
                 None => continue,
             }

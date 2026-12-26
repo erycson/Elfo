@@ -46,9 +46,29 @@ pub struct Tracee {
     pub data: AtomicU32,
     /// The `siginfo_t` of the stop has something in it.
     pub has_info: AtomicU32,
+    /// How it goes on, as its tracer last said.
+    pub how: AtomicU32,
+    /// It stopped at the start of a system call (1) or at its end (2).
+    pub op: AtomicU32,
+    /// What the tracer wrote in the state below, for the thread to take: [`REGS`] and the others.
+    pub dirty: AtomicU32,
     pub message: AtomicU64,
     pub info: [AtomicU64; 16],
+    /// `struct user_regs_struct`.
+    pub regs: [AtomicU64; REGISTERS],
+    /// The registers of `fxsave`, and the upper halves of the YMM.
+    pub fp: [AtomicU64; 64],
+    pub high: [AtomicU64; 32],
+    /// The debug registers.
+    pub debug: [AtomicU64; 8],
 }
+
+/// How many `struct user_regs_struct` has.
+pub const REGISTERS: usize = 27;
+
+/// [`Tracee::dirty`].
+pub const REGS: u32 = 1;
+pub const FP: u32 = 2;
 
 #[repr(C)]
 pub struct Table {
@@ -111,7 +131,13 @@ pub fn claim(tid: u32, real: u32, fill: impl FnOnce(&Tracee)) -> Option<usize> {
         &e.command,
         &e.data,
         &e.has_info,
+        &e.how,
+        &e.op,
+        &e.dirty,
     ] {
+        v.store(0, SeqCst);
+    }
+    for v in &e.debug {
         v.store(0, SeqCst);
     }
     e.message.store(0, SeqCst);

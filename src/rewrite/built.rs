@@ -35,8 +35,8 @@ struct List {
     pages: u64,
 }
 
-/// Starts each block; the sites, the writes, the suspects, the written bytes and the
-/// stubs follow it.
+/// Starts each block; the sites, the writes, the suspects, the written bytes, as many that were
+/// there before and the stubs follow it.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Head {
@@ -87,7 +87,8 @@ pub(super) fn get(name: [u64; 2], len: usize) -> Option<Patched> {
         let writes = sites.add(head.sites as usize).cast::<(u32, u32)>();
         let suspects = writes.add(head.writes as usize).cast::<u32>();
         let bytes = suspects.add(head.suspects as usize).cast::<u8>();
-        let stubs = bytes.add(head.bytes as usize);
+        let was = bytes.add(head.bytes as usize);
+        let stubs = was.add(head.bytes as usize);
         let mut stubs = std::slice::from_raw_parts(stubs, head.stubs as usize).to_vec();
         stubs.resize(head.stub_block as usize, 0);
         Some(Patched {
@@ -96,6 +97,7 @@ pub(super) fn get(name: [u64; 2], len: usize) -> Option<Patched> {
             stubs,
             writes: std::slice::from_raw_parts(writes, head.writes as usize).to_vec(),
             bytes: std::slice::from_raw_parts(bytes, head.bytes as usize).to_vec(),
+            was: std::slice::from_raw_parts(was, head.bytes as usize).to_vec(),
             sites: std::slice::from_raw_parts(sites, head.sites as usize).to_vec(),
             suspects: std::slice::from_raw_parts(suspects, head.suspects as usize).to_vec(),
         })
@@ -118,7 +120,7 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         + size_of_val(&p.sites[..])
         + size_of_val(&p.writes[..])
         + size_of_val(&p.suspects[..])
-        + p.bytes.len()
+        + 2 * p.bytes.len()
         + stubs;
     // Blocks come in powers of two.
     let spent = size.next_power_of_two();
@@ -143,8 +145,9 @@ pub(super) fn put(name: [u64; 2], len: usize, p: &Patched) {
         suspects.copy_from_nonoverlapping(p.suspects.as_ptr(), p.suspects.len());
         let bytes = suspects.add(p.suspects.len()).cast::<u8>();
         bytes.copy_from_nonoverlapping(p.bytes.as_ptr(), p.bytes.len());
-        bytes
-            .add(p.bytes.len())
+        let was = bytes.add(p.bytes.len());
+        was.copy_from_nonoverlapping(p.was.as_ptr(), p.was.len());
+        was.add(p.was.len())
             .copy_from_nonoverlapping(p.stubs.as_ptr(), stubs);
     }
     let entry = Entry {

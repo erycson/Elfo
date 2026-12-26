@@ -173,7 +173,7 @@ struct Other {
     zombie: bool,
 }
 
-const OTHER_FILES: [&str; 19] = [
+const OTHER_FILES: [&str; 20] = [
     "auxv",
     "cgroup",
     "cmdline",
@@ -182,6 +182,7 @@ const OTHER_FILES: [&str; 19] = [
     "io",
     "limits",
     "maps",
+    "mem",
     "mountinfo",
     "mounts",
     "oom_adj",
@@ -284,6 +285,7 @@ pub fn permission(guest: &str) -> Option<(u32, u32, u32)> {
         ["fd"] => (true, 0o500),
         ["ns"] => (true, 0o511),
         ["auxv" | "environ" | "io"] => (false, 0o400),
+        ["mem"] => (false, 0o600),
         ["comm" | "oom_adj" | "oom_score_adj" | "sched"] => (false, 0o644),
         _ => (false, 0o444),
     };
@@ -331,7 +333,7 @@ pub fn open_denied(guest: &str) -> bool {
     match p.as_slice() {
         [
             pid,
-            "auxv" | "environ" | "io" | "maps" | "smaps" | "smaps_rollup",
+            "auxv" | "environ" | "io" | "maps" | "mem" | "smaps" | "smaps_rollup",
         ]
         | [pid, "fdinfo", _]
             if other(pid).is_some_and(|o| !may_inspect(&o)) =>
@@ -461,6 +463,7 @@ fn other_task(o: &Other, tid: u32, rest: &[&str]) -> Option<Entry> {
         ["fd", n] => return Some(Entry::Link(socket_link(o.real, n)?)),
         ["cmdline"] => return Some(Entry::File(o.cmdline.clone())),
         ["environ"] => return Some(Entry::File(o.environ.clone())),
+        ["mem"] => return Some(Entry::File(Vec::new())),
         ["exe"] => return Some(Entry::Link(o.path.clone())),
         ["cwd"] => return Some(Entry::Link(files::seen_as(&o.cwd))),
         ["root"] => return Some(Entry::Link(files::seen_as(&o.root))),
@@ -853,6 +856,7 @@ fn process_entries(leader: bool) -> Vec<(String, u8)> {
         "fdinfo",
         "io",
         "maps",
+        "mem",
         "mountinfo",
         "mounts",
         "net",
@@ -955,6 +959,8 @@ fn process_node(proc_: &Process, rest: &[&str]) -> Option<Entry> {
             None => Entry::Link(proc_.path.clone()),
         },
         ["maps"] => Entry::File(mm::maps_text().into_bytes()),
+        // Only to be found: it is read where it is opened.
+        ["mem"] => Entry::File(Vec::new()),
         ["smaps"] => Entry::File(smaps::smaps().into_bytes()),
         ["smaps_rollup"] => Entry::File(smaps::rollup().into_bytes()),
         ["auxv"] => Entry::File(AUXV.lock().expect("auxv").clone()),

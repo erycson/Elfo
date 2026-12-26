@@ -49,3 +49,40 @@ tracer killed 9 stopped 1 killed 9
 ",
     );
 }
+
+#[test]
+fn the_tracer_has_the_registers_and_the_memory() {
+    says(
+        "musl/ptrace_state",
+        "\
+first stop 10 get 0
+rbx 1111 rbp 2222 r12 3333 r13 4444 r14 5555 r15 6666 r8 7777 r9 8888 r10 9999
+rdx aaaa rsi a own 1 rax 0 orig 62 cs 33 ss 2b ds 0 gs 0
+rip 0 rcx 1 flags 1 stack 1 fs 1
+user 2222 odd -5 far -5 other 0 segment -5 0 base -5
+set 0 len 216 same 1 part 0 len 16 odd -22 none -22
+fp 0 xmm3 0123456789abcdef xmm15 FEDCBA9876543210 cwd 27f mxcsr 1f80 set 0 len 512 same 1
+extended 0 len 1 parts 1 same 1 write 0 short -14 fp 0 bad -22
+write 0 one 0
+  probe 5 vectors from the tracer!by the old way.. rbx b00 r14 e00 rcx -7
+second stop 10 code b83e0000000f054889c1b805000000eb05b84d0000005a0f
+vm 24 b83e0000000f054889c1b805000000eb05b84d0000005a0f
+file 24 b83e0000000f054889c1b805000000eb05b84d0000005a0f
+at 1 write 1 read 4 now 1 end -22 nothing -1 5 shows 2ab8
+  probe 42 vectors 0123456789abcdefFEDCBA9876543210 rbx 1111 r14 5555 rcx 0
+third stop 10 over 9090909090909090 back 0 1
+  probe 77 vectors 0123456789abcdefFEDCBA9876543210 rbx 1111 r14 5555 rcx 1000
+fourth stop 10
+  probe 42 vectors 0123456789abcdefFEDCBA9876543210 rbx 1111 r14 5555 rcx 1000
+fifth stop 10 constant a consta poke 0 hidden 1234 poke 0 now 77 nothing -5 -5 own a constant 1
+  probe 42 vectors 0123456789abcdefFEDCBA9876543210 rbx 1111 r14 5555 rcx 0
+blocked stop 12 stop 10 rax -512 orig 0 two 1
+  read 1 0
+again stop 12 stop 10 rax -512 orig 0 two 1
+  read -1 4
+last stop 12
+  constant changed!nt
+end exit 3
+",
+    );
+}

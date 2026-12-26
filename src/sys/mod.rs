@@ -6,6 +6,7 @@ pub use fs::chmod_at;
 pub use random::random;
 
 use crate::files::ops::AT_FDCWD;
+use crate::ptrace::tracee;
 
 mod aio;
 mod fs;
@@ -350,6 +351,9 @@ pub fn dispatch(c: &CONTEXT) -> i64 {
 /// Trampoline entry: the stubs call this function with the number and the six arguments.
 /// Win64 ABI (it is called from generated code), hence `extern "win64"`.
 pub extern "win64" fn fast(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    if tracee::active() && tracee::defer() {
+        return nr as i64;
+    }
     let ret = call(nr, [a0, a1, a2, a3, a4, a5]);
     if let Some(destination) = detour(nr, ret) {
         threads::goes_for_host(destination);

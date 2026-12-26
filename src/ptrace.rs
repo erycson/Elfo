@@ -3,6 +3,8 @@
 //! (security/yama/yama_lsm.c). `ptrace` itself is in [`tracer`], and what it does to the threads it
 //! traces in [`tracee`].
 
+pub mod frame;
+mod state;
 pub mod table;
 pub mod tracee;
 pub mod tracer;
@@ -13,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 const EPERM: i64 = 1;
 const ESRCH: i64 = 3;
 const EIO: i64 = 5;
+const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 
 /// The options of `PTRACE_SETOPTIONS`: those there are, and those this knows how to do.
@@ -160,6 +163,7 @@ pub fn may_attach(real: u32, o: Option<&Seen>) -> bool {
         return false;
     }
     tree::descends(real, me)
+        || tracer::traces(real)
         || match o.filter(|o| o.by == real).map_or(0, |o| o.tracer) {
             0 => false,
             ANYONE => true,
