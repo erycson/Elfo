@@ -99,6 +99,7 @@ Linux 程序通过 `fs` 段访问线程局部数据。借助 FSGSBASE 指令（2
 - 一个位于共享 section 中的表（`tree.rs`）记录了整个进程树的父进程、进程组、会话、停止状态和待处理信号。
 - 排队的信号受 `RLIMIT_SIGPENDING` 限制，其默认值为 `kernel.threads-max` 的一半，而后者像 Linux 那样由机器内存推算：超过限制后，对实时信号的 `sigqueue` 和 `tgkill` 返回 `EAGAIN`，`kill` 则投递信号但不带其携带的数据。POSIX 定时器不计入该限制。
 - `sched_setaffinity`、`sched_setscheduler`、`sched_setattr`、`setpriority` 及其 `get` 形式可作用于容器中的任意进程，`setpriority` 还可按进程组和用户作用，结果和错误与 Linux 相同（`ESRCH`、按凭证返回 `EPERM`、超过 `RLIMIT_NICE` 返回 `EACCES`）。`sched_rr_get_interval` 在 `SCHED_RR` 下给出 100 ms，在 `SCHED_FIFO` 下给出 0，其余给出公平调度器的时间片。
+- `SCHED_DEADLINE` 像 Linux 一样被接受和报告，拒绝条件也相同：runtime、deadline 和 period 不匹配时返回 `EINVAL`，没有 `CAP_SYS_NICE`（或线程不能在所有处理器上运行）时返回 `EPERM`，超过处理器的 95 % 或亲和性漏掉某个处理器时返回 `EBUSY`，未设置 `SCHED_FLAG_RESET_ON_FORK` 时 `fork` 和创建线程返回 `EAGAIN`。Windows 没有按截止时间的调度器：这样的线程与 `SCHED_FIFO`、`SCHED_RR` 线程一样，以时间关键线程优先级（15）运行。不预留也不强制运行时间，`SCHED_FLAG_DL_OVERRUN` 不发送 `SIGXCPU`，95 % 由每个容器单独计算。
 - 必须在 `fork` 之后保留的共享状态（RAM 文件、SysV IPC、锁）存放在以相同地址继承的内存中。
 - 子进程一旦不再持有父进程能察觉到的任何东西（描述符、锁、磁盘文件的视图），就通知父进程自己已结束，而不等待 Windows 拆除该进程。仍有其他线程在运行的子进程则由 Windows 报告。
 - RAM 中的文件由一个专门为此创建的进程替整个容器持有，该进程没有线程，从不运行。其他进程只为自己打开的文件获取句柄，因此 `fork` 和进程退出的开销取决于打开了多少文件，而不是容器里有多少文件（见[存储](storage.md#ram-文件)）。

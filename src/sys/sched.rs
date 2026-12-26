@@ -4,7 +4,7 @@
 //! They belong to the process of the thread. Another process of the container asks it for them
 //! (`procpeer`), and has it check and make the changes.
 
-use super::errno::{E2BIG, EACCES, EFAULT, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
+use super::errno::{E2BIG, EACCES, EBUSY, EFAULT, EINVAL, EOPNOTSUPP, EPERM, ESRCH};
 use super::info;
 use crate::{caps, cred, limits, mem, procpeer, threads, tree};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -39,6 +39,12 @@ const RESET_ON_FORK: u32 = 0x4000_0000;
 const FLAG_RESET_ON_FORK: u64 = 0x01;
 const FLAG_KEEP_POLICY: u64 = 0x08;
 const FLAG_KEEP_PARAMS: u64 = 0x10;
+/// SCHED_FLAG_RECLAIM and SCHED_FLAG_DL_OVERRUN, which go with a deadline.
+const FLAG_DEADLINE: u64 = 0x06;
+/// Shortest and longest period (`kernel.sched_deadline_period_min_us` and `_max_us`), in ns.
+const PERIOD: std::ops::RangeInclusive<u64> = 100_000..=(1 << 22) * 1000;
+/// What of each processor the real-time tasks may have, 95 %, in parts of 2^20.
+const BANDWIDTH: u64 = (950_000 << 20) / 1_000_000;
 const FLAG_UTIL_CLAMP: u64 = 0x60;
 const FLAG_ALL: u64 = 0x7f;
 
@@ -67,7 +73,9 @@ pub struct Sched {
 impl Sched {
     /// As in `/proc/<pid>/stat`: 20 plus `nice`, and below 0 the real-time ones.
     pub fn priority(self) -> i32 {
-        if is_real_time(self.policy) {
+        if self.policy == DEADLINE {
+            -101
+        } else if is_real_time(self.policy) {
             -1 - self.real_time as i32
         } else {
             20 + self.nice
@@ -90,13 +98,18 @@ impl Sched {
     /// Of a new thread or process of this one (`sched_fork`).
     fn child(mut self) -> Sched {
         if self.reset_on_fork {
-            if is_real_time(self.policy) {
+            if self.urgent() {
                 return Sched::default();
             }
             self.nice = self.nice.max(0);
             self.reset_on_fork = false;
         }
         self
+    }
+
+    /// Runs before the fair tasks.
+    fn urgent(self) -> bool {
+        is_real_time(self.policy) || self.policy == DEADLINE
     }
 }
 
@@ -141,7 +154,8 @@ fn set_class(nice: i32) {
 /// and below the real-time ones of Windows, so that the machine goes on answering.
 fn apply(i: usize) {
     let s = of(i);
-    let level = if is_real_time(s.policy) {
+    // Windows has no deadlines: such a thread runs as the real-time ones.
+    let level = if s.urgent() {
         THREAD_PRIORITY_TIME_CRITICAL
     } else if s.nice == first_nice() {
         0
@@ -161,7 +175,7 @@ fn put(i: usize, s: Sched) {
 pub fn inherit(i: usize, maker: Sched) {
     put(i, maker.child());
     let s = of(i);
-    if is_real_time(s.policy) || s.nice != first_nice() {
+    if s.urgent() || s.nice != first_nice() {
         apply(i);
     }
 }
@@ -176,7 +190,7 @@ pub fn in_child(i: usize, maker: Option<Sched>) {
     }
     if maker.is_some() {
         put(i, s);
-        if is_real_time(s.policy) {
+        if s.urgent() {
             apply(i);
         }
     }
@@ -231,13 +245,85 @@ struct Change {
     nice: i32,
     /// `sched_setscheduler`, which does not touch `nice`.
     keep_nice: bool,
+    /// Under SCHED_DEADLINE, in ns.
+    runtime: u64,
+    deadline: u64,
+    period: u64,
+}
+
+impl Change {
+    /// `__checkparam_dl`.
+    fn deadline_fits(&self) -> bool {
+        let period = if self.period != 0 {
+            self.period
+        } else {
+            self.deadline
+        };
+        (1024..=self.deadline).contains(&self.runtime)
+            && self.deadline <= period
+            && PERIOD.contains(&period)
+    }
+
+    fn bandwidth(&self) -> u64 {
+        let period = if self.period != 0 {
+            self.period
+        } else {
+            self.deadline
+        };
+        (self.runtime << 20) / period
+    }
+}
+
+/// The bandwidth of the SCHED_DEADLINE threads of this process, without that of entry `but`.
+fn own_bandwidth(but: usize) -> u64 {
+    threads::tids()
+        .into_iter()
+        .filter_map(|t| threads::entry(u64::from(t)))
+        .filter(|&i| i != but && of(i).policy == DEADLINE)
+        .map(|i| {
+            let [runtime, _, period, _] = threads::deadline(i);
+            (runtime << 20) / period.max(1)
+        })
+        .sum()
+}
+
+/// Tells the others what the threads of this process hold.
+pub fn publish_bandwidth() {
+    tree::set_deadline_bandwidth(own_bandwidth(usize::MAX));
+}
+
+/// The thread of entry `i` ends.
+pub fn ending(i: usize) {
+    if of(i).policy == DEADLINE {
+        tree::set_deadline_bandwidth(own_bandwidth(i));
+    }
+}
+
+/// A SCHED_DEADLINE thread makes no other unless the new one starts as a normal one
+/// (`sched_fork`).
+pub fn may_not_fork() -> bool {
+    threads::entry(0).is_some_and(|i| {
+        let s = of(i);
+        s.policy == DEADLINE && !s.reset_on_fork
+    })
+}
+
+/// Whether the thread may run on every processor of the container.
+fn may_run_everywhere(mask: u64) -> bool {
+    let all = crate::cpusets::visible();
+    mask & all == all
 }
 
 /// `__sched_setscheduler` for the thread of entry `i` of this process.
 fn change(i: usize, by: Caller, mut c: Change) -> i64 {
     let now = of(i);
+    let [runtime, deadline, period, flags] = threads::deadline(i);
     if c.flags & FLAG_KEEP_PARAMS != 0 {
         (c.nice, c.real_time) = (now.nice, now.real_time);
+        if now.policy == DEADLINE {
+            (c.runtime, c.deadline, c.period) = (runtime, deadline, period);
+            c.flags = c.flags & !FLAG_DEADLINE | flags;
+        }
     }
     if c.keep_nice {
         c.nice = now.nice;
@@ -251,6 +337,7 @@ fn change(i: usize, by: Caller, mut c: Change) -> i64 {
         || c.flags & !FLAG_ALL != 0
         || c.real_time > 99
         || real_time != (c.real_time != 0)
+        || c.policy == DEADLINE && !c.deadline_fits()
     {
         return -EINVAL;
     }
@@ -262,14 +349,27 @@ fn change(i: usize, by: Caller, mut c: Change) -> i64 {
         || now.policy == IDLE && c.policy != IDLE && !within_limit(now.nice)
         || !by.owns()
         || now.reset_on_fork && !reset;
-    // A deadline is refused also with the capability, as to a task that may not run on all the
-    // processors: two are not of the container.
-    if privileged && !by.capable || c.policy == DEADLINE {
+    if privileged && !by.capable {
         return -EPERM;
     }
     // As a kernel without CONFIG_UCLAMP_TASK.
     if c.flags & FLAG_UTIL_CLAMP != 0 {
         return -EOPNOTSUPP;
+    }
+    if c.policy == DEADLINE {
+        // As under a cpuset narrower than the machine, or with an affinity that leaves some out.
+        let narrowed = crate::limits::all().contains_key("cpuset")
+            && !may_run_everywhere(crate::cpusets::machine() & !crate::cpusets::reserved_mask());
+        if narrowed || !may_run_everywhere(info::thread_mask(threads::handle_at(i))) {
+            return -EPERM;
+        }
+        let others = own_bandwidth(i) + tree::deadline_bandwidth_of_others();
+        let room = BANDWIDTH * u64::from(crate::cpusets::visible().count_ones());
+        if others + c.bandwidth() > room {
+            return -EBUSY;
+        }
+        let period = if c.period != 0 { c.period } else { c.deadline };
+        threads::set_deadline(i, [c.runtime, c.deadline, period, c.flags & FLAG_DEADLINE]);
     }
     let new = Sched {
         policy: c.policy,
@@ -278,9 +378,12 @@ fn change(i: usize, by: Caller, mut c: Change) -> i64 {
         reset_on_fork: reset,
     };
     threads::set_sched(i, new.pack());
+    if c.policy == DEADLINE || now.policy == DEADLINE {
+        publish_bandwidth();
+    }
     if is_fair(c.policy) && c.nice != now.nice {
         renice(i, c.nice);
-    } else if real_time != is_real_time(now.policy) {
+    } else if new.urgent() != now.urgent() {
         apply(i);
     }
     0
@@ -308,13 +411,17 @@ fn set_priority(i: usize, by: Caller, nice: i32) -> i64 {
 }
 
 /// `__sched_setaffinity` for a thread of this process.
-fn set_mask(thread: HANDLE, by: Caller, wanted: u64) -> i64 {
+fn set_mask(i: usize, by: Caller, wanted: u64) -> i64 {
     if !(by.owns() || by.capable) {
         return -EPERM;
     }
     let wanted = wanted & crate::cpusets::visible();
+    if wanted != 0 && of(i).policy == DEADLINE && !may_run_everywhere(wanted) {
+        return -EBUSY;
+    }
     // SAFETY: a live thread of this process.
-    if wanted == 0 || unsafe { SetThreadAffinityMask(thread, wanted as usize) } == 0 {
+    if wanted == 0 || unsafe { SetThreadAffinityMask(threads::handle_at(i), wanted as usize) } == 0
+    {
         return -EINVAL;
     }
     0
@@ -332,6 +439,7 @@ pub fn answer(words: &[&str]) -> i64 {
     let v: Vec<i64> = values.iter().filter_map(|v| v.parse().ok()).collect();
     match (*what, v.as_slice()) {
         ("get", []) => i64::from(of(i).pack()) << 8 | i64::from(threads::nice(i) + 20),
+        ("deadline", &[which @ 0..4]) => threads::deadline(i)[which as usize] as i64,
         // Half of the mask at a time: a whole one can look like an error.
         ("mask", &[half]) => {
             (info::thread_mask(threads::handle_at(i)) >> (32 * half) & 0xffff_ffff) as i64
@@ -343,10 +451,20 @@ pub fn answer(words: &[&str]) -> i64 {
             };
             match (what, values) {
                 ("nice", &[nice]) => set_priority(i, by, nice as i32),
-                ("pin", &[low, high]) => {
-                    set_mask(threads::handle_at(i), by, low as u64 | (high as u64) << 32)
-                }
-                ("set", &[policy, flags, real_time, nice, keep_nice]) => change(
+                ("pin", &[low, high]) => set_mask(i, by, low as u64 | (high as u64) << 32),
+                (
+                    "set",
+                    &[
+                        policy,
+                        flags,
+                        real_time,
+                        nice,
+                        keep_nice,
+                        runtime,
+                        deadline,
+                        period,
+                    ],
+                ) => change(
                     i,
                     by,
                     Change {
@@ -355,6 +473,9 @@ pub fn answer(words: &[&str]) -> i64 {
                         real_time: real_time as u32,
                         nice: nice as i32,
                         keep_nice: keep_nice != 0,
+                        runtime: runtime as u64,
+                        deadline: deadline as u64,
+                        period: period as u64,
                     },
                 ),
                 _ => -EINVAL,
@@ -399,6 +520,9 @@ fn set(tid: u64, c: Change) -> i64 {
         i64::from(c.real_time),
         i64::from(c.nice),
         i64::from(c.keep_nice),
+        c.runtime as i64,
+        c.deadline as i64,
+        c.period as i64,
     ];
     elsewhere(tid, "set", &values)
 }
@@ -422,6 +546,9 @@ pub fn sched_setscheduler(pid: u64, policy: Option<u64>, param: u64) -> i64 {
         real_time,
         nice: 0,
         keep_nice: true,
+        runtime: 0,
+        deadline: 0,
+        period: 0,
     };
     set(pid, c)
 }
@@ -458,17 +585,11 @@ pub fn sched_setattr(pid: u64, attr: u64, flags: u64) -> i64 {
     };
     let mut policy = field(4, 4) as u32;
     let flags = field(8, 8);
-    let (runtime, deadline, period) = (field(24, 8), field(32, 8), field(40, 8));
     if flags & FLAG_UTIL_CLAMP != 0 && size < ATTR_SIZE || (policy as i32) < 0 {
         return -EINVAL;
     }
     if flags & FLAG_KEEP_POLICY != 0 {
         policy = SAME;
-    }
-    if policy == DEADLINE
-        && (runtime < 1024 || runtime > deadline || period != 0 && deadline > period)
-    {
-        return -EINVAL;
     }
     let c = Change {
         policy,
@@ -476,6 +597,9 @@ pub fn sched_setattr(pid: u64, attr: u64, flags: u64) -> i64 {
         real_time: field(20, 4) as u32,
         nice: (field(16, 4) as i32).clamp(-20, 19),
         keep_nice: false,
+        runtime: field(24, 8),
+        deadline: field(32, 8),
+        period: field(40, 8),
     };
     set(pid, c)
 }
@@ -493,13 +617,23 @@ pub fn sched_getattr(pid: u64, attr: u64, size: u64, flags: u64) -> i64 {
     let mut out = [0u8; ATTR_SIZE as usize];
     out[0..4].copy_from_slice(&(size as u32).to_le_bytes());
     out[4..8].copy_from_slice(&s.policy.to_le_bytes());
-    out[8..16].copy_from_slice(&u64::from(s.reset_on_fork).to_le_bytes());
-    // `get_params`: one or the other.
-    if is_real_time(s.policy) {
+    let mut flags = u64::from(s.reset_on_fork);
+    // `get_params`: one of the three.
+    if s.policy == DEADLINE {
+        let values = match threads::entry(pid) {
+            Some(i) => threads::deadline(i),
+            None => std::array::from_fn(|n| elsewhere(pid, "deadline", &[n as i64]).max(0) as u64),
+        };
+        for (at, v) in [24, 32, 40].into_iter().zip(values) {
+            out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        flags |= values[3];
+    } else if is_real_time(s.policy) {
         out[20..24].copy_from_slice(&s.real_time.to_le_bytes());
     } else {
         out[16..20].copy_from_slice(&s.nice.to_le_bytes());
     }
+    out[8..16].copy_from_slice(&flags.to_le_bytes());
     // SAFETY: the guest passed at least `size` bytes.
     unsafe { mem::slice_mut(attr, size as usize) }.copy_from_slice(&out[..size as usize]);
     0
@@ -613,9 +747,9 @@ pub fn getpriority(which: u64, who: u64) -> i64 {
     (all.into_iter().filter_map(|t| one(t).ok()).max()).unwrap_or(-ESRCH)
 }
 
-/// The handle of a thread of this process that a call names.
-fn own_thread(tid: u64) -> Option<HANDLE> {
-    threads::entry(tid).map(threads::handle_at)
+/// The entry of a thread of this process that a call names.
+fn own_thread(tid: u64) -> Option<usize> {
+    threads::entry(tid)
 }
 
 pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
@@ -625,8 +759,8 @@ pub fn sched_setaffinity(pid: u64, size: u64, mask: u64) -> i64 {
     // SAFETY: the guest passed `size` bytes; only the first 64 CPUs exist here.
     let wanted = unsafe { mem::read(mask, size.min(8) as usize) };
     let by = Caller::this();
-    if let Some(thread) = own_thread(pid) {
-        return set_mask(thread, by, wanted);
+    if let Some(i) = own_thread(pid) {
+        return set_mask(i, by, wanted);
     }
     let values = [
         i64::from(by.euid),
@@ -641,8 +775,8 @@ pub fn sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
     if size < 8 || !size.is_multiple_of(8) {
         return -EINVAL;
     }
-    let wanted = if let Some(thread) = own_thread(pid) {
-        info::thread_mask(thread)
+    let wanted = if let Some(i) = own_thread(pid) {
+        info::thread_mask(threads::handle_at(i))
     } else {
         let half = |h| match elsewhere(pid, "mask", &[h]) {
             e if e < 0 => Err(e),

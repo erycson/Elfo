@@ -73,6 +73,8 @@ pub struct Line {
     nice: AtomicI32,
     /// Scheduling policy and real-time priority (see `sys::sched`).
     sched: AtomicU32,
+    /// Runtime, deadline, period and flags under SCHED_DEADLINE.
+    deadline: [AtomicU64; 4],
     /// Copy of the signal mask, for whoever sends a signal.
     mask: AtomicU64,
     /// Where guest code was when `poke` moved the thread to `hijack` (rip 0 = not moved).
@@ -100,6 +102,7 @@ impl Line {
             handle: AtomicUsize::new(0),
             nice: AtomicI32::new(0),
             sched: AtomicU32::new(0),
+            deadline: [const { AtomicU64::new(0) }; 4],
             mask: AtomicU64::new(0),
             hijacked_rip: AtomicU64::new(0),
             hijacked_rsp: AtomicU64::new(0),
@@ -309,6 +312,16 @@ pub fn sched(i: usize) -> u32 {
 
 pub fn set_sched(i: usize, sched: u32) {
     LINES[i].sched.store(sched, SeqCst);
+}
+
+pub fn deadline(i: usize) -> [u64; 4] {
+    std::array::from_fn(|n| LINES[i].deadline[n].load(SeqCst))
+}
+
+pub fn set_deadline(i: usize, values: [u64; 4]) {
+    for (to, v) in LINES[i].deadline.iter().zip(values) {
+        to.store(v, SeqCst);
+    }
 }
 
 /// Entry of guest thread `tid`.
@@ -794,6 +807,9 @@ pub fn create(
         fsemu::base()
     };
     let mask = signals::mask();
+    if crate::sys::sched::may_not_fork() {
+        return -EAGAIN;
+    }
     let maker = my().map(|_| crate::sys::sched::of(index()));
     // It has the name of its maker (`copy_process`).
     store_name(&LINES[i].name, &comm_of(gettid()));
@@ -884,6 +900,7 @@ pub extern "win64" fn end() -> ! {
         }
     }
     if let Some(l) = my() {
+        crate::sys::sched::ending(index());
         EU.set(usize::MAX);
         release_slot(l);
     }

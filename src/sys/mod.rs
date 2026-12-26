@@ -786,6 +786,7 @@ fn run(nr: u64, a: [u64; 6]) -> i64 {
         SYS_TIMES => info::times(a[0]),
         SYS_PIPE => fs::pipe2(a[0], 0),
         SYS_PIPE2 => fs::pipe2(a[0], a[1]),
+        SYS_CLONE | SYS_FORK | SYS_VFORK if sched::may_not_fork() => -errno::EAGAIN,
         SYS_CLONE => process::clone(a[0], a[1], a[2], a[3], a[4]),
         SYS_FORK | SYS_VFORK => process::clone(0, 0, 0, 0, 0),
         // As Docker's default seccomp profile since Docker 25 (moby/moby#46762): the programs that

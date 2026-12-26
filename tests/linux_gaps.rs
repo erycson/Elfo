@@ -148,14 +148,19 @@ fn scheduling_calls_reach_another_process_as_on_linux() {
     assert_eq!(stdout, "end 0\n");
 
     // With CAP_SYS_NICE, for the real-time policies.
+    capable("sched_other");
+}
+
+/// Runs a fixture with `--cap-add SYS_NICE` and the argument `capable`, to the same end.
+fn capable(name: &str) {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("elfo-sched-{}", std::process::id()));
+        .join(format!("elfo-{name}-{}", std::process::id()));
     let (home, context) = (root.join("home"), root.join("context"));
     std::fs::create_dir_all(&context).expect("create the folder");
-    std::fs::copy(fixture("musl/sched_other"), context.join("sched")).expect("copy");
+    std::fs::copy(fixture(&format!("musl/{name}")), context.join("fixture")).expect("copy");
     std::fs::write(
         context.join("Dockerfile"),
-        "FROM scratch\nCOPY sched /sched\nENTRYPOINT [\"/sched\"]\n",
+        "FROM scratch\nCOPY fixture /fixture\nENTRYPOINT [\"/fixture\"]\n",
     )
     .expect("write");
     let elfo = |args: &[&str]| {
@@ -166,9 +171,16 @@ fn scheduling_calls_reach_another_process_as_on_linux() {
             .output_in_time()
             .expect("run the loader")
     };
-    let built = elfo(&["build", "-t", "sched:1", context.to_str().expect("utf8")]);
+    let built = elfo(&["build", "-t", "capable:1", context.to_str().expect("utf8")]);
     assert!(built.status.success(), "{}", describe(&built));
-    let run = elfo(&["run", "--rm", "--cap-add", "SYS_NICE", "sched:1", "capable"]);
+    let run = elfo(&[
+        "run",
+        "--rm",
+        "--cap-add",
+        "SYS_NICE",
+        "capable:1",
+        "capable",
+    ]);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
@@ -176,4 +188,11 @@ fn scheduling_calls_reach_another_process_as_on_linux() {
         "{}",
         describe(&run)
     );
+}
+
+#[test]
+fn sched_deadline_is_accepted_and_refused_as_on_linux() {
+    let (stdout, _) = output("musl/deadline", &[], &[]);
+    assert_eq!(stdout, "end 0\n");
+    capable("deadline");
 }

@@ -124,6 +124,7 @@ pub fn publish() {
         let Some(p) = g.as_ref() else { return };
         let ids = crate::cred::ids();
         crate::tree::set_uid(ids[0]);
+        crate::sys::sched::publish_bandwidth();
         crate::tree::set_sigpending_limit(crate::limits::rlimit(RLIMIT_SIGPENDING).0);
         let i = ids.map(|v| v.to_string()).join(" ");
         let guard = crate::ptrace::published();

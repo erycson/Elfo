@@ -100,6 +100,8 @@ struct Slot {
     /// The real-time signals being passed through the slot, one bit each: each instance waits for
     /// the one before to be queued.
     passing: AtomicU64,
+    /// The processor bandwidth of its SCHED_DEADLINE threads, in parts of 2^20.
+    deadline: AtomicU64,
     /// Real user id: what `RLIMIT_NPROC` counts tasks by.
     uid: AtomicU32,
     /// What it used of its own and of the children it waited for (see `iocount`).
@@ -1075,6 +1077,24 @@ pub fn set_uid(uid: u32) {
     unreaped::set_uid(t, uid);
 }
 
+pub fn set_deadline_bandwidth(bandwidth: u64) {
+    if let Some(t) = table() {
+        t.slots[MY.load(SeqCst)].deadline.store(bandwidth, SeqCst);
+    }
+}
+
+/// The bandwidth the SCHED_DEADLINE threads of the other processes have.
+pub fn deadline_bandwidth_of_others() -> u64 {
+    let Some(t) = table() else { return 0 };
+    let me = MY.load(SeqCst);
+    (t.taken().iter().enumerate())
+        .filter(|(i, v)| *i != me && v.deadline.load(SeqCst) != 0)
+        .filter(|(_, v)| !matches!(v.pid.load(SeqCst), 0 | u32::MAX))
+        .filter(|(_, v)| !gone(v.pid.load(SeqCst)))
+        .map(|(_, v)| v.deadline.load(SeqCst))
+        .sum()
+}
+
 /// The real user of process `pid`.
 pub fn uid_of(pid: u32) -> Option<u32> {
     find(pid).map(|(_, v)| v.uid.load(SeqCst))
@@ -1184,6 +1204,7 @@ pub fn reserve(apart: bool) -> Option<usize> {
         t.slots[i].apart.store(u32::from(apart), SeqCst);
         t.slots[i].queued.store(0, SeqCst);
         t.slots[i].passing.store(0, SeqCst);
+        t.slots[i].deadline.store(0, SeqCst);
         t.slots[i].ppid.store(0, SeqCst);
         t.slots[i].stop.store(0, SeqCst);
         t.slots[i].warning_mq.store(0, SeqCst);

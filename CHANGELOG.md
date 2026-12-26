@@ -16,6 +16,7 @@ All notable changes to this project are written here. The format follows
   `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.
 - `RLIMIT_SIGPENDING` holds the signals queued, with the default Linux derives from the memory and `EAGAIN` past it; `kernel.threads-max` follows the memory too.
 - `sched_rr_get_interval`; `sched_setaffinity` and `sched_getaffinity` on another process, and `setpriority` and `getpriority` by process group and by user, as Linux answers them.
+- `SCHED_DEADLINE` through `sched_setattr`, with the admission errors of Linux; on Windows the thread runs at the priority of the real-time ones.
 
 ## [0.2.4] - 2026-12-25
 
