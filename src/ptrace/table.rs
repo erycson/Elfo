@@ -46,10 +46,8 @@ pub struct Tracee {
     pub data: AtomicU32,
     /// The `siginfo_t` of the stop has something in it.
     pub has_info: AtomicU32,
-    /// How it goes on, as its tracer last said.
+    /// How it goes on ([`CALLS`] and the others), as its tracer last said.
     pub how: AtomicU32,
-    /// It stopped at the start of a system call (1) or at its end (2).
-    pub op: AtomicU32,
     /// What the tracer wrote in the state below, for the thread to take: [`REGS`] and the others.
     pub dirty: AtomicU32,
     pub message: AtomicU64,
@@ -65,6 +63,10 @@ pub struct Tracee {
 
 /// How many `struct user_regs_struct` has.
 pub const REGISTERS: usize = 27;
+
+/// [`Tracee::how`]: it stops at its system calls, or at their start and does none of them.
+pub const CALLS: u32 = 1;
+pub const EMULATE: u32 = 4;
 
 /// [`Tracee::dirty`].
 pub const REGS: u32 = 1;
@@ -132,7 +134,6 @@ pub fn claim(tid: u32, real: u32, fill: impl FnOnce(&Tracee)) -> Option<usize> {
         &e.data,
         &e.has_info,
         &e.how,
-        &e.op,
         &e.dirty,
     ] {
         v.store(0, SeqCst);
@@ -186,6 +187,10 @@ impl Tracee {
             *to = from.load(SeqCst).to_le_bytes();
         }
         (self.has_info.load(SeqCst) != 0).then_some(b)
+    }
+
+    pub fn how(&self, bit: u32) -> bool {
+        self.how.load(SeqCst) & bit != 0
     }
 
     fn event_name(&self) -> Vec<u16> {

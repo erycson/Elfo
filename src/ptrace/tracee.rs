@@ -2,8 +2,8 @@
 //! waits there for what its tracer wants. The loader's threads of its process go on meanwhile.
 
 use super::frame::{self, ORIG};
-use super::table::{self, ASKED, BOUND, ENDED, MISSING, REFUSED, Tracee};
-use super::{EVENT_STOP, O_EXITKILL, code};
+use super::table::{self, ASKED, BOUND, CALLS, EMULATE, ENDED, MISSING, REFUSED, Tracee};
+use super::{CALL_ENDS, CALL_STARTS, EVENT_STOP, O_EXITKILL, O_TRACESYSGOOD, code};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL, SIGSTOP, SIGTRAP};
 use crate::sys::errno::ERESTART;
 use crate::{process, threads, tree};
@@ -278,6 +278,11 @@ fn bell(e: &Tracee, k: u32) -> HANDLE {
 /// Stops with `code` until the tracer lets go. Returns the signal it goes on with; `None` if it lost
 /// its tracer without a word of it.
 fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> {
+    stop_with(e, code, info, 0)
+}
+
+/// The same, with what `PTRACE_GETEVENTMSG` says.
+fn stop_with(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>, message: u64) -> Option<u32> {
     let (i, k) = (
         threads::index(),
         threads::tracee_of(threads::index()).load(SeqCst),
@@ -285,6 +290,7 @@ fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> 
     let bell = bell(e, k);
     frame::save(e);
     e.set_info(info);
+    e.message.store(message, SeqCst);
     e.command.store(0, SeqCst);
     e.told.store(0, SeqCst);
     e.stop.store(code, SeqCst);
@@ -320,6 +326,39 @@ fn stop(e: &'static Tracee, code: u32, info: Option<&[u8; 128]>) -> Option<u32> 
         let both = [bell, threads::event()];
         // SAFETY: handles of this thread. The time limit is only a precaution.
         threads::run_blocking(|| unsafe { WaitForMultipleObjects(2, both.as_ptr(), 0, 1000) });
+    }
+}
+
+/// Before the system call in `orig_rax`, which the tracer may change. `true`: it is not to be done.
+pub fn call_starts() -> bool {
+    let Some(e) = mine() else {
+        return false;
+    };
+    let emulated = e.how(EMULATE);
+    if e.how(CALLS | EMULATE) {
+        stop_for_call(e, CALL_STARTS);
+    }
+    emulated
+}
+
+/// After it, with its result in the registers.
+pub fn call_ends() {
+    if let Some(e) = mine().filter(|e| e.how(CALLS)) {
+        stop_for_call(e, CALL_ENDS);
+    }
+}
+
+fn stop_for_call(e: &'static Tracee, message: u64) {
+    let code = if e.option(O_TRACESYSGOOD) {
+        SIGTRAP | 0x80
+    } else {
+        SIGTRAP
+    };
+    let mut info = Info::new(SIGTRAP, code as i32, 0);
+    info.virt = e.tid.load(SeqCst);
+    let signal = stop_with(e, code, Some(&plain(&info)), message);
+    if let Some(s) = signal.filter(|&s| s != 0) {
+        signals::queue_for(threads::index(), Info::new(s, SI_KERNEL, 0));
     }
 }
 

@@ -19,11 +19,16 @@ const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 
 /// The options of `PTRACE_SETOPTIONS`: those there are, and those this knows how to do.
+const O_TRACESYSGOOD: u32 = 1;
 const O_EXITKILL: u32 = 1 << 20;
 const O_MASK: u32 = 0xff | O_EXITKILL | 1 << 21;
-const O_KNOWN: u32 = O_EXITKILL;
+const O_KNOWN: u32 = O_TRACESYSGOOD | O_EXITKILL;
 /// `PTRACE_EVENT_STOP`: what a seized thread stops for without a signal.
 const EVENT_STOP: u32 = 128;
+
+/// `PTRACE_EVENTMSG_SYSCALL_ENTRY` and the one of the exit.
+const CALL_STARTS: u64 = 1;
+const CALL_ENDS: u64 = 2;
 
 /// How a stopped thread goes on.
 mod code {

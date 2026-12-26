@@ -1,6 +1,6 @@
 //! The side of the tracer: `ptrace` itself, and what its `wait` sees of the threads it traces.
 
-use super::table::{self, ASKED, BOUND, ENDED, MISSING, Tracee};
+use super::table::{self, ASKED, BOUND, CALLS, EMULATE, ENDED, MISSING, Tracee};
 use super::{EFAULT, EINVAL, EIO, EPERM, ESRCH, EVENT_STOP, O_KNOWN, O_MASK, code, state, tracee};
 use crate::signals::{self, Info, SIGCHLD, SIGKILL};
 use crate::{mem, process, procfs, threads, tree};
@@ -17,6 +17,8 @@ const CONT: u64 = 7;
 const KILL: u64 = 8;
 const ATTACH: u64 = 16;
 const DETACH: u64 = 17;
+const SYSCALL: u64 = 24;
+const SYSEMU: u64 = 31;
 const SETOPTIONS: u64 = 0x4200;
 const GETEVENTMSG: u64 = 0x4201;
 const GETSIGINFO: u64 = 0x4202;
@@ -62,7 +64,9 @@ pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
         return -ESRCH;
     }
     match request {
-        CONT => resume(e, code::CONT, data),
+        CONT => resume(e, code::CONT, data, 0),
+        SYSCALL => resume(e, code::CONT, data, CALLS),
+        SYSEMU => resume(e, code::CONT, data, EMULATE),
         DETACH => detach(e, data),
         LISTEN => {
             let stopped = e.seized()
@@ -70,7 +74,7 @@ pub fn ptrace(request: u64, pid: u64, addr: u64, data: u64) -> i64 {
                     u32::from_le_bytes([b[8], b[9], b[10], b[11]]) >> 8 == EVENT_STOP
                 });
             if stopped {
-                resume(e, code::LISTEN, 0)
+                resume(e, code::LISTEN, 0, 0)
             } else {
                 -EIO
             }
@@ -213,11 +217,12 @@ fn until<T>(mut answer: impl FnMut() -> Option<T>) -> Option<T> {
     }
 }
 
-fn resume(e: &Tracee, command: u32, signal: u64) -> i64 {
+fn resume(e: &Tracee, command: u32, signal: u64, how: u32) -> i64 {
     if signal > 64 {
         return -EIO;
     }
     e.data.store(signal as u32, SeqCst);
+    e.how.store(how, SeqCst);
     e.told.store(1, SeqCst);
     e.stop.store(0, SeqCst);
     e.command.store(command, SeqCst);
@@ -227,7 +232,7 @@ fn resume(e: &Tracee, command: u32, signal: u64) -> i64 {
 
 fn detach(e: &Tracee, signal: u64) -> i64 {
     let (tid, real) = (e.tid.load(SeqCst), e.real.load(SeqCst));
-    let r = resume(e, code::DETACH, signal);
+    let r = resume(e, code::DETACH, signal, 0);
     if r == 0 {
         // It may be attached to again at once.
         until(|| (e.tid.load(SeqCst) != tid || !tree::exist(real)).then_some(()));

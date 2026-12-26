@@ -1,9 +1,12 @@
 //! What a tracer reads and writes of a stopped thread: its registers and the memory of its process.
 
-use super::frame::{CS, EFLAGS, FS_BASE, GS_BASE, SS};
+use super::frame::{
+    CS, EFLAGS, FS_BASE, GS_BASE, ORIG_RAX, R8, R9, R10, RAX, RDI, RDX, RIP, RSI, RSP, SS,
+};
 use super::table::{FP, REGISTERS, REGS, Tracee};
 use super::tracer::{get, put};
-use super::{EFAULT, EINVAL, EIO};
+use super::{CALL_ENDS, CALL_STARTS, EFAULT, EINVAL, EIO};
+use crate::signals::SIGTRAP;
 use crate::signals::delivery::{self, USER_FLAGS, XFEATURES, XSTATE};
 use crate::vmaccess;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -21,6 +24,7 @@ const SETFPREGS: u64 = 15;
 const ARCH_PRCTL: u64 = 30;
 const GETREGSET: u64 = 0x4204;
 const SETREGSET: u64 = 0x4205;
+const GET_SYSCALL_INFO: u64 = 0x420e;
 
 /// The sets of registers, as notes of a core file.
 const NT_PRSTATUS: u64 = 1;
@@ -64,9 +68,43 @@ pub fn state(e: &Tracee, request: u64, addr: u64, data: u64) -> Option<i64> {
             None => -EFAULT,
         },
         GETREGSET | SETREGSET => set_of(e, request == SETREGSET, addr, data),
+        GET_SYSCALL_INFO => call_info(e, addr, data),
         ARCH_PRCTL => arch(e, data, addr),
         _ => return None,
     })
+}
+
+/// `ptrace_get_syscall_info`: which stop of a system call this is, told only with
+/// `PTRACE_O_TRACESYSGOOD`.
+fn call_info(e: &Tracee, room: u64, to: u64) -> i64 {
+    const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+    let reg = |i: usize| e.regs[i].load(SeqCst);
+    let at_call = (e.info()).is_some_and(|b| {
+        b[8..12] == (SIGTRAP | 0x80).to_le_bytes() && b[..4] == SIGTRAP.to_le_bytes()
+    });
+    let op = match e.message.load(SeqCst) {
+        m @ (CALL_STARTS | CALL_ENDS) if at_call => m as u8,
+        _ => 0,
+    };
+    let mut b = vec![op, 0, 0, 0];
+    b.extend(AUDIT_ARCH_X86_64.to_le_bytes());
+    let mut add = |v: u64| b.extend(v.to_le_bytes());
+    add(reg(RIP));
+    add(reg(RSP));
+    match u64::from(op) {
+        CALL_STARTS => [ORIG_RAX, RDI, RSI, RDX, R10, R8, R9]
+            .into_iter()
+            .for_each(|i| add(reg(i))),
+        CALL_ENDS => {
+            add(reg(RAX));
+            b.push(u8::from((-4095..0).contains(&(reg(RAX) as i64))));
+        }
+        _ => {}
+    }
+    match put(to, &b[..b.len().min(room as usize)]) {
+        0 => b.len() as i64,
+        r => r,
+    }
 }
 
 fn bytes(from: &[AtomicU64]) -> Vec<u8> {

@@ -36,6 +36,7 @@ const CONTEXT_XSTATE: u32 = 0x0010_0040;
 /// The system calls that need all the registers.
 pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_SIGALTSTACK: u64 = 131;
+const SYS_EXECVE: i64 = 59;
 const RED_ZONE: u64 = 128;
 /// Flags the guest may change through the ucontext (the others belong to the processor/system).
 pub const USER_FLAGS: u32 = 0x0004_0DD5;
@@ -68,6 +69,8 @@ thread_local! {
     static RESTART: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
     /// The system call of a traced thread, still to be done.
     static CALL: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The thread starts a program, which its tracer is to see as the end of `execve`.
+    static STARTS: Cell<bool> = const { Cell::new(false) };
     /// The program steps through its code and made a system call, which counts as one step.
     static STEPS: Cell<bool> = const { Cell::new(false) };
     /// Signal from a synchronous fault, delivered before the pending ones.
@@ -287,6 +290,10 @@ extern "win64" fn dispatch() -> ! {
     }
     {
         let _d = threads::enter();
+        if STARTS.take() {
+            frame::show(&mut r.0);
+            tracee::call_ends();
+        }
         mount_pending(&mut r.0);
         if tracee::ever() {
             r.0.Rip = plain::enter(r.0.Rip);
@@ -305,10 +312,15 @@ extern "win64" fn dispatch() -> ! {
 /// The system call in `orig_rax`, for a thread that is traced, or was when it made it.
 fn run_call(ctx: &mut CONTEXT) {
     ctx.Rax = -ENOSYS as u64;
-    let Ok(nr) = u64::try_from(ORIG.get()) else {
-        return;
+    let skipped = {
+        let _d = threads::enter();
+        frame::show(ctx);
+        tracee::call_starts()
     };
-    if nr == SYS_RT_SIGRETURN {
+    let nr = ORIG.get() as u64;
+    if skipped || nr == u64::MAX {
+        // What the tracer left is the answer.
+    } else if nr == SYS_RT_SIGRETURN {
         let _d = threads::enter();
         do_return(ctx);
         ctx.Rip = plain::guest(ctx.Rip);
@@ -331,8 +343,13 @@ fn run_call(ctx: &mut CONTEXT) {
             ctx.Rsp = stack;
         }
         ctx.Rax = ret as u64;
-        RESTART.set((ret == -ERESTART).then(|| (nr, ctx.Rip.wrapping_sub(2))));
     }
+    let _d = threads::enter();
+    if tracee::active() {
+        frame::show(ctx);
+        tracee::call_ends();
+    }
+    RESTART.set(tracee::again(ctx));
     // What the call left to be delivered is seen to right after.
     mark(false);
 }
@@ -350,7 +367,8 @@ pub fn begin(entry: u64, sp: u64) -> ! {
     let state = unsafe { &mut r.0.Anonymous.FltSave };
     (state.ControlWord, state.MxCsr, state.MxCsr_Mask) = (0x37F, 0x1F80, 0xFFFF);
     RESTART.set(None);
-    ORIG.set(-1);
+    ORIG.set(SYS_EXECVE);
+    STARTS.set(true);
     HIGH.set(None);
     mark(false);
     // SAFETY: only this thread touches its own buffer.

@@ -86,3 +86,67 @@ end exit 3
 ",
     );
 }
+
+#[test]
+fn system_calls_stop_at_both_ends() {
+    says(
+        "musl/ptrace_calls",
+        "\
+options 0
+1000(1, 2, 3, 4, 5, 6) = -38 orig 1000
+1 = 2 orig 1
+3 = -9 orig 3
+14 = 0 orig 14
+13 = 0 orig 13
+14 = 0 orig 14
+200 = 0 orig 200
+14 = 0 orig 14
+signal 10 message 0 info 24 0
+15 = 0 orig -1
+14 = 0 orig 14
+14 = 0 orig 14
+57 = child orig 57
+14 = 0 orig 14
+14 = 0 orig 14
+61 = child orig 61
+231exit 9
+options 0
+1000(1, 2, 3, 4, 5, 6) = -38 orig 1000
+1 = 2 orig 1
+3 = -9 orig 3
+14 = 0 orig 14
+13 = 0 orig 13
+14 = 0 orig 14
+200 = 0 orig 200
+14 = 0 orig 14
+signal 10 message 0 info 24 0
+15 = 0 orig -1
+14 = 0 orig 14
+14 = 0 orig 14
+57 = child orig 57
+14 = 0 orig 14
+14 = 0 orig 14
+61 = child orig 61
+231exit 9
+exit 0
+stops 10001
+emulated 5 1234(5, 0) rax -38
+emulated 5 231(7, 0) rax -38
+emulated 5 4321(10, 14) rax -38
+exit 0
+133: 59 -38
+133: 59 0
+5: 59 0 same place
+133: 158 -38
+133: 0 0 same place
+exit 21
+  number own 1
+  wrote 1 read 1
+  skipped 55 open 1
+  result 4242
+signal 12
+  after the signal
+exit 0
+",
+    );
+}
