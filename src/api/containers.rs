@@ -472,6 +472,12 @@ fn create(req: &Request, conn: &mut Connection, s: &Stream) -> Reply {
         .as_str()
         .filter(|i| !i.is_empty())
         .ok_or_else(|| Failure(400, "no image".into()))?;
+    let host = &body["HostConfig"];
+    let policy = host["RestartPolicy"]["Name"].as_str().unwrap_or("");
+    if host["AutoRemove"].as_bool() == Some(true) && crate::cli::restarts(policy) {
+        let refused = "can't create 'AutoRemove' container with restart policy";
+        return Err(Failure(400, refused.into()));
+    }
     // Creating does not download: the client pulls and asks again.
     images::resolve(image).map_err(|_| Failure(404, format!("No such image: {image}")))?;
     shared_network_endpoints(&body)?;

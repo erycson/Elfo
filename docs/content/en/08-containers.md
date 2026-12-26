@@ -29,7 +29,7 @@ Elfo has no daemon. State lives in files under `ELFO_HOME`:
 
 - In the foreground, the output goes to the terminal and is also appended to the container log.
 - With `-d`, and with `start`, Elfo launches `elfo run -f <compose.json>` as a detached process (new process group, hidden when possible), with stdout and stderr appended to the log. The log keeps accumulating over restarts.
-- `--rm` removes the container when it exits; when `run` returns, the record is gone and the name is free.
+- `--rm` removes the container when it exits; when `run` returns, the record is gone and the name is free. It is refused together with a restart policy, as in Docker.
 - When the first process of a container ends, what it left running in the container is killed at once, as Linux does with a PID namespace (also with `ELFO_SANDBOX=0`).
 
 Every Docker flag is either mapped, accepted with no effect, or an error:

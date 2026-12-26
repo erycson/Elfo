@@ -303,7 +303,25 @@ pub fn create(args: &[String]) -> i32 {
             println!("{}", c::read(&n).get("id").cloned().unwrap_or(n));
             0
         }
-        Err(e) => fail(e),
+        Err(e) => {
+            fail(e);
+            if misused(args) { 125 } else { 1 }
+        }
+    }
+}
+
+/// Are the arguments of `run` or `create` wrong by themselves?
+fn misused(args: &[String]) -> bool {
+    crate::cli::parse_run(args).is_err()
+}
+
+/// The status of a `run` whose container could not be made because of `error`.
+fn not_created(args: &[String], error: &str) -> i32 {
+    fail(error);
+    if misused(args) {
+        125
+    } else {
+        c::start_status(error)
     }
 }
 
@@ -311,7 +329,7 @@ pub fn create(args: &[String]) -> i32 {
 pub fn run_detached(args: &[String]) -> i32 {
     let name = match create_from(args) {
         Ok((name, _)) => name,
-        Err(e) => return fail(e),
+        Err(e) => return not_created(args, &e),
     };
     // Read first: with `--rm`, a start that fails takes the record with it.
     let id = c::read(&name).get("id").cloned().unwrap_or(name.clone());
@@ -362,7 +380,7 @@ pub fn runs_apart() -> bool {
 
 /// Foreground `run`.
 pub fn run_attached(args: &[String]) -> i32 {
-    let begin = || {
+    let begin = || -> Result<Session, String> {
         let r = crate::cli::parse_run(args)?;
         let mut session = Session {
             name: String::new(),
@@ -372,15 +390,15 @@ pub fn run_attached(args: &[String]) -> i32 {
             proxy: r.service["x-elfo-sig-proxy"] != false,
             keys: detach_keys(&r.detach_keys)?,
         };
-        if session.tty && session.input && !crate::tty::stdin_is_console() {
-            return Err("the input device is not a TTY".to_string());
+        if !session.tty || !session.input || crate::tty::stdin_is_console() {
+            session.name = create_from(args)?.0;
         }
-        session.name = create_from(args)?.0;
         Ok(session)
     };
     let session = match begin() {
+        Ok(s) if s.name.is_empty() => return fail("the input device is not a TTY"),
         Ok(s) => s,
-        Err(e) => return fail(e),
+        Err(e) => return not_created(args, &e),
     };
     session.start().unwrap_or_else(|e| {
         fail(&e);

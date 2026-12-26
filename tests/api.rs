@@ -363,6 +363,12 @@ fn containers_over_the_api() {
     let (status, body) = api.call("GET", "/containers/c/archive?path=/note", b"");
     assert_eq!(status, 200);
     assert!(find(&body, b"sent\n").is_some());
+    let both =
+        r#"{"Image":"bb","HostConfig":{"AutoRemove":true,"RestartPolicy":{"Name":"always"}}}"#;
+    let (status, v) = api.json("POST", "/containers/create?name=both", both);
+    assert_eq!(status, 400, "{v}");
+    let said = "can't create 'AutoRemove' container with restart policy";
+    assert_eq!(v["message"], said);
     // What a paused container answers, and what it refuses.
     assert_eq!(api.call("POST", "/containers/c/pause", b"").0, 204);
     let (status, v) = api.json("GET", "/containers/c/top?ps_args=-o%20pid,args", "");

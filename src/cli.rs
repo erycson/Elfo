@@ -119,8 +119,24 @@ struct HealthFlags {
     off: bool,
 }
 
-fn restart(v: &str) -> String {
-    v.to_string()
+impl HealthFlags {
+    /// Does one of the `--health-*` say something, as Docker sees it? Zero is not to be given.
+    fn any(&self) -> bool {
+        let times = [
+            &self.interval,
+            &self.timeout,
+            &self.retries,
+            &self.start,
+            &self.start_interval,
+        ];
+        self.cmd.as_ref().is_some_and(|c| !c.is_empty())
+            || (times.into_iter().flatten()).any(|v| v.contains(|c| matches!(c, '1'..='9')))
+    }
+}
+
+/// Is `policy`, the name of a restart policy, one that starts the container again?
+pub fn restarts(policy: &str) -> bool {
+    !matches!(policy, "" | "no" | "none")
 }
 
 const WITHOUT_EFFECT_FLAGS: [&str; 1] = ["--disable-content-trust"];
@@ -247,7 +263,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 "--use-api-socket" => {
                     svc.insert("use_api_socket".into(), json!(on));
                 }
-                "--no-healthcheck" => health.off = true,
+                "--no-healthcheck" => health.off = on,
                 "-P" | "--publish-all" => {
                     svc.insert("x-elfo-publish-all".into(), json!(on));
                 }
@@ -302,7 +318,7 @@ pub fn parse_run(args: &[String]) -> Result<Request, String> {
                 svc.insert("entrypoint".into(), json!(e));
             }
             "--restart" => {
-                svc.insert("restart".into(), json!(restart(&value(&mut inline)?)));
+                svc.insert("restart".into(), json!(value(&mut inline)?));
             }
             "--health-cmd" => health.cmd = Some(value(&mut inline)?),
             "--health-interval" => health.interval = Some(value(&mut inline)?),
@@ -556,6 +572,17 @@ user specified IP address is supported on user defined networks only"
                 .into(),
         );
     }
+    if health.off && health.any() {
+        return Err("--no-healthcheck conflicts with --health-* options".into());
+    }
+    if rm
+        && svc
+            .get("restart")
+            .and_then(Value::as_str)
+            .is_some_and(restarts)
+    {
+        return Err("Conflicting options: --restart and --rm".into());
+    }
     if health.off {
         svc.insert("healthcheck".into(), json!({"disable": true}));
     } else if health.cmd.is_some()
@@ -655,6 +682,22 @@ mod tests {
         assert!(p(&["--network=n", "--ip=10.0.0.5", "img"]).is_ok());
         // Timings alone adjust the image's check.
         assert!(p(&["--health-interval=1s", "--health-retries=2", "img"]).is_ok());
+    }
+
+    #[test]
+    fn what_docker_refuses_together() {
+        let refused = |a: &[&str]| p(a).err().unwrap_or_default();
+        let both = "Conflicting options: --restart and --rm";
+        for policy in ["always", "on-failure:3", "unless-stopped"] {
+            assert_eq!(refused(&["--restart", policy, "--rm", "img"]), both);
+        }
+        assert!(p(&["--restart=no", "--rm", "img"]).is_ok());
+        assert!(p(&["--restart=always", "--rm=false", "img"]).is_ok());
+        let health = "--no-healthcheck conflicts with --health-* options";
+        for flag in ["--health-cmd=true", "--health-retries=1"] {
+            assert_eq!(refused(&["--no-healthcheck", flag, "img"]), health);
+        }
+        assert!(p(&["--no-healthcheck", "--health-retries=0", "img"]).is_ok());
     }
 
     #[test]

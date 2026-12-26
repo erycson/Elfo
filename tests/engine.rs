@@ -321,6 +321,27 @@ fn cpu_limits_are_real() {
         "{}",
         describe(&o)
     );
+    // Neither makes a container, and `run` ends with 125 whatever the reason.
+    for detached in ["-d", "-i"] {
+        for (flags, said) in [
+            (
+                ["--rm", "--restart=always"],
+                "Conflicting options: --restart and --rm",
+            ),
+            (
+                ["--no-healthcheck", "--health-cmd=true"],
+                "--no-healthcheck conflicts with --health-* options",
+            ),
+            (["--network=nowhere", "--init"], "network nowhere not found"),
+        ] {
+            let args = [&["run", detached, "--name", "refused"][..], &flags].concat();
+            let o = elfo(&home, &[&args[..], &["bb", "true"]].concat());
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(err.contains(said), "{}", describe(&o));
+            assert_eq!(o.status.code(), Some(125), "{}", describe(&o));
+        }
+    }
+    assert!(!elfo(&home, &["inspect", "refused"]).status.success());
     // The same work takes much longer under a hard cap. A few seconds of it are enough: an
     // iteration of the shell loop costs a few microseconds, so it takes many of them to be far
     // above the start of the container.
