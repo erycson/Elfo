@@ -860,6 +860,7 @@ fn launch(name: &str, hide_console: bool, awaited: Option<&str>) -> Result<Child
     st.remove("finished");
     st.remove("exit");
     st.remove("oom");
+    st.remove("restarts");
     st.remove("error");
     write(dir(name).join("state"), &st);
     not_inheritable();

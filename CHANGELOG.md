@@ -79,6 +79,8 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `inspect` and the API tell in `RestartCount` how many times the restart policy started the container again since it was
+  last started by hand. It was always 0.
 - A container whose loader is killed from outside (`taskkill`, the Task Manager) ends with 137 and `OOMKilled` false, as
   in Docker after a `SIGKILL`: in `ps`, `inspect`, `wait`, the `die` event, the API and the status of a foreground `run`.
   It ended with 1, the code that Windows leaves, and one killed with the code 0 was no failure for `--restart

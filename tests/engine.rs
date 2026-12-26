@@ -4557,7 +4557,7 @@ fn a_loader_killed_from_outside_ends_with_137() {
     if !image(&home, &ctx) {
         return;
     }
-    let state = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}";
+    let state = "{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}";
     // It is up, and stays so until it is killed.
     let guest = "echo up; exec /bin/busybox sleep 120";
     for sandbox in ["", "0", "1"] {
@@ -4607,7 +4607,7 @@ fn a_loader_killed_from_outside_ends_with_137() {
                     text(o).starts_with("running")
                 }));
                 assert!(now.starts_with("running "), "{what}: {now}");
-                assert!(now.ends_with(" false\n"), "{what}: {now}");
+                assert!(now.ends_with(&format!(" false {n}\n")), "{what}: {now}");
                 if restarts < 2 || n < 2 {
                     kill();
                 }
@@ -4616,7 +4616,7 @@ fn a_loader_killed_from_outside_ends_with_137() {
                 let ended = until(&home, &["inspect", "-f", state, "elfonc-k"], |o| {
                     text(o).starts_with("exited")
                 });
-                let want = "exited 137 false\n";
+                let want = format!("exited 137 false {restarts}\n");
                 assert_eq!(text(&ended), want, "{what}");
                 let ps = ok(&["ps", "-a", "--format", "{{.Names}} {{.Status}}"]);
                 assert!(ps.contains("elfonc-k Exited (137)"), "{what}: {ps}");
@@ -4644,7 +4644,7 @@ fn a_loader_killed_from_outside_ends_with_137() {
             );
             assert_eq!(o.status.code(), Some(code), "{}", describe(&o));
             let ended = ok(&["inspect", "-f", state, "elfonc-k"]);
-            assert_eq!(ended, format!("exited {code} false\n"), "{sandbox}");
+            assert_eq!(ended, format!("exited {code} false 0\n"), "{sandbox}");
             ok(&["rm", "elfonc-k"]);
         }
         // The client that waits for it, also of one that is removed when it ends.

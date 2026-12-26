@@ -1694,7 +1694,7 @@ pub fn inspect_json(name: &str) -> Option<serde_json::Value> {
         "State": state,
         "Image": image,
         "LogPath": c::log_path(&cname).to_string_lossy(),
-        "RestartCount": 0,
+        "RestartCount": st.get("restarts").and_then(|n| n.parse::<u32>().ok()).unwrap_or(0),
         "HostConfig": host,
         "Config": config,
         "NetworkSettings": network_settings(&cname, &spec),

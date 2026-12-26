@@ -257,6 +257,8 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
     // What a container that was stopped before its first run ends with.
     let mut last = crate::status::KILLED;
     let mut again = false;
+    // All of them, for `inspect`: `times` starts again after a good run.
+    let mut restarts = 0u32;
     loop {
         let t = Instant::now();
         let name = id.and_then(|i| crate::status::get(i, "name"));
@@ -343,6 +345,11 @@ pub fn supervise(args: &[String], policy: Restart, pacing: Pacing) -> i32 {
             crate::status::unset(i, "died");
         }
         times += 1;
+        restarts += 1;
+        let name = id.and_then(|i| crate::status::get(i, "name"));
+        if let Some(name) = name.filter(|n| crate::containers::exists(n)) {
+            crate::containers::set(&name, "restarts", &restarts.to_string());
+        }
     }
 }
 
