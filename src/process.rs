@@ -304,6 +304,7 @@ fn clone_process(
         return -crate::sys::errno::EAGAIN;
     }
     let charge = Charge(charged);
+    crate::oom::know_images();
     // Held until the child has its copies of the associations.
     crate::files::socket::table::open();
     let hubs = crate::files::sctp_hubs();

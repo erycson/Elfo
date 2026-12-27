@@ -85,6 +85,9 @@ All notable changes to this project are written here. The format follows
 
 ### Fixed
 
+- `memory.current`, `memory.peak`, `memory.stat` and `stats` no longer count the code of Elfo and the libraries of Windows,
+  8 to 9 MB for a container, which are in memory once for all of them. A small container shows 2 to 7 MB instead of 10 to
+  15.
 - With `ELFO_SANDBOX=0` the other processes of a container end with its first one also when that is killed from outside,
   as in Docker and in the other modes. They went on, beside those of the next run, until they ended by themselves.
 - `inspect` and the API tell in `RestartCount` how many times the restart policy started the container again since it was

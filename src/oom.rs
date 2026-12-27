@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::mem::offset_of;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT,
@@ -36,8 +37,8 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_WRITECOPY,
-    PAGE_READONLY, PAGE_WRITECOPY, VirtualQuery, VirtualQueryEx,
+    MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION,
+    PAGE_EXECUTE_WRITECOPY, PAGE_READONLY, PAGE_WRITECOPY, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetMappedFileNameW, K32GetProcessImageFileNameW, K32GetProcessMemoryInfo,
@@ -48,11 +49,11 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, GetCurrentProcess,
     GetCurrentThread, INFINITE, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, ProcessMemoryPriority, SetEvent, SetProcessInformation,
-    SetThreadPriority, SetWaitableTimer, THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
-    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
+    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    ProcessMemoryPriority, SetEvent, SetProcessInformation, SetThreadPriority, SetWaitableTimer,
+    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS, TerminateProcess, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 #[link(name = "ntdll")]
@@ -174,6 +175,11 @@ struct Process {
     handle: HANDLE,
     private: usize,
     shared: usize,
+    /// Resident too, but of the loader and of Windows (`images`), and no charge.
+    images: usize,
+    /// When it was found, if the images of another one were known then.
+    born: Option<Instant>,
+    counted: Option<Counted>,
     commit: usize,
     shared_commit: usize,
     faults: u32,
@@ -215,6 +221,9 @@ impl Process {
             handle,
             private: 0,
             shared: 0,
+            images: 0,
+            born: (MOST_OF_IMAGES.load(Relaxed) != 0).then(Instant::now),
+            counted: None,
             commit: 0,
             shared_commit: 0,
             faults: 0,
@@ -237,6 +246,57 @@ impl Process {
         }
     }
 
+    /// What it has in physical memory, which is what its maximum bounds.
+    fn resident(&self) -> usize {
+        self.private + self.shared + self.images
+    }
+
+    /// Takes in what Windows counts now. False when the images were not counted again although
+    /// they may be others: that is not done more than a fifth of the time, and less the longer
+    /// they stay the same.
+    fn count(&mut self, c: &PROCESS_MEMORY_COUNTERS_EX2) -> bool {
+        /// Most processes end before this. What `fork` left in common makes them look large.
+        const YOUNG: Duration = Duration::from_millis(20);
+        /// A change that is not worth a count.
+        const LITTLE: usize = 256 << 10;
+        const LONGEST: Duration = Duration::from_millis(50);
+        let shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+        let most = MOST_OF_IMAGES.load(Relaxed);
+        let young = self.born.is_some_and(|at| at.elapsed() < YOUNG);
+        let about = known_images(shared).or(young.then_some(shared.min(most)));
+        let known = match &self.counted {
+            _ if about.is_some() => {
+                self.images = about.unwrap_or_default();
+                true
+            }
+            // They are shared pages: with as many of those as before, they are the same.
+            Some(last) if last.shared == shared => true,
+            Some(last) if last.at.elapsed() < last.wait => {
+                last.settled && shared <= last.shared + LITTLE
+            }
+            last => {
+                let start = Instant::now();
+                let now = images(self.handle);
+                let settled = last.is_some() && now.abs_diff(self.images) < LITTLE;
+                let wait = match last {
+                    Some(last) if settled => (2 * last.wait).min(LONGEST),
+                    _ => 4 * start.elapsed(),
+                };
+                self.images = now;
+                self.counted = Some(Counted {
+                    at: start,
+                    wait,
+                    shared,
+                    settled,
+                });
+                true
+            }
+        };
+        self.private = c.PrivateWorkingSetSize;
+        self.shared = shared.saturating_sub(self.images);
+        known
+    }
+
     fn known_pages(&self) -> usize {
         bytes_of(&self.seen) / PAGE
     }
@@ -254,6 +314,17 @@ impl Process {
         }
         tables * PAGE
     }
+}
+
+/// The last count of the images of a process.
+struct Counted {
+    at: Instant,
+    /// Until the next one.
+    wait: Duration,
+    /// The shared pages it had, in bytes.
+    shared: usize,
+    /// They were as many as in the count before.
+    settled: bool,
 }
 
 /// Whether it is the host of a console, which Windows starts in the Job of who has one.
@@ -293,7 +364,79 @@ fn counters(h: HANDLE) -> Option<PROCESS_MEMORY_COUNTERS_EX2> {
     }
 }
 
-/// What Windows counts of the memory of one process.
+/// The resident bytes of the images of process `h`: the code of the loader and of the libraries of
+/// Windows. No cgroup would charge them. They run the program as a kernel does, their pages are
+/// the same ones for all the containers, and how many are resident is up to Windows and to how the
+/// loader was built.
+fn images(h: HANDLE) -> usize {
+    /// Windows puts them above, all together.
+    const LOWEST: usize = 0x7ff0_0000_0000;
+    const BATCH: usize = 1024;
+    // SAFETY: plain data.
+    let mut pages: [PSAPI_WORKING_SET_EX_INFORMATION; BATCH] = unsafe { std::mem::zeroed() };
+    let mut resident = 0;
+    let mut look = |pages: &mut [PSAPI_WORKING_SET_EX_INFORMATION]| {
+        // SAFETY: the array of the size passed.
+        if unsafe { K32QueryWorkingSetEx(h, pages.as_mut_ptr().cast(), size_of_val(pages) as u32) }
+            != 0
+        {
+            // SAFETY: the flags word of the union. Resident and shared: what was written to one is
+            // a private page.
+            let there = |v: u32| v & 1 != 0 && v & (1 << 15) != 0;
+            resident += pages
+                .iter()
+                .filter(|p| there(unsafe { p.VirtualAttributes.Flags } as u32))
+                .count();
+        }
+    };
+    let (mut at, mut n) = (LOWEST, 0);
+    loop {
+        // SAFETY: plain data filled by the call.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid output of the size passed.
+        if unsafe { VirtualQueryEx(h, at as *const c_void, &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        let base = m.BaseAddress as usize;
+        at = base.saturating_add(m.RegionSize);
+        if m.State != MEM_COMMIT || m.Type != MEM_IMAGE {
+            continue;
+        }
+        for page in (base..at).step_by(PAGE) {
+            pages[n].VirtualAddress = page as *mut c_void;
+            n += 1;
+            if n == BATCH {
+                look(&mut pages);
+                n = 0;
+            }
+        }
+    }
+    look(&mut pages[..n]);
+    MOST_OF_IMAGES.fetch_max(resident * PAGE, Relaxed);
+    resident * PAGE
+}
+
+/// The most a process had resident, without its images: of those, the most any had when they were
+/// counted here. The processes of a container have the same ones, and Windows may have taken them
+/// out of memory since the peak.
+fn peak(c: &PROCESS_MEMORY_COUNTERS_EX2) -> usize {
+    c.PeakWorkingSetSize
+        .saturating_sub(MOST_OF_IMAGES.load(Relaxed))
+}
+
+static MOST_OF_IMAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// The images of a process with `shared` bytes of shared pages, when those are about what the images
+/// of others were: counting them takes longer than all else that is looked at, and most processes
+/// are small and short. `None`: they are to be counted.
+fn known_images(shared: usize) -> Option<usize> {
+    /// What the loader shares besides, and what is not worth a count.
+    const ABOUT: usize = 1 << 20;
+    let most = MOST_OF_IMAGES.load(Relaxed);
+    (most != 0 && shared <= most + ABOUT).then_some(shared.min(most))
+}
+
+/// What Windows counts of the memory of one process, without its images.
 #[derive(Clone, Copy, Default)]
 pub struct Counts {
     pub private: usize,
@@ -303,32 +446,67 @@ pub struct Counts {
     pub faults: u64,
 }
 
-fn counts(c: &PROCESS_MEMORY_COUNTERS_EX2) -> Counts {
+fn counts(h: HANDLE, c: &PROCESS_MEMORY_COUNTERS_EX2) -> Counts {
+    let shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+    let images = known_images(shared).unwrap_or_else(|| images(h));
     Counts {
         private: c.PrivateWorkingSetSize,
-        shared: c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize),
-        peak: c.PeakWorkingSetSize,
+        shared: shared.saturating_sub(images),
+        peak: peak(c),
         faults: u64::from(c.PageFaultCount),
     }
+}
+
+/// Before a `fork`: the child knows how much the images are from here.
+pub fn know_images() {
+    if MOST_OF_IMAGES.load(Relaxed) == 0 {
+        own();
+    }
+}
+
+/// `(peak, page faults)` of this process.
+pub fn own_peak() -> (usize, u64) {
+    know_images();
+    // SAFETY: the pseudo-handle needs no closing.
+    let c = counters(unsafe { GetCurrentProcess() });
+    c.map_or((0, 0), |c| (peak(&c), u64::from(c.PageFaultCount)))
+}
+
+/// The counts of this process, with its own images: it may have had fewer than the others, and what
+/// is taken off a peak for them must not be of the program.
+pub fn own_exactly() -> Counts {
+    // SAFETY: the pseudo-handle needs no closing.
+    let me = unsafe { GetCurrentProcess() };
+    counters(me).map_or_else(Counts::default, |c| {
+        let images = images(me);
+        let shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
+        Counts {
+            private: c.PrivateWorkingSetSize,
+            shared: shared.saturating_sub(images),
+            peak: c.PeakWorkingSetSize.saturating_sub(images),
+            faults: u64::from(c.PageFaultCount),
+        }
+    })
 }
 
 /// The counts of this process.
 pub fn own() -> Counts {
     // SAFETY: the pseudo-handle needs no closing.
-    counters(unsafe { GetCurrentProcess() }).map_or_else(Counts::default, |c| counts(&c))
+    let me = unsafe { GetCurrentProcess() };
+    counters(me).map_or_else(Counts::default, |c| counts(me, &c))
 }
 
 /// The counts of process `pid`.
 pub fn resident(pid: u32) -> Option<Counts> {
     // SAFETY: the handle is opened and closed here.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let h = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let c = counters(h);
+        let c = counters(h).map(|c| counts(h, &c));
         CloseHandle(h);
-        c.map(|c| counts(&c))
+        c
     }
 }
 
@@ -1018,7 +1196,7 @@ impl Monitor {
             let stays = now.contains(pid);
             // What it had between two looks: the handle still tells.
             if !stays && let Some(c) = counters(p.handle) {
-                peak = peak.max(c.PeakWorkingSetSize);
+                peak = peak.max(self::peak(&c));
             }
             stays
         });
@@ -1059,13 +1237,17 @@ impl Monitor {
             self.processes.insert(pid, Process::new(handle));
             self.rebalance = true;
         }
+        let mut known = true;
         for p in self.processes.values_mut() {
             let Some(c) = counters(p.handle) else {
                 continue;
             };
-            p.private = c.PrivateWorkingSetSize;
-            p.shared = c.WorkingSetSize.saturating_sub(c.PrivateWorkingSetSize);
-            peak = peak.max(c.PeakWorkingSetSize);
+            // The peak stays: what may be of the images waits for the next look.
+            if p.count(&c) {
+                peak = peak.max(self::peak(&c));
+            } else {
+                known = false;
+            }
             // It reached a maximum it had, also one that `share` has raised since.
             p.trimmed |= p.lowest != 0 && c.PeakWorkingSetSize + p.lowest / 8 >= p.lowest;
             p.commit = c.PrivateUsage;
@@ -1080,7 +1262,8 @@ impl Monitor {
             0 => usize::MAX,
             limit => limit,
         };
-        self.now.peak = self.now.peak.max(peak.max(private + shared).min(most));
+        let all = if known { private + shared } else { 0 };
+        self.now.peak = self.now.peak.max(peak.max(all).min(most));
     }
 
     fn priorities(&self, h: HANDLE) {
@@ -1103,12 +1286,12 @@ impl Monitor {
         if n == 0 {
             return;
         }
-        let all: usize = self.processes.values().map(|p| p.private + p.shared).sum();
+        let all: usize = self.processes.values().map(Process::resident).sum();
         // Nothing to move while no process is close to its own part.
         let near = self
             .processes
             .values()
-            .any(|p| p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap);
+            .any(|p| p.cap != 0 && p.resident() + p.cap / 8 >= p.cap);
         if !self.rebalance && !(near && n > 1) {
             return;
         }
@@ -1117,7 +1300,7 @@ impl Monitor {
             .processes
             .values()
             .map(|p| {
-                let ws = p.private + p.shared;
+                let ws = p.resident();
                 let full = p.cap == 0 || ws + p.cap / 8 >= p.cap;
                 (ws, full && p.new_faults >= HUNGRY)
             })
@@ -1169,7 +1352,7 @@ impl Monitor {
             if unsafe { SetProcessWorkingSetSizeEx(p.handle, floor, max, flags) } != 0 {
                 p.cap = if cap == 0 { 0 } else { max };
                 // What it had beyond that is still charged.
-                p.trimmed |= p.cap != 0 && p.private + p.shared > p.cap;
+                p.trimmed |= p.cap != 0 && p.resident() > p.cap;
                 if p.cap != 0 && (p.lowest == 0 || p.cap < p.lowest) {
                     p.lowest = p.cap;
                 }
@@ -1293,7 +1476,7 @@ impl Monitor {
         let most_shared = self.processes.values().map(|p| p.shared).max().unwrap_or(0);
         let committed: usize = self.processes.values().map(|p| p.commit).sum();
         for p in self.processes.values_mut() {
-            p.trimmed |= p.cap != 0 && p.private + p.shared + p.cap / 8 >= p.cap;
+            p.trimmed |= p.cap != 0 && p.resident() + p.cap / 8 >= p.cap;
         }
         for p in self.processes.values_mut().filter(|p| p.account != 0) {
             let at = p.account + offset_of!(Account, leaving);
@@ -1686,7 +1869,7 @@ impl Monitor {
             self.calm = 1;
             return 250;
         }
-        let resident: usize = self.processes.values().map(|p| p.private + p.shared).sum();
+        let resident: usize = self.processes.values().map(Process::resident).sum();
         let base = match self.group.memory {
             0 => {
                 self.calm = 1;

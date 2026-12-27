@@ -1459,19 +1459,19 @@ pub fn leave_memory() {
         // The killer looks four times a second when there is no limit: what a large one had
         // meanwhile adds to what the others have.
         const LARGE: usize = 16 << 20;
-        let c = crate::oom::own();
-        let mut peak = c.peak;
+        let (mut peak, faults) = crate::oom::own_peak();
         if peak > LARGE {
+            let c = crate::oom::own_exactly();
             let me = self_pid();
             let others: Vec<u32> = pids().into_iter().filter(|&p| p != me).collect();
             let o = crate::oom::together(&others);
-            peak = o.private + o.shared.max(c.shared) + peak.saturating_sub(c.shared);
+            peak = o.private + o.shared.max(c.shared) + c.peak.saturating_sub(c.shared);
         }
         if let Some(most) = crate::limits::num("memory").filter(|m| *m > 0) {
             peak = peak.min(most as usize);
         }
         t.memory_peak.fetch_max(peak as u64, SeqCst);
-        t.faults.fetch_add(c.faults, SeqCst);
+        t.faults.fetch_add(faults, SeqCst);
     }
 }
 

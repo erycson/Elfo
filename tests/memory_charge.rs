@@ -79,8 +79,10 @@ fn charged(home: &Path, memory: i64, total: i64, ops: &str) -> (Stat, String) {
     (stat, format!("{ops}:\n{out}{}", why.join("\n")))
 }
 
-/// What the loader has in a container, in MiB, besides what the programs ask for.
-const LOADER: i64 = 20;
+/// What a container has besides what the programs ask for, in MiB: the data of the loader in each
+/// process, which stands for what a kernel would have of them. Not its code nor the libraries of
+/// Windows, which are more than this and depend on how it was built.
+const LOADER: i64 = 8;
 
 #[test]
 fn all_that_is_shared_adds_up() {
