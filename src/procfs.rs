@@ -1368,6 +1368,21 @@ fn state_and_mask() -> (&'static str, u64) {
     (state, mask)
 }
 
+/// A CPU mask of a machine with `n` processors as the kernel writes it (`%*pb`): all its digits, by
+/// groups of 32 bits.
+fn cpu_mask(mask: u64, n: u32) -> String {
+    let digits = |bits: u32| bits.div_ceil(4) as usize;
+    match n {
+        0..=32 => format!("{mask:0width$x}", width = digits(n)),
+        _ => format!(
+            "{:0width$x},{:08x}",
+            mask >> 32,
+            mask as u32,
+            width = digits(n - 32)
+        ),
+    }
+}
+
 /// A CPU mask as the kernel writes it: `0-3,6`.
 fn cpu_list(mask: u64) -> String {
     let mut out = Vec::new();
@@ -1441,7 +1456,7 @@ fn status(tid: u32) -> Vec<u8> {
     }
     let text = format!(
         "Umask:\t{:04o}\nState:\t{state}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\nTracerPid:\t{}\n\
-         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\n{}Threads:\t{}\nSigQ:\t{}/{}\n{}Cpus_allowed:\t{cpus:x}\nCpus_allowed_list:\t{}\n",
+         Uid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t{}\nGroups:\t{}\n{}Threads:\t{}\nSigQ:\t{}/{}\n{}Cpus_allowed:\t{}\nCpus_allowed_list:\t{}\n",
         files::ops::umask_now(),
         ppid(),
         traced.map_or(0, |e| e.tracer()),
@@ -1460,6 +1475,7 @@ fn status(tid: u32) -> Vec<u8> {
         crate::tree::queued_signals(),
         crate::limits::rlimit(RLIMIT_SIGPENDING).0,
         crate::caps::status_lines(),
+        cpu_mask(cpus, crate::cpusets::machine().count_ones()),
         cpu_list(cpus)
     );
     named(&threads::comm_of(tid), &text)
@@ -2215,6 +2231,15 @@ fn sysctl(path: &[&str]) -> Option<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masks_have_a_digit_for_each_four_processors() {
+        assert_eq!(cpu_mask(4, 4), "4");
+        assert_eq!(cpu_mask(4, 6), "04");
+        assert_eq!(cpu_mask(4, 32), "00000004");
+        assert_eq!(cpu_mask(4, 36), "0,00000004");
+        assert_eq!(cpu_mask(!3, 64), "ffffffff,fffffffc");
+    }
 
     fn process(name: &str) -> Process {
         Process {

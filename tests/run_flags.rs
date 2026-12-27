@@ -938,13 +938,16 @@ fn volume_case_and_cpus() {
         );
         assert_eq!(out, "1\n2\n3\n4\n", "{volume}");
     }
+    // Whichever this test may use.
+    let (mine, machine) = common::processors();
+    let cpu = mine.trailing_zeros();
     let out = ok(
         &home,
         &[
             "run",
             "--rm",
             "--cpuset-cpus",
-            "2",
+            &cpu.to_string(),
             "bb:1",
             "/bin/busybox",
             "grep",
@@ -952,8 +955,16 @@ fn volume_case_and_cpus() {
             "/proc/self/status",
         ],
     );
-    // Processors 0 and 1 are Windows's, so the test asks for the third.
-    assert_eq!(out, "Cpus_allowed:\t4\nCpus_allowed_list:\t2\n");
+    // As many digits as the machine has processors, by groups of 32.
+    let width = machine.div_ceil(4) as usize;
+    let mut mask = format!("{:0width$x}", 1u64 << cpu);
+    if machine > 32 {
+        mask.insert(width - 8, ',');
+    }
+    assert_eq!(
+        out,
+        format!("Cpus_allowed:\t{mask}\nCpus_allowed_list:\t{cpu}\n")
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -29,6 +29,20 @@ pub fn run_loader(program: &PathBuf, args: &[&str], env: &[(&str, &str)]) -> Out
         .expect("could not run the loader")
 }
 
+/// The processors a container started by this process has, a bit each, and how many the machine has:
+/// those this process is allowed without the first two, which are of Windows unless the machine
+/// has few.
+#[allow(dead_code)]
+pub fn processors() -> (u64, u32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut mine, mut all) = (0usize, 0usize);
+    // SAFETY: valid pointers, and the pseudo-handle of this process.
+    assert!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mine, &mut all) } != 0);
+    let n = all.count_ones();
+    let usable = if n < 5 { mine } else { mine & !3 };
+    (if usable == 0 { mine } else { usable } as u64, n)
+}
+
 /// Text of stdout and stderr together, for failure messages.
 #[allow(dead_code)]
 pub fn describe(out: &Output) -> String {
