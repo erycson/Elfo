@@ -167,17 +167,29 @@ fn processors_are_counted_the_same_everywhere() {
         assert!(o.stderr.is_empty(), "{flags:?}: {}", describe(&o));
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     };
-    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let expected = |list: &str, n: usize, max: &str| {
+    let (mine, machine) = common::processors();
+    // As the kernel writes them: `2-5,8`.
+    let list = |mask: u64| {
+        let has = |i: u32| i < 64 && mask >> i & 1 == 1;
+        let starts = (0..64).filter(|&i| has(i) && (i == 0 || !has(i - 1)));
+        let ranges = starts.map(
+            |from| match (from..).find(|&i| !has(i + 1)).unwrap_or(from) {
+                to if to == from => from.to_string(),
+                to => format!("{from}-{to}"),
+            },
+        );
+        ranges.collect::<Vec<_>>().join(",")
+    };
+    let expected = |set: u64, max: &str| {
+        let (list, n) = (list(set), set.count_ones());
         format!(
             "set=0 affinity={n} sysconf={n} cpuinfo={n} stat={n} online={list} cgroup={list} \
              max={max} uring=EPERM,EPERM,EPERM,"
         )
     };
-    // The first two belong to Windows, unless there are too few.
     if (5..=64).contains(&machine) {
-        let (n, all) = (machine - 2, format!("2-{}", machine - 1));
-        assert_eq!(ask(&[]), expected(&all, n, "max 100000"));
+        let n = mine.count_ones();
+        assert_eq!(ask(&[]), expected(mine, "max 100000"));
         // A quota is not a set: the others are still counted, and it is of the whole machine.
         let quota = ask(&["--cpus", "2"]);
         assert!(quota.contains(&format!(" sysconf={n} ")), "{quota}");
@@ -188,9 +200,12 @@ fn processors_are_counted_the_same_everywhere() {
             .and_then(|t| t.parse().ok())
             .expect("the quota");
         assert!((195_000..=205_000).contains(&max), "{quota}");
+        // The second processor is of Windows, whoever asks for it.
+        let first = mine.trailing_zeros();
+        let few = mine & (0b111 << first);
         assert_eq!(
-            ask(&["--cpuset-cpus", "1-3"]),
-            expected("2-3", 2, "max 100000")
+            ask(&["--cpuset-cpus", &format!("1,{}", list(few))]),
+            expected(few, "max 100000")
         );
     }
     let _ = std::fs::remove_dir_all(&root);

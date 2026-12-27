@@ -4387,14 +4387,11 @@ fn what_a_killed_loader_just_wrote_is_kept() {
 #[test]
 fn what_a_killed_loader_wrote_is_kept_inside_a_job_with_limits() {
     use windows_sys::Win32::System::JobObjects as jobs;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
     let (home, ctx) = (folder("home-injob"), folder("ctx-injob"));
     if !image(&home, &ctx) {
         return;
     }
-    let (mut mine, mut all) = (0, 0);
-    // SAFETY: valid pointers, and the pseudo-handle of this process.
-    assert!(unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut mine, &mut all) } != 0);
+    let (mine, _) = common::processors();
     let guest = "/bin/busybox echo x >>/marks; echo $(/bin/busybox wc -l </marks); \
         exec /bin/busybox sleep 60";
     let cpu = mine.trailing_zeros().to_string();
@@ -4417,7 +4414,7 @@ fn what_a_killed_loader_wrote_is_kept_inside_a_job_with_limits() {
                     let basic = &mut l.BasicLimitInformation;
                     if ["processors", "all"].contains(&limits) {
                         basic.LimitFlags |= jobs::JOB_OBJECT_LIMIT_AFFINITY;
-                        basic.Affinity = mine;
+                        basic.Affinity = mine as usize;
                     }
                     if ["memory and processes", "all"].contains(&limits) {
                         basic.LimitFlags |= jobs::JOB_OBJECT_LIMIT_ACTIVE_PROCESS
