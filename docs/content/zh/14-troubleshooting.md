@@ -48,9 +48,17 @@ elfo fixtures\alpine\busybox echo hi 2> trace.log
 
 Elfo 只实现了 Linux 系统调用接口的一部分。如果程序因缺少 syscall 或功能而失败，请参见[兼容性](compatibility.md)。与 Linux 一样，不会打印任何内容：程序会收到一个 errno，通常是 `ENOSYS`。设置 `LOADER_TRACE` 可查看该调用。
 
+## 程序立即结束，或得不到输入
+
+与 Docker 一样，没有 `-i` 时 `run` 的程序得不到输入：读取管道（`... | elfo run`）的 shell 或程序需要 `-i`，终端中的 shell 需要 `-it`。
+
+## "another version of Elfo started it, restart it with this one"
+
+该容器由另一个版本的 Elfo 启动。请停止它并用当前版本启动。参见[其他版本的容器](containers.md#其他版本的容器)。
+
 ## 孤儿进程和过期记录
 
-- 当 job 关闭时，Job Object 会杀死容器的所有进程，因此容器不应比启动它们的加载器存活得更久。
+- 容器的各进程随其第一个进程一起结束，`ELFO_SANDBOX=0` 时也一样。在其他模式下，启动器结束时 Job Object 也会结束它们。启动容器的客户端或窗口可以消失：容器继续运行。
 - 对于已不存在的进程，`ELFO_HOME\run\<pid>` 中的记录会在下次 Elfo 列出容器时被清理，这些容器会以退出码 137 记录。
 - 如果需要手动清理，请使用 `elfo kill <name>` 或 `elfo rm -f <name>` 停止容器。
 
@@ -62,7 +70,7 @@ Elfo 只实现了 Linux 系统调用接口的一部分。如果程序因缺少 s
 
 只要目录中有任何内容处于打开状态，NTFS 就拒绝重命名该目录（`STATUS_ACCESS_DENIED`，0xC0000022）。Elfo 会把容器进程打开的内容先移开，重命名目录，再放回原处，因此在 NTFS 上 `rename` 与 Linux 上一样可用。仍有以下例外：
 
-- Windows 程序在没有 `FILE_SHARE_DELETE` 的情况下打开的文件（许多编辑器和 Office 如此）无法移动：约 50 ms 后 guest 得到 `EACCES`。请关闭该程序或其中的文件。
+- Windows 程序在没有 `FILE_SHARE_DELETE` 的情况下打开的文件（许多编辑器和 Office 如此）无法移动：约 50 ms 后 guest 得到 `EBUSY`。请关闭该程序或其中的文件。
 - 其他文件系统（FAT、exFAT、部分网络共享）没有这些步骤：含有已打开文件的目录会返回 `EACCES`，`O_TMPFILE` 的文件也无法获得名称。
 - 对两个文件执行 `RENAME_EXCHANGE` 时，任何名称都不会缺少文件。涉及目录时，以及重命名正在使用的目录时，需要多个步骤：容器的进程会等到最后一步完成，但 Windows 程序可能看到某个名称暂时缺失。如果执行操作的进程在两步之间结束，它在这些名称旁边留下的记录会在下一次查看时用于完成或撤销该操作：查找缺失的名称，或列出其所在文件夹（两个文件的名称始终存在，会在列出文件夹时处理）。断电可能丢失该记录，此时卷的顶层会留下以 `.elfo~` 开头的名称，guest 看不到它：请在 Windows 中改回原名。
 - Windows 程序打开且不允许他人删除（没有 `FILE_SHARE_DELETE`）的文件会保留其名称：NTFS 用任何调用都会拒绝 `unlink`、重命名该文件、用另一个文件覆盖它以及重命名其上层文件夹，guest 得到 `EBUSY`。Linux 则会立即移除名称。允许删除共享的程序（容器的文件就是这样打开的）不影响任何 Linux 行为。

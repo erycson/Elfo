@@ -25,7 +25,7 @@ cargo build --release
 
 El resultado es `target\release\elfo.exe`. Cópialo donde quieras o agrega su carpeta al `PATH`. En el resto de esta documentación se escribe `elfo` para referirse a este ejecutable.
 
-El crate depende de `flate2`, `iced-x86`, `ruzstd`, `saphyr`, `saphyr-parser`, `serde_json`, `tar` y `windows-sys`. Cargo los descarga.
+El crate depende de `camellia`, `flate2`, `iced-x86`, `num-bigint`, `p12-keystore`, `png`, `ring`, `rustls`, `rustls-webpki`, `ruzstd`, `saphyr`, `saphyr-parser`, `serde_json`, `tar`, `windows-sys` y `x11rb-protocol`. Cargo los descarga.
 
 Elfo se distribuye bajo la licencia MIT (consulta el archivo `LICENSE`).
 

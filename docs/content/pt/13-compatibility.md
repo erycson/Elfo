@@ -9,7 +9,9 @@ O Elfo segue o comportamento do Docker. Esta página lista o que já é igual e 
 
 ## Se comporta como o Docker
 
-- `run` em primeiro plano grava o log do contêiner.
+- `run` em primeiro plano é um cliente do contêiner e grava o log dele. `attach`, `start -ai` e as teclas de desanexar (`ctrl-p,ctrl-q`) funcionam, e o contêiner continua quando o cliente some.
+- `--network container:x` e `--pid container:x`, e os status de saída 125, 126 e 127 de um `run` que falha.
+- As permissões dos arquivos são verificadas para usuários que não sejam root e para o root sem `CAP_DAC_OVERRIDE`.
 - `pull` imprime a saída do Docker e guarda o digest do registry (`RepoDigests`).
 - Volumes anônimos são volumes reais: aparecem em `volume ls`, sobrevivem ao `rm` e são removidos por `rm -v` ou `--rm`.
 - Limites de CPU (`--cpus`, `--cpu-period/--cpu-quota`, `--cpu-shares`, `--cpuset-cpus` e, no Compose, `cpus`, `cpu_percent`, `cpu_shares`, `cpuset`) são aplicados pelo Job Object.

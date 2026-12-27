@@ -21,7 +21,7 @@ Alguns arquivos-fonte usam fins de linha CRLF. Preserve os fins de linha de cada
 
 Os testes unitários ficam junto do código. Os testes de integração ficam em `tests\`; eles executam o binário real `elfo` (`env!("CARGO_BIN_EXE_elfo")`) contra as fixtures e definem `ELFO_HOME` como uma pasta temporária. Os helpers compartilhados estão em `tests\common\mod.rs`: `fixture`, `run_loader` e `describe`.
 
-Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `jobs` e `cut`.
+Os arquivos de teste cobrem as principais áreas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `forkcrowd`, `filerace`, `renames`, `ptrace`, `attach`, `memory_charge`, `commit_limit`, `jobs` e `cut`.
 
 ## Fixtures
 
@@ -73,12 +73,14 @@ Uma linha por módulo em `src\`.
 | `mem` | Acesso à memória do convidado |
 | `mm` | Gerenciador de memória do convidado |
 | `neighbors` | Views entre processos para truncamento |
+| `netns` | Um contêiner no namespace de rede de outro |
 | `oom` | OOM killer de um contêiner |
 | `pidns` | Namespaces de PID compartilhados |
 | `ports` | Mapeamento de portas e endereços virtuais |
 | `process` | `fork`, `clone`, wait e exit |
 | `procfs` | `/proc` virtual |
 | `procs` | Auxiliares da árvore de processos do contêiner |
+| `ptrace`, `ptrace/*` | `ptrace` e quem pode olhar dentro de outro processo |
 | `top` | Os processos de um contêiner como o `ps` os mostra, para o `top` |
 | `project` | Comandos do Compose |
 | `ram`, `ram/*` | Arquivos em RAM (common, cursor, holder, space) |
@@ -89,9 +91,11 @@ Uma linha por módulo em `src\`.
 | `resources` | Volumes, redes, comandos de sistema e eventos |
 | `rewrite` | Prova do que é código e patch de `syscall` |
 | `sandbox` | Job Object e AppContainer |
+| `salvage` | A camada gravável de um contêiner cujo loader foi encerrado à força |
 | `scans` | Cache dos resultados de desmontagem em memória compartilhada |
 | `section` | Seções NT |
 | `sha256` | SHA-256 via BCrypt |
+| `shape` | O formato do que builds diferentes compartilham na memória |
 | `signals`, `signals/*` | Sinais, entrega e relógios |
 | `sites` | Tabela de pontos reescritos |
 | `stack` | Pilha inicial do convidado |

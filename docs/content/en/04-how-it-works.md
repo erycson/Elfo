@@ -122,17 +122,19 @@ Futex wait queues live in the loader's memory (`futex.rs`). Across a `fork` each
 
 Other simulated objects: FIFOs, `fcntl` and `flock` locks (in a shared named section), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, SysV shared memory, semaphores and queues, a `netlink` view of the network adapters, and pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`) with the line discipline in the loader. The terminal of `-t` is one of them, with its state in the shared memory of the container; its other side is the console, or files for `exec -t`.
 
+The position belongs to the open file, as on Linux: descriptors shared by `dup`, `fork` or `SCM_RIGHTS` go on from where the other was, also in a folder and in a file of `/proc`. A user other than root, and root without `CAP_DAC_OVERRIDE`, needs permission to search every folder on the way to a name (`EACCES`), in every call that names a file. Each read of a `SOCK_SEQPACKET` socket gets a whole message, also with several readers.
+
 ## /proc
 
 `procfs.rs` serves a virtual `/proc`:
 
-- `/proc/self` and `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
+- `/proc/self` and `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mem`, `mountinfo`, `mounts`, `ns/`, `oom_score`, `personality`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - The name of a process and of each thread (`prctl(PR_SET_NAME)`, `pthread_setname_np`) is in `comm`, `Name` and `stat`, also for the other processes. The threads of a process write each other's `task/<tid>/comm`; `execve` gives the name of the new program
 - `personality(2)` is kept for each thread and taken by its children and new programs; it is in `/proc/<pid>/personality`. With `ADDR_NO_RANDOMIZE` (as a debugger sets it) the next `execve` puts the program, its heap, its mappings and its stack at the same addresses in every run; without it Windows chooses them. `PER_LINUX32` and `UNAME26` change what `uname` says, `STICKY_TIMEOUTS` and `READ_IMPLIES_EXEC` do as on Linux, and the other flags are only kept
 - In `task/<tid>`, `Pid` and field 1 of `stat` are the thread and `Tgid` is its process. `/proc/<tid>` of a thread that is not the first opens, though `/proc` does not list it
 - A process started by `exec` has its parent outside the container: `PPid` and `getppid()` are 0, as with Docker
-- `status` has `FDSize` (the room in the table of descriptors), `SigQ` (signals queued for the user / `RLIMIT_SIGPENDING`), `VmPin` (0: nothing pins memory), `VmLck` (what `mlock`, `mlock2`, `MAP_LOCKED` and `mlockall` hold, within `RLIMIT_MEMLOCK` and with the errors of Linux; nothing is kept in RAM because of them) and `VmPTE` (the page tables Linux would use for the pages that are mapped). `/proc/thread-self` leads to the folder of the calling thread
+- `status` has `FDSize` (the room in the table of descriptors), `SigQ` (signals queued for the user / `RLIMIT_SIGPENDING`), `VmPin` (0: nothing pins memory), `VmLck` (what `mlock`, `mlock2`, `MAP_LOCKED` and `mlockall` hold, within `RLIMIT_MEMLOCK` and with the errors of Linux; nothing is kept in RAM because of them) and `VmPTE` (the page tables Linux would use for the pages that are mapped). `Cpus_allowed` has a digit for each four processors of the machine, with a comma every 32 processors. `/proc/thread-self` leads to the folder of the calling thread
 - `/proc/<pid>/root/...` and `/proc/<pid>/cwd/...` lead to the files under those folders, also in the middle of a path and for the other processes of the container
 - `mounts`, `limits`, `oom_score` and `oom_score_adj` of a process, `/proc/sys`, and also `/sys/class/net` and `/sys/fs/cgroup`
 - A process is asked for its own `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` and `ns`, also while a signal has it stopped or its container is paused. `smaps` and `smaps_rollup` are measured page by page, and `VmRSS` is their sum, without the memory of the loader. A page Windows took from the working set is resident but not `Referenced`, and is in `Swap` once it is only in the page file

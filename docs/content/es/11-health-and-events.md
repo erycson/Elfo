@@ -19,7 +19,7 @@ Una comprobación de salud proviene de un `HEALTHCHECK` de Dockerfile, de un `he
 
 Formas de `test`: `NONE`, `CMD` y `CMD-SHELL` (se ejecuta como `/bin/sh -c`). Las duraciones aceptan `30s`, `1m30s`, `500ms`, `1.5h` o un número sin unidad que significa segundos. `start_interval` (`--health-start-interval`) es el intervalo entre comprobaciones durante el período de inicio.
 
-Cada comprobación se ejecuta en un fork oculto del contenedor, y su salida estándar y de error se guardan juntas. Un tiempo de espera agotado termina la comprobación, y un tiempo agotado o un fork fallido cuenta como código -1.
+Cada comprobación se ejecuta en un fork oculto del contenedor, y su salida estándar y de error se guardan juntas. Un tiempo de espera agotado termina la comprobación, y un tiempo agotado o un fork fallido cuenta como código -1. Ninguna comprobación se ejecuta mientras el contenedor está en pausa.
 
 `inspect` (CLI y Engine API) muestra las últimas 5 comprobaciones en `State.Health.Log`, como Docker: `Start`, `End`, `ExitCode` y `Output` (los primeros 4096 bytes).
 
@@ -37,6 +37,8 @@ El estado se escribe en `elfo-health-<id>` en la carpeta de control del contened
 | `on-failure[:max]` | Reinicia cuando la salida es distinta de cero, hasta `max` veces |
 
 Cuando la política no es "nunca" y la variable `ELFO_SUPERVISED` no está definida, un supervisor vuelve a ejecutar el contenedor con `ELFO_SUPERVISED=1`. Espera con retroceso exponencial, empezando en 100 ms y duplicando hasta 60 s. La espera se restablece a 100 ms después de que el contenedor haya funcionado durante 10 s. Cada reinicio imprime `[loader] container exited with <code>; restarting`. El supervisor se detiene cuando el contenedor se ha detenido con `stop` o `kill`, o con Ctrl+C.
+
+`RestartCount` en `inspect` es cuántas veces la política volvió a iniciar el contenedor desde que se inició a mano por última vez. Un contenedor cuyo cargador se termina desde fuera (Administrador de tareas) acaba con 137, que `on-failure` cuenta como fallo.
 
 Con una política de reinicio, un contenedor `unhealthy` se termina: todos los procesos reciben `SIGKILL`, el cargador espera 2 s y sale con el código 137, y el supervisor lo reinicia. Sin política, el contenedor solo se marca como `unhealthy`, como en Docker.
 
@@ -58,4 +60,4 @@ Campos: `status`, `id`, `Type` (`container`, `image`, `volume` o `network`), `Ac
 
 ## Logs
 
-La salida de un contenedor se agrega a `containers\<name>\log` en cada inicio, y `logs` la lee. Compose ofrece `compose logs`. Lo mismo vale para la de un `run` en primer plano, que además la muestra.
+La salida de un contenedor se agrega a `containers\<name>\log` en cada inicio, también la de un `run` en primer plano. `logs` la lee y escribe en la salida de error lo que el contenedor escribió en ella. Compose ofrece `compose logs`.

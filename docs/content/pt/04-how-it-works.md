@@ -123,17 +123,19 @@ Operações 1:1 vão direto para o Windows. Pipes usam pipes NT. Sockets usam Wi
 
 Outros objetos simulados: FIFOs, locks de `fcntl` e `flock` (em uma seção nomeada compartilhada), `inotify`, `SCM_RIGHTS`, `eventfd`, `timerfd`, `pidfd`, memória compartilhada, semáforos e filas SysV, uma visão `netlink` dos adaptadores de rede e pseudoterminais (`/dev/ptmx`, `/dev/pts/N`), com a disciplina de linha no loader. O terminal do `-t` é um deles, com o estado na memória compartilhada do contêiner; o outro lado é o console, ou arquivos no `exec -t`.
 
+A posição é do arquivo aberto, como no Linux: descritores compartilhados por `dup`, `fork` ou `SCM_RIGHTS` continuam de onde o outro parou, também em uma pasta e em um arquivo do `/proc`. Um usuário que não seja root, e o root sem `CAP_DAC_OVERRIDE`, precisa de permissão de busca em cada pasta do caminho até um nome (`EACCES`), em toda chamada que cita um arquivo. Cada leitura de um socket `SOCK_SEQPACKET` recebe uma mensagem inteira, também com vários leitores.
+
 ## /proc
 
 O `procfs.rs` serve um `/proc` virtual:
 
-- `/proc/self` e `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mountinfo`, `ns/`, `oom_score`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
+- `/proc/self` e `/proc/<pid>`: `auxv`, `cgroup`, `cmdline`, `comm`, `cwd`, `environ`, `exe`, `fd/`, `fdinfo/`, `io`, `limits`, `maps`, `mem`, `mountinfo`, `mounts`, `ns/`, `oom_score`, `personality`, `root`, `smaps`, `smaps_rollup`, `stat`, `statm`, `status`, `task/`
 - `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/version`
 - O nome de um processo e de cada thread (`prctl(PR_SET_NAME)`, `pthread_setname_np`) está em `comm`, `Name` e `stat`, também para os outros processos. As threads de um processo escrevem o `task/<tid>/comm` umas das outras; o `execve` dá o nome do novo programa
 - `personality(2)` é guardada para cada thread e passa aos filhos e aos novos programas; aparece em `/proc/<pid>/personality`. Com `ADDR_NO_RANDOMIZE` (como um depurador a define) o próximo `execve` põe o programa, o heap, os mapeamentos e a pilha nos mesmos endereços em toda execução; sem ela, quem escolhe é o Windows. `PER_LINUX32` e `UNAME26` mudam o que `uname` diz, `STICKY_TIMEOUTS` e `READ_IMPLIES_EXEC` agem como no Linux, e as demais flags só são guardadas
 - Em `task/<tid>`, `Pid` e o campo 1 de `stat` são a thread e `Tgid` é o seu processo. `/proc/<tid>` de uma thread que não é a primeira abre, embora `/proc` não a liste
 - Um processo iniciado por `exec` tem o pai fora do contêiner: `PPid` e `getppid()` são 0, como no Docker
-- `status` tem `FDSize` (o espaço da tabela de descritores), `SigQ` (sinais na fila do usuário / `RLIMIT_SIGPENDING`), `VmPin` (0: nada fixa memória), `VmLck` (o que `mlock`, `mlock2`, `MAP_LOCKED` e `mlockall` seguram, dentro de `RLIMIT_MEMLOCK` e com os erros do Linux; nada é mantido na RAM por causa deles) e `VmPTE` (as tabelas de páginas que o Linux usaria para as páginas mapeadas). `/proc/thread-self` leva à pasta da thread que chama
+- `status` tem `FDSize` (o espaço da tabela de descritores), `SigQ` (sinais na fila do usuário / `RLIMIT_SIGPENDING`), `VmPin` (0: nada fixa memória), `VmLck` (o que `mlock`, `mlock2`, `MAP_LOCKED` e `mlockall` seguram, dentro de `RLIMIT_MEMLOCK` e com os erros do Linux; nada é mantido na RAM por causa deles) e `VmPTE` (as tabelas de páginas que o Linux usaria para as páginas mapeadas). `Cpus_allowed` tem um dígito para cada quatro processadores da máquina, com uma vírgula a cada 32 processadores. `/proc/thread-self` leva à pasta da thread que chama
 - `/proc/<pid>/root/...` e `/proc/<pid>/cwd/...` levam aos arquivos dentro dessas pastas, também no meio de um caminho e para os outros processos do contêiner
 - `mounts`, `limits`, `oom_score` e `oom_score_adj` de um processo, `/proc/sys` e também `/sys/class/net` e `/sys/fs/cgroup`
 - `maps`, `smaps`, `fd`, `fdinfo`, `io`, `stat`, `statm`, `status`, `auxv` e `ns` são perguntados ao próprio processo, também quando um sinal o parou ou o contêiner está pausado. `smaps` e `smaps_rollup` são medidos página a página, e `VmRSS` é a soma deles, sem a memória do carregador. Uma página que o Windows tirou do working set é residente mas não `Referenced`, e entra em `Swap` quando só está no arquivo de paginação

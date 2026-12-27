@@ -54,12 +54,7 @@ Outras chaves `x-*` são ignoradas.
 
 Uma chave que o Elfo não trata é rejeitada com um erro. Ela nunca é ignorada silenciosamente. O `version` de nível superior é ignorado. Qualquer outra chave de nível superior desconhecida é um erro.
 
-A maioria das chaves da especificação do Compose se comporta como no Docker, simulada pelo loader onde o Windows não tem equivalente (veja [Isolamento](isolation.md) e [Contêineres](containers.md)). As que ainda não têm efeito imprimem um aviso (veja também as outras regras abaixo):
-
-| Chave | Motivo |
-| --- | --- |
-
-Outras regras:
+A maioria das chaves da especificação do Compose se comporta como no Docker, simulada pelo loader onde o Windows não tem equivalente (veja [Isolamento](isolation.md) e [Contêineres](containers.md)). O que difere está nestas regras:
 
 - `init: true` executa o programa como pid 2 sob o `docker-init`.
 - `platform` deve ser `linux/amd64` ou `linux/x86_64`.
@@ -75,7 +70,7 @@ Outras regras:
 
 Um serviço com `provider` não roda contêiner: `up` e `create` chamam o plugin do Docker `docker-<type>` (ou um programa `<type>` no `PATH`) como `compose --project-name=<nome> up --chave=valor <serviço>`, e `down` chama o `down` dele. As variáveis que ele responde com `setenv` chegam aos serviços que dependem dele como `<SERVIÇO>_<NOME>`, e as de `rawsetenv` com o próprio nome.
 
-Os `models` de nível superior usam o Docker Model Runner (o plugin `docker model`): o modelo é baixado e configurado (`context_size`, `runtime_flags`), e cada serviço que o lista recebe `<MODELO>_MODEL` e `<MODELO>_URL` (ou `model_var` e `endpoint_var`). A URL é a que `docker model status --json` informa; um contêiner ainda não alcança programas escutando no host Windows, então um runner lá não pode ser chamado de dentro dele.
+Os `models` de nível superior usam o Docker Model Runner (o plugin `docker model`): o modelo é baixado e configurado (`context_size`, `runtime_flags`), e cada serviço que o lista recebe `<MODELO>_MODEL` e `<MODELO>_URL` (ou `model_var` e `endpoint_var`). A URL é a que `docker model status --json` informa, sem alteração. De dentro de um contêiner ela funciona se o runner puder ser alcançado ali, pelas regras para os programas da máquina (veja [Rede](networking.md)).
 
 ## depends_on e hooks
 

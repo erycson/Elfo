@@ -6,6 +6,48 @@ All notable changes to this project are written here. The format follows
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-26
+
+### Upgrade notes
+
+- Restart with this version the containers that another version started. `top`, `--pid container:` and `--network
+  container:` are refused for them, and a program of one version finds nobody listening on a Unix socket of a container
+  of another.
+- Internal networks, `com.docker.network.bridge.host_binding_ipv4`, and `macvlan` and `ipvlan` networks now decide which
+  ports are published in the sandbox too, which is the default. A container on internal networks only publishes none.
+- `run` without `-i` gives the program no input, as in Docker. Add `-i` to pass it a pipe or a file.
+- A `run` that is refused ends with 125, and no longer with 1.
+- `logs` writes to standard error what the container wrote there. Use `2>&1` to have all of it in one stream.
+- `State.Pid` of `inspect` is the process of the first program of the container, and no longer its launcher.
+- A container whose loader is killed from outside ends with 137, and no longer with 1.
+
+### Added
+
+- `compose run` passes its input to the container (`--interactive=false` does not), gives it a terminal when the output
+  goes to one, and passes the signals on.
+- `attach` takes input, as in Docker: it passes the keys to a container created with `-i`, with the terminal in raw mode,
+  and has `--no-stdin`, `--sig-proxy` and `--detach-keys`. The API has the same, for several clients at once, with
+  standard error apart, `StdinOnce` and the websocket (`/containers/{id}/attach/ws`).
+- `ctrl-p,ctrl-q`, or the keys of `--detach-keys`, leave the container or the command running in `run -it`, `start -ai`,
+  `attach` and `exec -it`.
+- `run`, `create` and the Engine API accept `--network container:x` (`--net`, `HostConfig.NetworkMode`), which only
+  Compose's `network_mode` accepted: the container joins the network of `x`, which has to be running, `inspect`
+  shows `container:<id>`, and the options Docker refuses with it are refused with its messages. A program of the
+  joined container is reached on the ports that `x` publishes.
+- `personality`, and `/proc/<pid>/personality`: it answered `ENOSYS`, which debuggers warn about. After `ADDR_NO_RANDOMIZE` the next program is at the same addresses in every run.
+- `ptrace`: `PTRACE_TRACEME`, `ATTACH`, `SEIZE`, `INTERRUPT`, `LISTEN`, `CONT`, `DETACH`, `KILL`, `GETSIGINFO` and `SETSIGINFO`; `wait4` and `waitid` tell the tracer of the stops, also of a process that is not its child.
+- `ptrace`: the registers and the memory of a stopped thread (`PEEKTEXT`, `POKETEXT`, `PEEKUSER`, `POKEUSER`, `GETREGS`, `GETFPREGS`, `GETREGSET` and the ones that write), and `/proc/<pid>/mem`. The tracer sees the code as the program has it.
+- `ptrace`: `PTRACE_SYSCALL`, `SYSEMU`, `GET_SYSCALL_INFO` and `PTRACE_O_TRACESYSGOOD`: a thread stops at the start and at the end of its system calls, and its tracer may change the call and its result.
+- `ptrace`: `PTRACE_SINGLESTEP`, breakpoints written in the code, and the debug registers, for hardware breakpoints and watchpoints.
+- `ptrace`: the events of `PTRACE_SETOPTIONS` (`fork`, `vfork`, `clone`, `execve`, exit), and threads and children that are traced from birth.
+- `ptrace`: `nanosleep`, `clock_nanosleep`, `poll`, `futex` and the other waits that a tracer cuts go on until their end, through `restart_syscall` as on Linux.
+- `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
+- `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
+  `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.
+- `RLIMIT_SIGPENDING` holds the signals queued, with the default Linux derives from the memory and `EAGAIN` past it; `kernel.threads-max` follows the memory too.
+- `sched_rr_get_interval`; `sched_setaffinity` and `sched_getaffinity` on another process, and `setpriority` and `getpriority` by process group and by user, as Linux answers them.
+- `SCHED_DEADLINE` through `sched_setattr`, with the admission errors of Linux; on Windows the thread runs at the priority of the real-time ones.
+
 ### Changed
 
 - A foreground `run` is a client of its container also without `-t`: others attach to it and pass input, and the container
@@ -16,7 +58,6 @@ All notable changes to this project are written here. The format follows
 - A container started with `run -it` or `start -ai` goes on when its client is gone, as with Docker: its terminal belongs
   to the launcher, and not to the window. Closing the window sends the `SIGHUP` that `run` passes on to the first process, and
   not to every process of the terminal.
-- The development page no longer asks for a green run on GitHub before a tag: the suite runs on the machine of who releases, and a tag builds the release.
 - The threads of one process no longer wait for each other to open, read, write, look up and close files: only
   the table of descriptors is locked, not the way to the disk. 8 threads reading the files of a named volume went
   from 3,960 files per second to 18,361, and 16 from 4,008 to 20,589.
@@ -45,10 +86,8 @@ All notable changes to this project are written here. The format follows
   read from 45 to 3, a close from 42 to under 1, and a new file from 250 to 85.
 - A volume that a program no longer watches is no longer followed: Windows went on telling of each change to it for
   as long as the program lived, and a new file there took 876 us instead of 326 after a single watch had come and gone.
-- Two versions of Elfo that run at the same time are told apart by the structures they keep in shared
-  memory, worked out when Elfo is compiled, and no longer by a number raised by hand: one that was
-  forgotten made two builds write over each other. What every version shares (file locks, ports,
-  addresses) keeps the format of 0.2.4, and a change to it fails the build.
+- Two versions of Elfo that run at the same time are told apart by what they keep in shared memory, worked out when Elfo
+  is compiled: two builds could write over each other. File locks, ports and addresses are still shared by all of them.
 - A new file in a bind mount or in a named volume costs the same however many were made there before, and a container that
   mounts folders with a long past starts without holding up the others: part of the table of modes and owners was moved
   with each file, under a lock of all the containers. Beside 700,000 records of old files a new one took 1.57 ms, and
@@ -56,32 +95,6 @@ All notable changes to this project are written here. The format follows
 - The processes of a container fork at the same time: only what the child is listed in is changed under the
   lock they share, and no longer the clone made. 8 processes that fork at once went from 265 forks per second to 893,
   and 16 from 252 to 1,149.
-- A name that is not there costs what it did in 0.2.4 again: Elfo looks for what a process killed in the middle of a rename
-  left once per folder, and no longer for each name. A `stat` of one in a named volume went from 47 us to 32, in a folder
-  that is not there either from 102 to 61, and a process that reads the files of a volume from 3,864 files per second to 4,148.
-
-### Added
-
-- `compose run` passes its input to the container (`--interactive=false` does not), gives it a terminal when the output
-  goes to one, and passes the signals on.
-- `attach` takes input, as in Docker: it passes the keys to a container created with `-i`, with the terminal in raw mode,
-  and has `--no-stdin`, `--sig-proxy` and `--detach-keys`. The API has the same, for several clients at once, with
-  standard error apart, `StdinOnce` and the websocket (`/containers/{id}/attach/ws`).
-- `ctrl-p,ctrl-q`, or the keys of `--detach-keys`, leave the container or the command running in `run -it`, `start -ai`,
-  `attach` and `exec -it`.
-- `personality`, and `/proc/<pid>/personality`: it answered `ENOSYS`, which debuggers warn about. After `ADDR_NO_RANDOMIZE` the next program is at the same addresses in every run.
-- `ptrace`: `PTRACE_TRACEME`, `ATTACH`, `SEIZE`, `INTERRUPT`, `LISTEN`, `CONT`, `DETACH`, `KILL`, `GETSIGINFO` and `SETSIGINFO`; `wait4` and `waitid` tell the tracer of the stops, also of a process that is not its child.
-- `ptrace`: the registers and the memory of a stopped thread (`PEEKTEXT`, `POKETEXT`, `PEEKUSER`, `POKEUSER`, `GETREGS`, `GETFPREGS`, `GETREGSET` and the ones that write), and `/proc/<pid>/mem`. The tracer sees the code as the program has it.
-- `ptrace`: `PTRACE_SYSCALL`, `SYSEMU`, `GET_SYSCALL_INFO` and `PTRACE_O_TRACESYSGOOD`: a thread stops at the start and at the end of its system calls, and its tracer may change the call and its result.
-- `ptrace`: `PTRACE_SINGLESTEP`, breakpoints written in the code, and the debug registers, for hardware breakpoints and watchpoints.
-- `ptrace`: the events of `PTRACE_SETOPTIONS` (`fork`, `vfork`, `clone`, `execve`, exit), and threads and children that are traced from birth.
-- `ptrace`: `nanosleep`, `clock_nanosleep`, `poll`, `futex` and the other waits that a tracer cuts go on until their end, through `restart_syscall` as on Linux.
-- `/proc/thread-self`, and `VmLck` and `VmPTE` in `/proc/<pid>/status`.
-- `mlock`, `mlock2`, `mlockall` and `MAP_LOCKED` keep what they lock: it is in `VmLck` and in `Locked` and
-  `VmFlags` of `smaps`, and they answer `EPERM`, `ENOMEM`, `EAGAIN` and `EINVAL` as Linux does.
-- `RLIMIT_SIGPENDING` holds the signals queued, with the default Linux derives from the memory and `EAGAIN` past it; `kernel.threads-max` follows the memory too.
-- `sched_rr_get_interval`; `sched_setaffinity` and `sched_getaffinity` on another process, and `setpriority` and `getpriority` by process group and by user, as Linux answers them.
-- `SCHED_DEADLINE` through `sched_setattr`, with the admission errors of Linux; on Windows the thread runs at the priority of the real-time ones.
 
 ### Fixed
 
@@ -99,9 +112,6 @@ All notable changes to this project are written here. The format follows
   It ended with 1, the code that Windows leaves, and one killed with the code 0 was no failure for `--restart
   on-failure`. With `ELFO_SANDBOX=0` its `die` event was missing.
 - `inspect` no longer says `OOMKilled` of a container that a restart policy started again after the OOM killer ended it.
-- What a container just wrote is kept when its loader is killed by force also where the processors are limited: with
-  `--cpuset-cpus`, and with `ELFO_SANDBOX=0` when Elfo is started right inside a Job with an affinity limit, as by the
-  runner of a CI or a service manager. Windows refused the process that keeps the files there.
 - A command run by `exec`, a health check or a hook hung for ever, now and then, when it started while the first process
   was replacing its program (`execve`, as a shell does with its last command): a `poststart` hook then failed the start
   with "hook ran past specified timeout". It waits for the new program to be in place.
@@ -139,8 +149,9 @@ All notable changes to this project are written here. The format follows
 - Several processes or threads that read one `SOCK_SEQPACKET` socket at once each get whole messages: one took the size
   and another what followed it. A message looked at with `MSG_PEEK` stays where all of them find it.
 - A loader killed by force (Task Manager, a crash) lost what its container had written since it was last started:
-  the launcher above it, which holds the files in memory with it, now writes the layer. If the launcher is killed
-  too, what was saved while the container ran is kept. `inspect` showed such a container as `created`.
+  the launcher above it, which holds the files in memory with it, now writes the layer, also with `--cpuset-cpus` and
+  when Elfo is started inside a Job with an affinity limit, as by the runner of a CI or a service manager. If the launcher
+  is killed too, what was saved while the container ran is kept. `inspect` showed such a container as `created`.
 - Files of the writable layer (`elfo-layer-*`) stayed in `%TEMP%` for ever. Without the AppContainer they are now in
   `ELFO_HOME\layers`, where a temporary file cleaner does not take them; they go with their run, and every start
   removes the ones nothing can still want, also those older builds left in `%TEMP%` (there only the ones of a
@@ -190,10 +201,6 @@ All notable changes to this project are written here. The format follows
   reserve for itself.
 - A thread that a program may not make (`EAGAIN` for the limit of processes of its user) no longer takes a
   place among the threads and the `--pids-limit` of the container for good.
-- `run`, `create` and the Engine API accept `--network container:x` (`--net`, `HostConfig.NetworkMode`), which only
-  Compose's `network_mode` accepted: the container joins the network of `x`, which has to be running, `inspect`
-  shows `container:<id>`, and the options Docker refuses with it are refused with its messages. A program of the
-  joined container is reached on the ports that `x` publishes.
 - Containers of one network namespace (also with Compose's `network_mode`) have the same `/etc/hosts`,
   `/etc/hostname` and `/etc/resolv.conf`, a port that one listens on is taken in the others (`EADDRINUSE`), and one
   whose target stopped or started again keeps only its loopback until it is started again, as with Docker.
@@ -207,10 +214,10 @@ All notable changes to this project are written here. The format follows
 - A program that connects to a Unix socket of a container of another version of Elfo, in a volume or by an
   abstract name, finds nobody listening. It told the other where to look in a memory they do not share, and
   what listens in a container of 0.2.4 died of it.
-- A container that another version of Elfo started is told, and not answered for with nothing: `top`,
-  the `PIDS` of `stats` (`--`), `--ipc container:` and a `tmpfs` volume that it has in memory say to
-  restart it, and `--pid host` and `--ipc host` name the ones they leave out. `stop`, `kill`, `rm`,
-  `pause`, `exec`, `logs` and the others work on it.
+- A container that another version of Elfo started, 0.2.4 or before included, is told, and not answered for with nothing:
+  `top`, the `PIDS` of `stats` (`--`), `--pid container:`, `--ipc container:` and a `tmpfs` volume that it has in memory
+  say to restart it, and `--pid host` and `--ipc host` name the ones they leave out. `stop`, `kill`, `rm`, `pause`,
+  `unpause`, `exec`, `logs` and the others work on it, and `unpause` and `stop` resume one that was paused.
 - `volume rm` and `volume prune -a` leave alone the volumes that a container mounts by name
   (`-v data:/data`): only those given as a folder of the store were seen as in use.
 - What a program does to files in a bind mount is told once to `inotify`. On a busy machine the notice
@@ -219,8 +226,9 @@ All notable changes to this project are written here. The format follows
 - `top` shows the command lines of the programs, as `docker top` does, and not the names of Windows
   processes. It takes the options of `ps`: `-ef` (the default), `aux`, and `-o` or `-eo` with columns.
   The PIDs, also in the API, are those of the container, as `ps` in it shows them, and not those of Windows.
-- `attach` and `start` of a paused container are refused with the messages of Docker, and `kill` of one
-  resumes it to deliver the signal; one that is not the container's own stop signal waits for `unpause`.
+- A paused container answers what Docker answers: `attach`, `start` and `exec` are refused with Docker's messages (`exec`
+  waited), `stop` and `kill` resume it to deliver the signal, and a signal that is not the container's own stop signal
+  waits for `unpause`. Its `/proc` is read by the containers that share its PID namespace, and no health test runs in it.
 - The terminal of `run -it`, `exec -it` and `start -ai` is one, shared by the processes of the container.
   A program that a shell started could not read it (`cat`, `vi`, `less`, `read` in a subshell), what
   `stty` or an editor set was seen by no other process, and the shell had no job control: `^C`, `^\` and
@@ -228,11 +236,9 @@ All notable changes to this project are written here. The format follows
   `bg` work, a process of the background that reads stops with `SIGTTIN`, `SIGWINCH` follows the
   window, and closing it sends `SIGHUP`.
 - `-t` without `-i` no longer passes the keys to the container, and `exec -dt` has its terminal.
-- Containers started by 0.2.4 or before and still running: `unpause` and `stop` resume one that was paused, and `--pid container:` on one is refused with a message instead of reading its process table, whose layout changed. `pid: host` leaves them out.
 - A signal that comes as a thread leaves a system call, or on a busy machine, no longer waits for the next system call of a program that only computes.
 - After `execve`, and after a library is unloaded, code loaded where the old one had been rewritten is no longer taken for the old rewriting, which could hold a traced program forever.
 - A process made less important with `nice`, on a busy machine, answers about itself at once: its `/proc` entries and the calls about it no longer fail as if it did not exist.
-- A paused container answers what Docker answers: its `/proc` is read by the containers that share its PID namespace, `exec` is refused with the error of Docker instead of waiting, `stop` unpauses it to deliver the signal, and no health test runs in it.
 - An exchange of names on disk, or a move of a folder in use, that a process ends in the middle of is finished or undone by the next look at the folder.
 - Renaming over a file that a Windows program holds without delete sharing answers `EBUSY`, as the other ways of taking its name do, instead of `EACCES`.
 - Many containers at once start and end in the time they take, and no longer wait for each other: each
@@ -273,7 +279,6 @@ All notable changes to this project are written here. The format follows
   timer of CPU time is no longer interrupted a hundred times per second to look at it.
 - Threads that open, close and remove the same files in memory at once no longer crash the program: a file could
   be let go of twice, and its memory given to two others.
-- `exec` gives the status of its command when the container ends right after it, or because of it, instead of 137.
 - `stop`, `kill` and `rm -f` no longer end another program of the user when Windows gave it the number of the container's
   process, which had just left.
 - A process started while another one ends no longer loses its place in the container now and then: it was given the

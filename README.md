@@ -90,7 +90,7 @@ elfo .\busybox echo hi
 ## What works
 
 - **Programs:** static and dynamic x86-64 ELF, built against musl or glibc. PostgreSQL 16, MySQL 8.4, Redis, Memcached and Alpine run from their official images.
-- **Docker workflow:** `run`, `exec`, `logs`, `ps`, `stats`, `cp`, `commit`, `build` (Dockerfile), `pull`, `push`, `save`, `load`, volumes, networks, port publishing, health checks and restart policies.
+- **Docker workflow:** `run`, `exec`, `attach`, `logs`, `ps`, `stats`, `cp`, `commit`, `build` (Dockerfile), `pull`, `push`, `save`, `load`, volumes, networks, port publishing, health checks and restart policies.
 - **Compose:** projects, `depends_on`, profiles, networks, volumes and `develop.watch`.
 - **Docker API:** `elfo api` lets the `docker` CLI, `docker compose` and SDKs use Elfo, and containers can get the socket.
 - **Isolation and limits:** a less privileged AppContainer (LPAC; `--isolation compat` for the ordinary one) and Job Objects, with memory, CPU and process limits; volumes opened directly through per-volume permissions.

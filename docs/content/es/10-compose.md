@@ -54,12 +54,7 @@ Las demás claves `x-*` se ignoran.
 
 Una clave que Elfo no maneja se rechaza con un error. Nunca se ignora en silencio. El `version` de nivel superior se ignora. Cualquier otra clave de nivel superior desconocida es un error.
 
-La mayoría de las claves de la especificación de Compose se comportan como en Docker, simuladas por el cargador donde Windows no tiene equivalente (véase [Aislamiento](isolation.md) y [Contenedores](containers.md)). Las que aún no tienen efecto imprimen una advertencia (véanse también las otras reglas más abajo):
-
-| Clave | Motivo |
-| --- | --- |
-
-Otras reglas:
+La mayoría de las claves de la especificación de Compose se comportan como en Docker, simuladas por el cargador donde Windows no tiene equivalente (véase [Aislamiento](isolation.md) y [Contenedores](containers.md)). Lo que difiere está en estas reglas:
 
 - `init: true` ejecuta el programa como pid 2 bajo `docker-init`.
 - `platform` debe ser `linux/amd64` o `linux/x86_64`.
@@ -75,7 +70,7 @@ Otras reglas:
 
 Un servicio con `provider` no ejecuta un contenedor: `up` y `create` llaman al plugin de Docker `docker-<type>` (o un programa `<type>` en el `PATH`) como `compose --project-name=<nombre> up --clave=valor <servicio>`, y `down` llama a su `down`. Las variables que responde con `setenv` llegan a los servicios que dependen de él como `<SERVICIO>_<NOMBRE>`, y las de `rawsetenv` con su propio nombre.
 
-Los `models` de nivel superior usan Docker Model Runner (el plugin `docker model`): el modelo se descarga y se configura (`context_size`, `runtime_flags`), y cada servicio que lo lista recibe `<MODELO>_MODEL` y `<MODELO>_URL` (o `model_var` y `endpoint_var`). La URL es la que informa `docker model status --json`; un contenedor todavía no alcanza programas que escuchan en el host Windows, así que un runner allí no puede llamarse desde dentro.
+Los `models` de nivel superior usan Docker Model Runner (el plugin `docker model`): el modelo se descarga y se configura (`context_size`, `runtime_flags`), y cada servicio que lo lista recibe `<MODELO>_MODEL` y `<MODELO>_URL` (o `model_var` y `endpoint_var`). La URL es la que informa `docker model status --json`, sin cambios. Desde dentro de un contenedor funciona si allí se puede llegar al runner, según las reglas para los programas de la máquina (véase [Redes](networking.md)).
 
 ## depends_on y hooks
 

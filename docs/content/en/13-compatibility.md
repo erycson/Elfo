@@ -9,7 +9,9 @@ Elfo follows Docker's behavior. This page lists what is closed and what still di
 
 ## Behaves like Docker
 
-- Foreground `run` writes the container log.
+- Foreground `run` is a client of the container and writes its log. `attach`, `start -ai` and the detach keys (`ctrl-p,ctrl-q`) work, and the container goes on when its client is gone.
+- `--network container:x` and `--pid container:x`, and exit status 125, 126 and 127 of a `run` that fails.
+- Permissions of files are checked for users other than root, and for root without `CAP_DAC_OVERRIDE`.
 - `pull` prints Docker's output and keeps the registry digest (`RepoDigests`).
 - Anonymous volumes are real volumes: listed by `volume ls`, kept by `rm`, removed by `rm -v` or `--rm`.
 - CPU limits (`--cpus`, `--cpu-period/--cpu-quota`, `--cpu-shares`, `--cpuset-cpus`, and Compose `cpus`, `cpu_percent`, `cpu_shares`, `cpuset`) are applied through the Job Object.

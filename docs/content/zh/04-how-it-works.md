@@ -121,17 +121,19 @@ Futex 等待队列存放在加载器的内存中（`futex.rs`）。跨越 `fork`
 
 其他被模拟的对象：FIFO、`fcntl` 和 `flock` 锁（位于共享的具名 section 中）、`inotify`、`SCM_RIGHTS`、`eventfd`、`timerfd`、`pidfd`、SysV 共享内存、信号量和队列、网络适配器的 `netlink` 视图，以及伪终端（`/dev/ptmx`、`/dev/pts/N`），行规程由加载器实现。 `-t` 的终端也是其中之一，其状态保存在容器的共享内存中；另一端是控制台，对 `exec -t` 则是文件。
 
+与 Linux 一样，读写位置属于打开的文件：通过 `dup`、`fork` 或 `SCM_RIGHTS` 共享的描述符会从对方停下的地方继续，文件夹和 `/proc` 中的文件也是如此。root 以外的用户，以及没有 `CAP_DAC_OVERRIDE` 的 root，在任何指定文件名的调用中都需要对路径上每个文件夹拥有搜索权限（否则为 `EACCES`）。对 `SOCK_SEQPACKET` 套接字的每次读取都得到一条完整的消息，有多个读取者时也一样。
+
 ## /proc
 
 `procfs.rs` 提供一个虚拟的 `/proc`：
 
-- `/proc/self` 和 `/proc/<pid>`：`auxv`、`cgroup`、`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`fdinfo/`、`io`、`limits`、`maps`、`mountinfo`、`ns/`、`oom_score`、`root`、`smaps`、`smaps_rollup`、`stat`、`statm`、`status`、`task/`
+- `/proc/self` 和 `/proc/<pid>`：`auxv`、`cgroup`、`cmdline`、`comm`、`cwd`、`environ`、`exe`、`fd/`、`fdinfo/`、`io`、`limits`、`maps`、`mem`、`mountinfo`、`mounts`、`ns/`、`oom_score`、`personality`、`root`、`smaps`、`smaps_rollup`、`stat`、`statm`、`status`、`task/`
 - `/proc/meminfo`、`/proc/cpuinfo`、`/proc/uptime`、`/proc/version`
 - 进程和每个线程的名称（`prctl(PR_SET_NAME)`、`pthread_setname_np`）显示在 `comm`、`Name` 和 `stat` 中，其他进程也能看到。同一进程的线程可以写彼此的 `task/<tid>/comm`；`execve` 使用新程序的名称
 - `personality(2)` 按线程保存，并由其子进程和新程序继承；可在 `/proc/<pid>/personality` 中看到。设置 `ADDR_NO_RANDOMIZE`（调试器会这样做）后，下一次 `execve` 会让程序、堆、映射和栈在每次运行时都位于相同的地址；否则由 Windows 选择。`PER_LINUX32` 和 `UNAME26` 会改变 `uname` 的结果，`STICKY_TIMEOUTS` 和 `READ_IMPLIES_EXEC` 与 Linux 行为一致，其余标志仅被保存
 - 在 `task/<tid>` 中，`Pid` 和 `stat` 的第 1 个字段是线程号，`Tgid` 是所属进程。非首线程的 `/proc/<tid>` 可以打开，但 `/proc` 不列出它
 - 由 `exec` 启动的进程，其父进程在容器之外：`PPid` 和 `getppid()` 为 0，与 Docker 一致
-- `status` 包含 `FDSize`（描述符表的容量）、`SigQ`（该用户排队的信号数 / `RLIMIT_SIGPENDING`）、`VmPin`（0：没有任何东西固定内存）、`VmLck`（`mlock`、`mlock2`、`MAP_LOCKED` 和 `mlockall` 锁定的内存，受 `RLIMIT_MEMLOCK` 限制，错误与 Linux 相同；它们不会让任何内容常驻 RAM）和 `VmPTE`（Linux 为已映射页面会使用的页表）。`/proc/thread-self` 指向调用线程的目录
+- `status` 包含 `FDSize`（描述符表的容量）、`SigQ`（该用户排队的信号数 / `RLIMIT_SIGPENDING`）、`VmPin`（0：没有任何东西固定内存）、`VmLck`（`mlock`、`mlock2`、`MAP_LOCKED` 和 `mlockall` 锁定的内存，受 `RLIMIT_MEMLOCK` 限制，错误与 Linux 相同；它们不会让任何内容常驻 RAM）和 `VmPTE`（Linux 为已映射页面会使用的页表）。`Cpus_allowed` 中本机每四个处理器占一位数字，每 32 个处理器加一个逗号。`/proc/thread-self` 指向调用线程的目录
 - `/proc/<pid>/root/...` 和 `/proc/<pid>/cwd/...` 通向这些目录下的文件，出现在路径中间时同样如此，对容器内的其他进程也有效
 - 进程的 `mounts`、`limits`、`oom_score` 和 `oom_score_adj`，`/proc/sys`，以及 `/sys/class/net` 和 `/sys/fs/cgroup`
 - `maps`、`smaps`、`fd`、`fdinfo`、`io`、`stat`、`statm`、`status`、`auxv` 和 `ns` 由进程本身回答，被信号停止或所在容器暂停时也是如此。`smaps` 和 `smaps_rollup` 逐页测量，`VmRSS` 是它们的总和，不含加载器的内存。被 Windows 移出工作集的页面仍是常驻的，但不算 `Referenced`；只存在于页面文件中时计入 `Swap`

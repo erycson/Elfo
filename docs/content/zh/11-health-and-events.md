@@ -19,7 +19,7 @@ section: 指南
 
 `test` 的形式：`NONE`、`CMD` 和 `CMD-SHELL`（以 `/bin/sh -c` 运行）。时长接受 `30s`、`1m30s`、`500ms`、`1.5h`，或者表示秒的纯数字。`start_interval`（`--health-start-interval`）是启动期内两次检查之间的间隔。
 
-每次检查都在容器的一个隐藏 fork 中运行，其标准输出和标准错误会一起保存。超时会终止该检查，超时或 fork 失败都计为代码 -1。
+每次检查都在容器的一个隐藏 fork 中运行，其标准输出和标准错误会一起保存。超时会终止该检查，超时或 fork 失败都计为代码 -1。容器暂停期间不运行检查。
 
 `inspect`（CLI 和 Engine API）像 Docker 一样在 `State.Health.Log` 中显示最近 5 次检查：`Start`、`End`、`ExitCode` 和 `Output`（前 4096 字节）。
 
@@ -37,6 +37,8 @@ section: 指南
 | `on-failure[:max]` | 以非零退出时重启，最多 `max` 次 |
 
 当策略不是 "never" 且未设置变量 `ELFO_SUPERVISED` 时，会有一个 supervisor 以 `ELFO_SUPERVISED=1` 重新运行容器。它以指数退避等待，从 100 ms 开始，每次翻倍，最多到 60 s。容器运行 10 s 之后，等待时间重置为 100 ms。每次重启都会打印 `[loader] container exited with <code>; restarting`。当容器被 `stop` 或 `kill` 停止，或按下 Ctrl+C 时，supervisor 会停止。
+
+`inspect` 中的 `RestartCount` 是自上次手动启动以来重启策略再次启动容器的次数。加载器被从外部结束（任务管理器）的容器以 137 结束，`on-failure` 将其计为失败。
 
 设置了重启策略时，`unhealthy` 的容器会被杀死：所有进程都会收到 `SIGKILL`，加载器等待 2 s 并以退出码 137 退出，然后 supervisor 将其重启。没有策略时，容器只会被标记为 `unhealthy`，与 Docker 一致。
 
@@ -58,4 +60,4 @@ section: 指南
 
 ## 日志
 
-容器的输出在每次启动时追加到 `containers\<name>\log`，`logs` 会读取它。Compose 提供 `compose logs`。前台的 `run` 也是如此，同时还会显示输出。
+容器的输出在每次启动时追加到 `containers\<name>\log`，前台 `run` 的输出也一样。`logs` 会读取它，并把容器写到标准错误的内容写到标准错误。Compose 提供 `compose logs`。

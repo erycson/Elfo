@@ -32,7 +32,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 | 默认或 `bridge` | 每个网络一个接口及其地址；默认的 `bridge` 网络是 `172.17.0.0/16` |
 | `host` | guest 端口就是主机端口 |
 | `none` | 只有 `lo`：loopback 和未指定地址可用；其他一律以 `ENETUNREACH` 失败 |
-| `internal` 网络 | 相同的封闭行为，仅具有 `privateNetworkClientServer` capability |
+| `internal` 网络 | 可访问其所在网络的容器及其网关；除此之外均以 `ENETUNREACH` 失败。AppContainer 仅具有 `privateNetworkClientServer` capability |
 
 所有网络都是 internal 的容器不发布任何端口。当服务的所有网络都是 internal 时，该服务被视为 `internal`。服务引用了未声明的网络会报错。
 
@@ -45,6 +45,7 @@ guest 到真实端口的映射表保存在容器各进程共享的内存中。�
 - IPv6 地址与 IPv4 地址一样工作：容器通过它们互相访问，`accept` 和 `recvfrom` 报告它们，DNS 为它们回答 `AAAA`。
 - 每个网络是一个接口（`eth0`、`eth1` 等，或 `interface_name`、`com.docker.network.endpoint.ifname` 指定的名称），带有 MAC、MTU 和链路本地地址。`ip addr`、`ip route`、`/proc/net/route`、`/proc/net/dev`、`/proc/net/if_inet6`、`/proc/net/ipv6_route` 和 `/sys/class/net` 都会显示它们，并带有容器套接字收发的字节数和包数。
 - `/proc/net/tcp`、`tcp6`、`udp`、`udp6`、`unix` 和 `sock_diag` 列出网络命名空间中的套接字及其队列，先关闭的 TCP 连接会在 `TIME_WAIT` 中保留 60 秒，因此 `netstat` 和 `ss`（busybox 与 iproute2）可用，`-p` 会给出持有各套接字的容器进程。使用 `network_mode: host` 时还会列出 Windows 的 TCP 和 UDP 套接字。与 Linux 一样，只有当该连接和新套接字都设置了 `SO_REUSEADDR`（或都设置了 `SO_REUSEPORT`）时，才能再次 bind 处于 `TIME_WAIT` 连接的端口。
+- 端口的占用规则与 Linux 相同：在同一容器中，`0.0.0.0:P` 已绑定时再绑定 `127.0.0.1:P` 会得到 `EADDRINUSE`。同一用户的 TCP 和 UDP 套接字若都设置了 `SO_REUSEPORT` 则共享端口，设置了 `SO_REUSEADDR` 的 UDP 套接字也是如此，在同一容器内以及同一网络的各容器之间均适用。
 - 宿主机通过发布的端口访问容器，容器看到的调用方是网关。
 - 容器访问本机程序的方式与 Linux 宿主机上相同：通过其网关和本机自身的地址（仅限在所有地址上监听、而非只监听回环的程序）；使用 `network_mode: host` 时还可通过回环。`--add-host host.docker.internal:host-gateway`（或 `extra_hosts`）为默认 bridge 的网关命名。为此使用的套接字由加载器在 AppContainer 之外创建；不会改动 Windows 防火墙及其设置。
 - `--network container:x`（与 `--net`、API 的 `HostConfig.NetworkMode` 以及 Compose 的 `network_mode: container:x` 或 `service:x` 相同）加入 `x` 的网络命名空间：两者共享主机名、网络接口、`localhost` 和端口，`/etc/hosts`、`/etc/hostname` 和 `/etc/resolv.conf` 是相同的文件，一方写入的内容另一方可见。其中一个容器监听的端口，对其他容器而言已被占用（`EADDRINUSE`），规则与 Linux 相同：同一用户、且全部设置了 `SO_REUSEPORT` 的套接字可以共用该端口，设置了 `SO_REUSEADDR` 的 UDP 套接字也可以。当 `x` 停止或重新启动时，加入它的容器与 Docker 一样只剩回环接口，直到自身重新启动，并释放它正在监听的已发布端口。`inspect` 显示 `container:<x 的 id>`。容器启动时 `x` 必须在运行，`-p`、`-P`、`--expose`、`--hostname`、`--dns`、`--add-host`、`--mac-address`、`--link`、`--ip` 和 `--network-alias` 会以 Docker 的消息被拒绝。加入的容器中程序监听的端口，可通过 `x` 为该端口发布的端口访问。

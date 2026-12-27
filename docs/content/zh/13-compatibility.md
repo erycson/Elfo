@@ -9,7 +9,9 @@ Elfo 遵循 Docker 的行为。本页列出已经一致的部分,以及因 Windo
 
 ## 与 Docker 行为一致
 
-- 前台 `run` 会写入容器日志。
+- 前台 `run` 是容器的客户端，并写入容器日志。`attach`、`start -ai` 和分离键（`ctrl-p,ctrl-q`）可用，客户端消失后容器继续运行。
+- `--network container:x` 和 `--pid container:x`，以及失败的 `run` 的退出状态 125、126 和 127。
+- 对 root 以外的用户，以及没有 `CAP_DAC_OVERRIDE` 的 root，会检查文件权限。
 - `pull` 输出与 Docker 相同,并保存 registry digest(`RepoDigests`)。
 - 匿名卷是真正的卷:出现在 `volume ls` 中,`rm` 后保留,`rm -v` 或 `--rm` 时删除。
 - CPU 限制(`--cpus`、`--cpu-period/--cpu-quota`、`--cpu-shares`、`--cpuset-cpus`,以及 Compose 的 `cpus`、`cpu_percent`、`cpu_shares`、`cpuset`)通过 Job Object 生效。

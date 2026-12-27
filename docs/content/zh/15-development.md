@@ -21,7 +21,7 @@ cargo clippy --all-targets -- -D warnings
 
 单元测试位于代码旁边。集成测试位于 `tests\`；它们针对 fixture 运行真实的 `elfo` 二进制文件（`env!("CARGO_BIN_EXE_elfo")`），并把 `ELFO_HOME` 设置为临时文件夹。共享的辅助函数位于 `tests\common\mod.rs`：`fixture`、`run_loader` 和 `describe`。
 
-测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`terminal`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`cache_buildkit`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls`、`personality`、`forkmany`、`jobs` 和 `cut`。
+测试文件涵盖主要领域：`busybox`、`busybox_dyn`、`musl`、`nolibc`、`php`、`python`、`jit`、`junction`、`threads`、`signals`、`processes`、`tmpfork`、`pid`、`pty`、`terminal`、`run_flags`、`files`、`links`、`permissions`、`locks`、`fifo`、`inotify`、`sysv`、`scm`、`cache`、`cache_stores`、`cache_buildkit`、`overlay`、`chroot`、`network`、`network_if`、`ports`、`sandbox`、`image`、`images`、`registry`、`engine`、`compose`、`compose_keys`、`compose_project`、`health`、`resources`、`stores`、`proclinks`、`small_syscalls`、`personality`、`forkmany`、`forkcrowd`、`filerace`、`renames`、`ptrace`、`attach`、`memory_charge`、`commit_limit`、`jobs` 和 `cut`。
 
 ## Fixture
 
@@ -73,12 +73,14 @@ cargo clippy --all-targets -- -D warnings
 | `mem` | 访问 guest 内存 |
 | `mm` | guest 内存管理器 |
 | `neighbors` | 用于截断的跨进程视图 |
+| `netns` | 位于另一个容器网络 namespace 中的容器 |
 | `oom` | 容器的 OOM killer |
 | `pidns` | 共享的 PID namespace |
 | `ports` | 端口映射和虚拟地址 |
 | `process` | `fork`、`clone`、wait 和 exit |
 | `procfs` | 虚拟的 `/proc` |
 | `procs` | 容器进程树的辅助函数 |
+| `ptrace`、`ptrace/*` | `ptrace`，以及谁可以查看另一个进程 |
 | `top` | 以 `ps` 的形式显示容器的进程，用于 `top` |
 | `project` | Compose 命令 |
 | `ram`、`ram/*` | RAM 文件（common、cursor、holder、space） |
@@ -89,9 +91,11 @@ cargo clippy --all-targets -- -D warnings
 | `resources` | 卷、网络、system 命令和事件 |
 | `rewrite` | 证明哪些是代码，并给 `syscall` 打补丁 |
 | `sandbox` | Job Object 和 AppContainer |
+| `salvage` | 加载器被强制结束的容器的可写层 |
 | `scans` | 共享内存中的反汇编结果缓存 |
 | `section` | NT section |
 | `sha256` | 通过 BCrypt 实现的 SHA-256 |
+| `shape` | 不同构建在内存中共享的数据的格式 |
 | `signals`、`signals/*` | 信号、投递和时钟 |
 | `sites` | 已重写位置的表 |
 | `stack` | guest 初始栈 |

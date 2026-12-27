@@ -19,7 +19,7 @@ A health check comes from a Dockerfile `HEALTHCHECK`, a Compose `healthcheck` or
 
 `test` forms: `NONE`, `CMD` and `CMD-SHELL` (run as `/bin/sh -c`). Durations accept `30s`, `1m30s`, `500ms`, `1.5h`, or a bare number meaning seconds. `start_interval` (`--health-start-interval`) is the interval between checks during the start period.
 
-Each check runs in a hidden fork of the container, and its standard output and error are kept together. A timeout terminates the check, and a timeout or a failed fork counts as code -1.
+Each check runs in a hidden fork of the container, and its standard output and error are kept together. A timeout terminates the check, and a timeout or a failed fork counts as code -1. No check runs while the container is paused.
 
 `inspect` (CLI and Engine API) shows the last 5 checks in `State.Health.Log`, as Docker does: `Start`, `End`, `ExitCode` and `Output` (the first 4096 bytes).
 
@@ -37,6 +37,8 @@ The state is written to `elfo-health-<id>` in the container's control folder, an
 | `on-failure[:max]` | Restart on a non-zero exit, up to `max` times |
 
 When the policy is not "never" and the variable `ELFO_SUPERVISED` is not set, a supervisor re-runs the container with `ELFO_SUPERVISED=1`. It waits with exponential backoff, starting at 100 ms and doubling up to 60 s. The wait resets to 100 ms after the container has run for 10 s. Each restart prints `[loader] container exited with <code>; restarting`. The supervisor stops when the container has been stopped with `stop` or `kill`, or on Ctrl+C.
+
+`RestartCount` in `inspect` is how many times the policy started the container again since it was last started by hand. A container whose loader is killed from outside (Task Manager) ends with 137, which `on-failure` counts as a failure.
 
 With a restart policy, an `unhealthy` container is killed: all processes receive `SIGKILL`, the loader waits 2 s and exits with code 137, and the supervisor restarts it. Without a policy the container is only marked `unhealthy`, as in Docker.
 
@@ -58,4 +60,4 @@ Fields: `status`, `id`, `Type` (`container`, `image`, `volume` or `network`), `A
 
 ## Logs
 
-A container's output is appended to `containers\<name>\log` on every start, and `logs` reads it. Compose offers `compose logs`. So does that of a foreground `run`, which shows it too.
+A container's output is appended to `containers\<name>\log` on every start, that of a foreground `run` too. `logs` reads it, and writes to standard error what the container wrote there. Compose offers `compose logs`.

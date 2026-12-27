@@ -54,12 +54,7 @@ Other `x-*` keys are ignored.
 
 A key that Elfo does not handle is rejected with an error. It is never silently ignored. The top-level `version` is ignored. Any other unknown top-level key is an error.
 
-Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). The ones that still have no effect print a warning (see also the other rules below):
-
-| Key | Why |
-| --- | --- |
-
-Other rules:
+Most keys of the Compose specification behave as in Docker, simulated by the loader where Windows has nothing equivalent (see [Isolation](isolation.md) and [Containers](containers.md)). What differs is in these rules:
 
 - `init: true` runs the program as pid 2 under `docker-init`.
 - `platform` must be `linux/amd64` or `linux/x86_64`.
@@ -75,7 +70,7 @@ Other rules:
 
 A service with `provider` runs no container: `up` and `create` call the Docker plugin `docker-<type>` (or a program `<type>` in the `PATH`) as `compose --project-name=<name> up --key=value <service>`, and `down` calls its `down`. The variables it answers with `setenv` reach the services that depend on it as `<SERVICE>_<NAME>`, `rawsetenv` ones with their own name.
 
-Top-level `models` use Docker Model Runner (the `docker model` plugin): the model is pulled and configured (`context_size`, `runtime_flags`), and each service that lists it gets `<MODEL>_MODEL` and `<MODEL>_URL` (or `model_var` and `endpoint_var`). The URL is the one `docker model status --json` gives; a container does not yet reach programs listening on the Windows host, so a runner there cannot be called from inside it.
+Top-level `models` use Docker Model Runner (the `docker model` plugin): the model is pulled and configured (`context_size`, `runtime_flags`), and each service that lists it gets `<MODEL>_MODEL` and `<MODEL>_URL` (or `model_var` and `endpoint_var`). The URL is the one `docker model status --json` gives, unchanged. From inside a container it works if the runner can be reached there, by the rules for the programs of the machine (see [Networking](networking.md)).
 
 ## depends_on and hooks
 

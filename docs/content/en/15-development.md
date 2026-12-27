@@ -21,7 +21,7 @@ Some source files use CRLF line endings. Keep each file's line endings when you 
 
 Unit tests live next to the code. Integration tests live in `tests\`; they run the real `elfo` binary (`env!("CARGO_BIN_EXE_elfo")`) against fixtures and set `ELFO_HOME` to a temporary folder. Shared helpers are in `tests\common\mod.rs`: `fixture`, `run_loader` and `describe`.
 
-Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `jobs` and `cut`.
+Test files cover the main areas: `busybox`, `busybox_dyn`, `musl`, `nolibc`, `php`, `python`, `jit`, `junction`, `threads`, `signals`, `processes`, `tmpfork`, `pid`, `pty`, `terminal`, `run_flags`, `files`, `links`, `permissions`, `locks`, `fifo`, `inotify`, `sysv`, `scm`, `cache`, `cache_stores`, `cache_buildkit`, `overlay`, `chroot`, `network`, `network_if`, `ports`, `sandbox`, `image`, `images`, `registry`, `engine`, `compose`, `compose_keys`, `compose_project`, `health`, `resources`, `stores`, `proclinks`, `small_syscalls`, `personality`, `forkmany`, `forkcrowd`, `filerace`, `renames`, `ptrace`, `attach`, `memory_charge`, `commit_limit`, `jobs` and `cut`.
 
 ## Fixtures
 
@@ -73,12 +73,14 @@ One line per module in `src\`.
 | `mem` | Access to guest memory |
 | `mm` | Guest memory manager |
 | `neighbors` | Cross-process views for truncation |
+| `netns` | A container in the network namespace of another |
 | `oom` | OOM killer of a container |
 | `pidns` | Shared PID namespaces |
 | `ports` | Port mapping and virtual addresses |
 | `process` | `fork`, `clone`, wait and exit |
 | `procfs` | Virtual `/proc` |
 | `procs` | Container process tree helpers |
+| `ptrace`, `ptrace/*` | `ptrace` and who may look into another process |
 | `top` | The processes of a container as `ps` shows them, for `top` |
 | `project` | Compose commands |
 | `ram`, `ram/*` | RAM files (common, cursor, holder, space) |
@@ -89,9 +91,11 @@ One line per module in `src\`.
 | `resources` | Volumes, networks, system commands and events |
 | `rewrite` | Proof of what is code, and patching of `syscall` |
 | `sandbox` | Job Object and AppContainer |
+| `salvage` | The writable layer of a container whose loader was killed |
 | `scans` | Cache of disassembly results in shared memory |
 | `section` | NT sections |
 | `sha256` | SHA-256 through BCrypt |
+| `shape` | The format of what different builds share in memory |
 | `signals`, `signals/*` | Signals, delivery and clocks |
 | `sites` | Table of rewritten sites |
 | `stack` | Initial guest stack |

@@ -48,9 +48,17 @@ O loader imprime linhas `[trace]` no stderr. Para comparar os dois caminhos de i
 
 O Elfo implementa parte da superfície de chamadas de sistema do Linux. Se um programa falha por falta de uma syscall ou de um recurso, veja [Compatibilidade](compatibility.md). Como no Linux, nada é impresso: o programa recebe um errno, em geral `ENOSYS`. Defina `LOADER_TRACE` para ver a chamada.
 
+## Um programa termina na hora, ou não recebe entrada
+
+Sem `-i` o programa do `run` não recebe entrada, como no Docker: um shell ou um programa que lê um pipe (`... | elfo run`) precisa de `-i`, e um shell em um terminal, de `-it`.
+
+## "another version of Elfo started it, restart it with this one"
+
+O contêiner foi iniciado por outra versão do Elfo. Pare-o e inicie-o com esta. Veja [Contêineres de outra versão](containers.md#contêineres-de-outra-versão).
+
 ## Processos órfãos e registros obsoletos
 
-- O Job Object mata todos os processos de um contêiner quando o job é fechado, então os contêineres não devem sobreviver ao loader que os iniciou.
+- Os processos de um contêiner terminam com o primeiro deles, também com `ELFO_SANDBOX=0`. Nos outros modos o Job Object também os encerra com o lançador. O cliente ou a janela que iniciou o contêiner pode sumir: o contêiner continua.
 - Os registros em `ELFO_HOME\run\<pid>` de processos que não existem mais são limpos na próxima vez que o Elfo listar contêineres, e esses contêineres são registrados com o código de saída 137.
 - Se precisar limpar manualmente, pare o contêiner com `elfo kill <name>` ou `elfo rm -f <name>`.
 
@@ -62,7 +70,7 @@ Os processos de um contêiner compartilham uma área de memória de tamanho fixo
 
 O NTFS recusa renomear um diretório enquanto algo nele está aberto (`STATUS_ACCESS_DENIED`, 0xC0000022). O Elfo tira do caminho o que os processos do contêiner têm aberto, renomeia o diretório e põe tudo de volta; assim, no NTFS, `rename` funciona como no Linux. O que resta:
 
-- Um arquivo que um programa do Windows abriu sem `FILE_SHARE_DELETE` (muitos editores e o Office fazem isso) não pode ser movido: após uns 50 ms o convidado recebe `EACCES`. Feche o programa, ou o arquivo nele.
+- Um arquivo que um programa do Windows abriu sem `FILE_SHARE_DELETE` (muitos editores e o Office fazem isso) não pode ser movido: após uns 50 ms o convidado recebe `EBUSY`. Feche o programa, ou o arquivo nele.
 - Outros sistemas de arquivos (FAT, exFAT, alguns compartilhamentos de rede) não têm esses passos: um diretório com um arquivo aberto dá `EACCES`, e os arquivos de `O_TMPFILE` não podem receber um nome.
 - `RENAME_EXCHANGE` de dois arquivos nunca deixa um nome sem arquivo. Com um diretório, e ao renomear um diretório em uso, são vários passos: os processos dos contêineres esperam pelo último, mas um programa do Windows pode ver um nome faltando. Se o processo que o faz terminar entre dois passos, a anotação que ele deixou ao lado dos nomes é usada para concluir ou desfazer a operação no próximo olhar: um nome que faz falta, ou a listagem da pasta dele (dois arquivos, que mantêm seus nomes o tempo todo, são resolvidos nessa listagem). Uma queda de energia pode perder essa anotação, e então algo fica com um nome que começa com `.elfo~` no topo do volume, que o convidado não vê: renomeie de volta pelo Windows.
 - Um arquivo que um programa do Windows mantém aberto sem deixar que outros o apaguem (sem `FILE_SHARE_DELETE`) fica com o nome: o NTFS recusa `unlink`, renomeá-lo, renomear outro arquivo por cima e renomear uma pasta acima dele, por todas as chamadas que tem, e o convidado recebe `EBUSY`. O Linux tiraria o nome na hora. Um programa que compartilha a exclusão, como os arquivos dos contêineres são abertos, não muda nada do que o Linux faz.

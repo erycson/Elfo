@@ -24,6 +24,7 @@ section: Reference
 | `ELFO_CACHE_FRONTEND` | Dockerfile frontend of a build with `--cache-from`/`--cache-to`; `off` keeps the builder and cache format of Elfo | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | If set, prints `[trace]` lines to stderr; `calls` prints only a count and the time of each system call | Unset |
 | `ELFO_DUMP` | At exit, writes the RAM file system as a layer tar to the given file. Used by Dockerfile `RUN`. | Unset |
+| `ELFO_KEEP_TEMP` | If set (any value), a start leaves alone the layer files that older versions left in `%TEMP%` | Unset |
 | `ELFO_API_TRACE` | If set, `elfo api` prints each BuildKit request to stderr | Unset |
 | `ELFO_GUI_TRACE` | If set, the X11 server of `--gui` prints the X errors it returns to stderr | Unset |
 
@@ -69,7 +70,9 @@ See [Storage](storage.md#elfo_home-layout) for the table of files and folders.
 | --- | --- |
 | 0 to 255 | The guest's exit status (`exit & 0xff`) |
 | 128 + n | The guest died from signal `n` |
-| 137 | A container whose process disappeared without reporting, one killed by the health supervisor, or a process killed by the OOM killer (128 + 9) |
+| 137 | A container whose process disappeared without reporting or whose loader was killed from outside, one killed by the health supervisor, or a process killed by the OOM killer (128 + 9) |
+| 125 | `run` was refused or the container could not start, or `create` got options that make no sense |
+| 126, 127 | `run`: the program may not be executed, or is not found |
 | 1 | A loader error. The message is printed as `[loader] <message>` on stderr. One that Docker has too is printed in Docker's words: `Error response from daemon: <message>`, or the message alone if it is of Docker's client. |
 | 2 | Usage error |
 

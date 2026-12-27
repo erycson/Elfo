@@ -24,6 +24,7 @@ section: Referência
 | `ELFO_CACHE_FRONTEND` | Frontend de Dockerfile de um build com `--cache-from`/`--cache-to`; `off` mantém o construtor e o formato de cache do Elfo | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | Se definida, imprime linhas `[trace]` no stderr; `calls` imprime só a contagem e o tempo de cada chamada de sistema | Não definido |
 | `ELFO_DUMP` | Na saída, grava o sistema de arquivos em RAM como um tar de camada no arquivo indicado. Usado pelo `RUN` do Dockerfile. | Não definido |
+| `ELFO_KEEP_TEMP` | Se definida (qualquer valor), um início não mexe nos arquivos de camada que versões anteriores deixaram em `%TEMP%` | Não definido |
 | `ELFO_API_TRACE` | Se definida, o `elfo api` imprime cada requisição do BuildKit no stderr | Não definido |
 | `ELFO_GUI_TRACE` | Se definida, o servidor X11 do `--gui` imprime no stderr os erros X que devolve | Não definido |
 
@@ -69,7 +70,9 @@ Veja [Armazenamento](storage.md#estrutura-de-elfo_home) para a tabela de arquivo
 | --- | --- |
 | 0 a 255 | O status de saída do convidado (`exit & 0xff`) |
 | 128 + n | O convidado morreu pelo sinal `n` |
-| 137 | Um contêiner cujo processo desapareceu sem reportar, um morto pelo supervisor de saúde, ou um processo morto pelo OOM killer (128 + 9) |
+| 137 | Um contêiner cujo processo desapareceu sem reportar ou cujo loader foi encerrado de fora, um morto pelo supervisor de saúde, ou um processo morto pelo OOM killer (128 + 9) |
+| 125 | O `run` foi recusado ou o contêiner não conseguiu iniciar, ou o `create` recebeu opções sem sentido |
+| 126, 127 | `run`: o programa não pode ser executado, ou não foi encontrado |
 | 1 | Um erro do loader. A mensagem é impressa como `[loader] <message>` no stderr. Uma que o Docker também tem é impressa nas palavras do Docker: `Error response from daemon: <message>`, ou só a mensagem se for do cliente do Docker. |
 | 2 | Erro de uso |
 

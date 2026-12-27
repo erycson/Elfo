@@ -24,6 +24,7 @@ section: 参考
 | `ELFO_CACHE_FRONTEND` | 带 `--cache-from`/`--cache-to` 的构建所用的 Dockerfile 前端；`off` 保留 Elfo 的构建器和缓存格式 | `docker/dockerfile:1.29.0` |
 | `LOADER_TRACE` | 如果设置，向 stderr 打印 `[trace]` 行；`calls` 只打印每个系统调用的次数和耗时 | 未设置 |
 | `ELFO_DUMP` | 退出时把 RAM 文件系统作为层 tar 写入给定文件。由 Dockerfile `RUN` 使用。 | 未设置 |
+| `ELFO_KEEP_TEMP` | 如果设置（任意值），启动时不处理旧版本遗留在 `%TEMP%` 中的层文件 | 未设置 |
 | `ELFO_API_TRACE` | 设置后，`elfo api` 把每个 BuildKit 请求打印到 stderr | 未设置 |
 | `ELFO_GUI_TRACE` | 设置后，`--gui` 的 X11 服务器把它返回的 X 错误打印到 stderr | 未设置 |
 
@@ -69,7 +70,9 @@ section: 参考
 | --- | --- |
 | 0 到 255 | guest 的退出状态（`exit & 0xff`） |
 | 128 + n | guest 因信号 `n` 而终止 |
-| 137 | 进程在未报告的情况下消失的容器，被健康检查 supervisor 杀死的容器，或被 OOM killer 杀死的进程（128 + 9） |
+| 137 | 进程在未报告的情况下消失或加载器被从外部结束的容器，被健康检查 supervisor 杀死的容器，或被 OOM killer 杀死的进程（128 + 9） |
+| 125 | `run` 被拒绝或容器无法启动，或 `create` 收到不合理的选项 |
+| 126、127 | `run`：程序不允许执行，或找不到程序 |
 | 1 | 加载器错误。消息会以 `[loader] <message>` 的形式打印到 stderr。Docker 也有的消息按 Docker 的写法打印：`Error response from daemon: <message>`；如果是 Docker 客户端的消息，则只打印消息本身。 |
 | 2 | 用法错误 |
 

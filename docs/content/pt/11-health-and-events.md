@@ -19,7 +19,7 @@ Um health check vem de um `HEALTHCHECK` do Dockerfile, de um `healthcheck` do Co
 
 Formas de `test`: `NONE`, `CMD` e `CMD-SHELL` (executado como `/bin/sh -c`). As durações aceitam `30s`, `1m30s`, `500ms`, `1.5h` ou um número puro, que significa segundos. `start_interval` (`--health-start-interval`) é o intervalo entre verificações durante o período inicial.
 
-Cada verificação roda em um fork oculto do contêiner, e a saída padrão e a de erro são guardadas juntas. Um timeout encerra a verificação, e um timeout ou um fork com falha conta como código -1.
+Cada verificação roda em um fork oculto do contêiner, e a saída padrão e a de erro são guardadas juntas. Um timeout encerra a verificação, e um timeout ou um fork com falha conta como código -1. Nenhuma verificação roda enquanto o contêiner está pausado.
 
 `inspect` (CLI e Engine API) mostra as últimas 5 verificações em `State.Health.Log`, como o Docker: `Start`, `End`, `ExitCode` e `Output` (os primeiros 4096 bytes).
 
@@ -37,6 +37,8 @@ O estado é gravado em `elfo-health-<id>` na pasta de controle do contêiner, e 
 | `on-failure[:max]` | Reinicia em uma saída diferente de zero, até `max` vezes |
 
 Quando a política não é "nunca" e a variável `ELFO_SUPERVISED` não está definida, um supervisor executa o contêiner novamente com `ELFO_SUPERVISED=1`. Ele espera com backoff exponencial, começando em 100 ms e dobrando até 60 s. A espera volta a 100 ms depois que o contêiner executou por 10 s. Cada reinício imprime `[loader] container exited with <code>; restarting`. O supervisor para quando o contêiner foi parado com `stop` ou `kill`, ou com Ctrl+C.
+
+`RestartCount` no `inspect` é quantas vezes a política iniciou o contêiner de novo desde que ele foi iniciado à mão pela última vez. Um contêiner cujo loader é encerrado de fora (Gerenciador de Tarefas) termina com 137, que `on-failure` conta como falha.
 
 Com uma política de reinício, um contêiner `unhealthy` é morto: todos os processos recebem `SIGKILL`, o loader espera 2 s e sai com o código 137, e o supervisor o reinicia. Sem uma política, o contêiner apenas é marcado como `unhealthy`, como no Docker.
 
@@ -58,4 +60,4 @@ Campos: `status`, `id`, `Type` (`container`, `image`, `volume` ou `network`), `A
 
 ## Logs
 
-A saída de um contêiner é anexada a `containers\<name>\log` a cada inicialização, e `logs` a lê. O Compose oferece `compose logs`. O mesmo vale para a de um `run` em primeiro plano, que também a mostra.
+A saída de um contêiner é anexada a `containers\<name>\log` a cada inicialização, também a de um `run` em primeiro plano. `logs` a lê e escreve na saída de erro o que o contêiner escreveu nela. O Compose oferece `compose logs`.

@@ -25,7 +25,7 @@ cargo build --release
 
 构建结果是 `target\release\elfo.exe`。可以把它复制到任意位置，或把它所在的文件夹加入 `PATH`。本文档其余部分用 `elfo` 指代这个可执行文件。
 
-该 crate 依赖 `flate2`、`iced-x86`、`ruzstd`、`saphyr`、`saphyr-parser`、`serde_json`、`tar` 和 `windows-sys`。Cargo 会下载它们。
+该 crate 依赖 `camellia`、`flate2`、`iced-x86`、`num-bigint`、`p12-keystore`、`png`、`ring`、`rustls`、`rustls-webpki`、`ruzstd`、`saphyr`、`saphyr-parser`、`serde_json`、`tar`、`windows-sys` 和 `x11rb-protocol`。Cargo 会下载它们。
 
 Elfo 以 MIT 许可证发布（见 `LICENSE` 文件）。
 
